@@ -8,6 +8,7 @@
 #include "scene/camera.h"
 #include "scene/integrator.h"
 #include "scene/scene.h"
+#include "scene/stats.h"
 #include "session/buffers.h"
 #include "session/session.h"
 
@@ -168,6 +169,12 @@ static void session_init()
 static void session_exit()
 {
   if (options.session) {
+    /* TEMP-BASELINE: print render statistics including CPU profiling. */
+    if (options.session_params.use_profiling) {
+      RenderStats stats;
+      options.session->collect_statistics(&stats);
+      printf("%s\n", stats.full_report().c_str());
+    }
     options.session.reset();
   }
 
