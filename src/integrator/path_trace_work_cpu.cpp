@@ -83,13 +83,39 @@ void PathTraceWorkCPU::render_samples(RenderStatistics &statistics,
 
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
   local_arena.execute([&]() {
-    parallel_for(int64_t(0), total_pixels_num, [&](int64_t work_index) {
+    /* EXPERIMENT A.6: runtime-selectable pixel traversal order for A/B testing.
+     * CYCLES_PIXEL_ORDER=tile walks pixels in 64x64 tile-major order (GPU-style)
+     * instead of linear row-major, to test cache/texture locality across
+     * concurrent tasks. Linear remains the default. */
+    const bool tile_order = (getenv("CYCLES_PIXEL_ORDER") &&
+                             strcmp(getenv("CYCLES_PIXEL_ORDER"), "tile") == 0);
+    const int64_t tile_size = 64;
+    const int64_t tiles_x = (image_width + tile_size - 1) / tile_size;
+    const int64_t pixels_per_tile = tile_size * tile_size;
+    const int64_t work_num = tiles_x * ((image_height + tile_size - 1) / tile_size) *
+                             pixels_per_tile;
+    parallel_for(int64_t(0), tile_order ? work_num : total_pixels_num, [&](int64_t work_index) {
       if (is_cancel_requested()) {
         return;
       }
 
-      const int y = work_index / image_width;
-      const int x = work_index - y * image_width;
+      int x, y;
+      if (tile_order) {
+        const int64_t t = work_index / pixels_per_tile;
+        const int64_t inner = work_index - t * pixels_per_tile;
+        const int64_t tile_x = t % tiles_x;
+        const int64_t tile_y = t / tiles_x;
+        x = int(tile_x * tile_size + inner % tile_size);
+        y = int(tile_y * tile_size + inner / tile_size);
+        if (x >= image_width || y >= image_height) {
+          /* Partial edge tiles contain empty slots. */
+          return;
+        }
+      }
+      else {
+        y = int(work_index / image_width);
+        x = int(work_index - int64_t(y) * image_width);
+      }
 
       KernelWorkTile work_tile;
       work_tile.x = effective_buffer_params_.full_x + x;
