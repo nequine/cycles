@@ -447,6 +447,8 @@ static void options_parse(const int argc, const char **argv)
   ap.arg("--tile-size %d:TILE_SIZE").help("Tile size in pixels").action([&](auto argv) {
     parse_int(argv, &options.session_params.tile_size);
   });
+  ap.arg("--use-bvh-spatial-split", &options.scene_params.use_bvh_spatial_split)
+      .help("Use BVH spatial splits (Embree high build quality) on CPU");
   ap.arg("--list-devices", &list).help("List information about all available devices");
   ap.arg("--profile", &profile).help("Enable profile logging");
   ap.arg("--log-level %s:LEVEL")
