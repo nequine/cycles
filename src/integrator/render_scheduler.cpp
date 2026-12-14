@@ -1130,11 +1130,15 @@ bool RenderScheduler::work_need_denoise(bool &delayed, bool &ready_to_display)
     return false;
   }
 
-  /* Avoid excessive denoising in viewport after reaching a certain sample count and render time.
-   */
-  /* TODO(sergey): Consider making time interval and sample configurable. */
-  delayed = (path_trace_time_.get_wall() > 4 && num_samples_finished >= 20 &&
-             (time_dt() - state_.last_display_update_time) < 1.0);
+  /* Atelier patch 0051: throttle intermediate viewport denoising by the
+   * measured denoise cost (cap OIDN at <= ~20% of wall time, minimum 0.5 s
+   * between intermediate passes) instead of only gating after 4 s & 20
+   * samples. Fast GPU/Metal renders otherwise run OIDN on every progressive
+   * chunk between start_sample and convergence (up to 9x the render time).
+   * Always denoise at start_sample (first preview) and at done()/last sample
+   * (handled above). */
+  const double min_denoise_interval = max(0.5, denoise_time_.get_average() * 4.0);
+  delayed = (time_dt() - state_.last_display_update_time) < min_denoise_interval;
 
   return !delayed;
 }
