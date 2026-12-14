@@ -192,8 +192,10 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     const auto cyclesAov = kAovToPass.find(aovBinding.aovName);
     if (cyclesAov == kAovToPass.end()) {
-      // TODO: Use PASS_AOV_COLOR and PASS_AOV_VALUE for these?
-      TF_WARN("Unknown pass %s", aovBinding.aovName.GetText());
+      // Standard Hydra AOVs Cycles has no pass for (e.g. elementId, which
+      // HdxTaskControllerSceneIndex appends to every color request for
+      // picking support) are unsupported here, not errors: skip them
+      // silently rather than warn on every sync.
       continue;
     }
 
