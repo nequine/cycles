@@ -111,13 +111,6 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     _geom->set_used_shaders(usedShaders);
   }
 
-  if (HdChangeTracker::IsPrimIdDirty(*dirtyBits, id)) {
-    // This needs to be corrected in the AOV
-    for (Object *instance : _instances) {
-      instance->set_pass_id(Base::GetPrimId() + 1);
-    }
-  }
-
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
     _geomTransform = GfMatrix4d(1.0);
     if (auto matrixDs = HdXformSchema::GetFromParent(primDs).GetMatrix()) {
@@ -161,6 +154,22 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       // The first object attribute is the instanceId, see InitializeInstance()
       instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
                                                 instancer ? static_cast<float>(i) : -1.0f);
+    }
+  }
+
+  // Stable pass id for every instance object of this prim: a hash of the
+  // prim path (HdCyclesPassIdFromPath). Unconditional on purpose — the
+  // primId dirty bit never arrives through the scene-index flow, and the
+  // primId AOV (selection outline, exact picking) depends on the value.
+  // Every instance of an instanced prim carries the prim's id: a
+  // path-level selection — the only granularity a USD session has —
+  // outlines all of the prim's instances; per-instance ids stay possible
+  // later, each instance being its own Cycles Object with its own
+  // pass_id.
+  {
+    const int passId = HdCyclesPassIdFromPath(id);
+    for (Object *instance : _instances) {
+      instance->set_pass_id(passId);
     }
   }
 
