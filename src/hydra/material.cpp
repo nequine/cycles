@@ -324,6 +324,16 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
     if (!network) {
       network = matSchema.GetMaterialNetwork();
     }
+    /* Atelier patch (docs/cycles-instancing.md): production scenes may
+     * publish no universal surface network at all, only renderer-prefixed
+     * ones (the island's materials carry ri:surface for RenderMan and
+     * glslfx:surface for Hydra's preview). The glslfx context is the
+     * network Storm consumes — typically a UsdPreviewSurface subtree,
+     * which translates. Without this fallback every such material lands
+     * on the default shader and the whole scene renders flat white. */
+    if (!network) {
+      network = matSchema.GetMaterialNetwork(TfToken("glslfx"));
+    }
 
     const SceneLock lock(renderParam);
 
