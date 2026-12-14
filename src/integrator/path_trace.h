@@ -175,6 +175,15 @@ class PathTrace {
    * instead. */
   const BufferParams &get_render_tile_params() const;
 
+  /* Get buffer parameters of the current tile with the render scheduler's
+   * resolution divider applied: the actual pixel layout the pass accessors
+   * write. While the divider is active these are a fraction of
+   * `get_render_tile_params()` — the tile's declared size stays full-resolution.
+   *
+   * Atelier patch 0010: the Hydra output driver uses this to fetch divided
+   * frames at their true size and upscale them into the full-res AOV buffers. */
+  const BufferParams &get_effective_buffer_params() const;
+
   /* Generate full multi-line report of the rendering process, including rendering parameters,
    * times, and so on. */
   string full_report() const;

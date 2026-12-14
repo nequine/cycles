@@ -134,14 +134,28 @@ void PathTraceWork::copy_from_denoised_render_buffers(const RenderBuffers *rende
 bool PathTraceWork::get_render_tile_pixels(const PassAccessor &pass_accessor,
                                            const PassAccessor::Destination &destination)
 {
-  const int offset_y = (effective_buffer_params_.full_y + effective_buffer_params_.window_y) -
+  // Atelier patch 0010: read at the effective (resolution-divider applied)
+  // params, like the CPU/GPU display paths do. The render buffers are
+  // over-allocated at the full big-tile size and keep full-res params, so
+  // the default two-argument accessor overload walks full-res strides over
+  // divided data — an output driver fetching a divided frame then receives
+  // a full-res-extent interleaved read (and any divided-sized destination
+  // overflows). The effective params are the actual pixel layout.
+  const bool denoised = pass_accessor.get_pass_access_info().mode == PassMode::DENOISED;
+  const BufferParams &effective_buffer_params = denoised ?
+                                                    effective_denoised_buffer_params_ :
+                                                    effective_buffer_params_;
+
+  const int offset_y = (effective_buffer_params.full_y + effective_buffer_params.window_y) -
                        (effective_big_tile_params_.full_y + effective_big_tile_params_.window_y);
-  const int width = effective_buffer_params_.width;
+  const int width = effective_buffer_params.width;
 
   PassAccessor::Destination slice_destination = destination;
   slice_destination.offset += offset_y * width;
 
-  return pass_accessor.get_render_tile_pixels(buffers_.get(), slice_destination);
+  return pass_accessor.get_render_tile_pixels(buffers_.get(),
+                                              effective_buffer_params,
+                                              slice_destination);
 }
 
 bool PathTraceWork::set_render_tile_pixels(PassAccessor &pass_accessor,

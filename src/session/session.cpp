@@ -670,6 +670,11 @@ void Session::set_display_driver(unique_ptr<DisplayDriver> driver)
   path_trace_->set_display_driver(std::move(driver));
 }
 
+const BufferParams &Session::get_effective_buffer_params() const
+{
+  return path_trace_->get_effective_buffer_params();
+}
+
 double Session::get_estimated_remaining_time() const
 {
   const double completed = progress.get_progress();

@@ -149,6 +149,12 @@ class Session {
   void set_output_driver(unique_ptr<OutputDriver> driver);
   void set_display_driver(unique_ptr<DisplayDriver> driver);
 
+  /* Buffer parameters of the current tile with the resolution divider
+   * applied — the pixel layout the pass accessors write. While the divider
+   * is active this is a fraction of the tile's declared (full-res) size.
+   * Atelier patch 0010. */
+  const BufferParams &get_effective_buffer_params() const;
+
   double get_estimated_remaining_time() const;
 
   void device_free();

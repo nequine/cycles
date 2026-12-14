@@ -1294,6 +1294,11 @@ const BufferParams &PathTrace::get_render_tile_params() const
   return big_tile_params_;
 }
 
+const BufferParams &PathTrace::get_effective_buffer_params() const
+{
+  return render_state_.effective_big_tile_params;
+}
+
 bool PathTrace::has_denoised_result() const
 {
   return render_state_.has_denoised_result;
