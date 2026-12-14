@@ -13,6 +13,8 @@
 #include <pxr/base/vt/array.h>
 #include <pxr/imaging/hd/instancer.h>
 
+#include <mutex>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 class HdCyclesInstancer final : public PXR_NS::HdInstancer {
@@ -28,6 +30,18 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
 
  private:
   void SyncPrimvars();
+
+  /* Atelier patch: Sync runs unlocked on USD's parallel rprim workers
+   * (W6 gather/commit split), so several prototypes of this instancer
+   * can enter ComputeInstanceTransforms at once while SyncPrimvars may
+   * still be writing on another thread. The arrays are copy-on-write
+   * VtArrays and the old reads went through the non-const operator[],
+   * which detaches (allocates + copies) — concurrent detach on shared
+   * data corrupts the heap (island crash, 2026-10-02). This lock
+   * serializes member-array reads against SyncPrimvars' writes; the
+   * per-instance math stays tbb-parallel and distinct instancers stay
+   * independent. */
+  std::mutex _stateLock;
 
   PXR_NS::VtVec3fArray _translate;
   PXR_NS::VtVec4fArray _rotate;

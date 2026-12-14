@@ -57,6 +57,10 @@ void HdCyclesInstancer::SyncPrimvars()
     }
   };
 
+  /* Atelier patch: hold _stateLock for the writes — unlocked rprim
+   * workers may be inside ComputeInstanceTransforms right now. */
+  std::lock_guard<std::mutex> lock(_stateLock);
+
   read_array_primvar(HdInstancerTokens->instanceTranslations, _translate);
   read_array_primvar(HdInstancerTokens->instanceScales, _scale);
   read_array_primvar(HdInstancerTokens->instanceTransforms, _instanceTransform);
@@ -109,46 +113,63 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
   }
 
   VtMatrix4dArray transforms;
-  transforms.resize(instanceIndices.size());
 
-  /* Atelier patch: the per-instance compose is pure math over disjoint
-   * array slots — millions of instances on production point instancers —
-   * and it used to run serially on the render thread. Parallelize. */
-  const int *const indices = instanceIndices.cdata();
-  const GfMatrix4d &xform = instanceTransform;
-  parallel_for(blocked_range<size_t>(0, instanceIndices.size(), 4096),
-               [&](const blocked_range<size_t> &r) {
-                 for (size_t i = r.begin(); i != r.end(); i++) {
-                   const int index = indices[i];
-                   /* Gf uses row vectors: apply per-instance transforms before the instancer. */
-                   GfMatrix4d transform = xform;
+  /* Atelier patch: the member arrays are shared across every prototype
+   * sync of this instancer, all running unlocked on USD's parallel
+   * workers (W6). Serialize their reads against each other and against
+   * SyncPrimvars on _stateLock, and go through const references so no
+   * copy-on-write detach (allocate + copy) happens at all — the
+   * non-const operator[] used to detach on every element access.
+   * instanceIndices and the xform are locals, safe to read unlocked. */
+  {
+    std::lock_guard<std::mutex> lock(_stateLock);
 
-                   if (index < _translate.size()) {
-                     GfMatrix4d translateMat(1);
-                     translateMat.SetTranslate(_translate[index]);
-                     transform = translateMat * transform;
+    transforms.resize(instanceIndices.size());
+
+    const int *const indices = instanceIndices.cdata();
+    const GfMatrix4d &xform = instanceTransform;
+    const VtVec3fArray &translate = _translate;
+    const VtVec4fArray &rotate = _rotate;
+    const VtVec3fArray &scale = _scale;
+    const VtMatrix4dArray &instanceTransforms = _instanceTransform;
+
+    /* Atelier patch: the per-instance compose is pure math over disjoint
+     * array slots — millions of instances on production point instancers —
+     * and it used to run serially on the render thread. Parallelize. */
+    parallel_for(blocked_range<size_t>(0, instanceIndices.size(), 4096),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t i = r.begin(); i != r.end(); i++) {
+                     const int index = indices[i];
+                     /* Gf uses row vectors: apply per-instance transforms before the instancer. */
+                     GfMatrix4d transform = xform;
+
+                     if (index < translate.size()) {
+                       GfMatrix4d translateMat(1);
+                       translateMat.SetTranslate(translate[index]);
+                       transform = translateMat * transform;
+                     }
+
+                     if (index < rotate.size()) {
+                       GfMatrix4d rotateMat(1);
+                       const GfVec4f &quat = rotate[index];
+                       rotateMat.SetRotate(GfQuatd(quat[0], quat[1], quat[2], quat[3]));
+                       transform = rotateMat * transform;
+                     }
+
+                     if (index < scale.size()) {
+                       GfMatrix4d scaleMat(1);
+                       scaleMat.SetScale(scale[index]);
+                       transform = scaleMat * transform;
+                     }
+
+                     if (index < instanceTransforms.size()) {
+                       transform = instanceTransforms[index] * transform;
+                     }
+
+                     transforms[i] = transform;
                    }
-
-                   if (index < _rotate.size()) {
-                     GfMatrix4d rotateMat(1);
-                     const GfVec4f &quat = _rotate[index];
-                     rotateMat.SetRotate(GfQuatd(quat[0], quat[1], quat[2], quat[3]));
-                     transform = rotateMat * transform;
-                   }
-
-                   if (index < _scale.size()) {
-                     GfMatrix4d scaleMat(1);
-                     scaleMat.SetScale(_scale[index]);
-                     transform = scaleMat * transform;
-                   }
-
-                   if (index < _instanceTransform.size()) {
-                     transform = _instanceTransform[index] * transform;
-                   }
-
-                   transforms[i] = transform;
-                 }
-               });
+                 });
+  }
 
   /* Recurse into the parent instancer. */
   VtMatrix4dArray resultTransforms;
