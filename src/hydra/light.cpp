@@ -73,9 +73,16 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     }
 
     _object->set_tfm(convert_transform(xform));
-    /* Atelier patch: a light's transform reaches the kernel through
-     * LightManager::device_update_lights -> Light::copy_to_kernel. */
-    _object->tag_update(lock.scene);
+    /* Atelier patch (0031/0042): a light's transform reaches the kernel
+     * through LightManager::device_update_lights -> Light::copy_to_kernel,
+     * which reads _object->get_tfm() directly. Light objects are never
+     * traceable in the BVH (Object::is_traceable() returns false for lights),
+     * so tagging light_manager directly updates the rotated light (including
+     * the camera-following viewport headlight in SIMPLE/COLOR modes) without
+     * dirtying object_manager — which previously defeated
+     * Scene::need_camera_only_reset() and forced a full Scene::reset() +
+     * 120k-object/Embree walk on every camera move. */
+    lock.scene->light_manager->tag_update(lock.scene, LightManager::LIGHT_MODIFIED);
   }
 
   if (*dirtyBits & (DirtyBits::DirtyParams | DirtyBits::DirtyTransform)) {
@@ -257,6 +264,12 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     _light->set_strength(strength);
     _light->set_is_enabled(visible);
 
+    if (_object->visibility_is_modified() || _object->light_set_membership_is_modified() ||
+        _object->shadow_set_membership_is_modified())
+    {
+      _object->tag_update(lock.scene);
+    }
+
     PopulateShaderGraph(lightDs, renderParam);
   }
   /* Need to update shader graph when transform changes in case transform was baked into it */
@@ -266,10 +279,21 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     PopulateShaderGraph(lightDs, renderParam);
   }
 
+  if (!(*dirtyBits & DirtyBits::DirtyParams) && _object->tfm_is_modified()) {
+    /* Transform-only light update was already forwarded to light_manager
+     * above; clear the object's modified state so it is not left stale. */
+    _object->clear_modified();
+  }
+
   if (_light->is_modified()) {
     _light->tag_update(lock.scene);
   }
-  static_cast<HdCyclesSession *>(renderParam)->MarkLightsDirty();
+  /* UpdateScene() in CommitResources only checks for background/dome lights
+   * and overall light presence (scanning all scene->objects under SceneLock).
+   * A pure transform update on a non-dome light cannot change either. */
+  if ((*dirtyBits & DirtyBits::DirtyParams) || _lightType == HdPrimTypeTokens->domeLight) {
+    static_cast<HdCyclesSession *>(renderParam)->MarkLightsDirty();
+  }
 
   *dirtyBits = DirtyBits::Clean;
 }
