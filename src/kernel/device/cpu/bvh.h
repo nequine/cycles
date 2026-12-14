@@ -55,11 +55,8 @@ using numhit_t = uint32_t;
                       RTC_FEATURE_FLAG_MOTION_BLUR | RTC_FEATURE_FLAG_ROUND_CATMULL_ROM_CURVE | \
                       RTC_FEATURE_FLAG_FLAT_CATMULL_ROM_CURVE | \
                       RTC_FEATURE_FLAG_ROUND_LINEAR_CURVE | \
-<<<<<<< HEAD
-                      RTC_FEATURE_FLAG_USER_GEOMETRY_CALLBACK_IN_ARGUMENTS)
-=======
+                      RTC_FEATURE_FLAG_USER_GEOMETRY_CALLBACK_IN_ARGUMENTS | \
                       RTC_FEATURE_FLAG_INSTANCE_ARRAY)
->>>>>>> 29a5a45c7 (Atelier: 0012-cycles-packed-instance-arrays)
 #endif
 
 #define EMBREE_IS_HAIR(x) (x & 1)

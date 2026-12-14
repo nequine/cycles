@@ -1946,11 +1946,11 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
       }
     }
 
-    if (!input) {
-      const std::string inputName = inputMapping ?
-                                        inputMapping->parameterName(dstSocketName, nullptr) :
-                                        dstSocketName.GetString();
+    const std::string inputName = inputMapping ?
+                                      inputMapping->parameterName(dstSocketName, nullptr) :
+                                      dstSocketName.GetString();
 
+    if (!input) {
       /* Find the input to connect to on the passed in node. */
       for (ShaderInput *in : nodeDesc.node->inputs) {
         if (string_iequals(in->socket_type.name.string(), inputName)) {
