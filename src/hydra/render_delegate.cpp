@@ -20,6 +20,9 @@
 #include "scene/integrator.h"
 #include "scene/scene.h"
 #include "session/session.h"
+#include "util/task.h"
+
+#include <cstdlib>
 
 #include <pxr/base/tf/getenv.h>
 #include <pxr/imaging/hd/renderSettingsSchema.h>
@@ -82,6 +85,25 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
   it = settings.find(HdCyclesRenderSettingsTokens->threads);
   if (it != settings.end()) {
     params.threads = VtValue::Cast<int>(it->second).GetWithDefault(params.threads);
+  }
+
+  // The viewport shares the machine with the GUI thread, and Cycles' workers
+  // run at the same priority as everything else (Cycles sets no thread
+  // priority anywhere). One worker per hardware thread leaves no core for the
+  // interface: the pane's own paints stretch from ~1 ms to 20-80 ms while a
+  // render is live (measured, docs/viewport-interactivity.md fix 41). Leave a
+  // fifth of the machine for the GUI. CYCLES_THREADS overrides; 0 keeps
+  // upstream's every-hardware-thread default.
+  if (params.threads <= 0) {
+    const std::string threadsEnv = TfGetenv("CYCLES_THREADS");
+    if (!threadsEnv.empty()) {
+      params.threads = atoi(threadsEnv.c_str());
+    }
+    else {
+      const int hardware = TaskScheduler::max_concurrency();
+      const int workers = (hardware * 4) / 5;
+      params.threads = workers > 0 ? workers : 1;
+    }
   }
 
   // Interactive viewport mode: enable the adaptive resolution divider, so a
