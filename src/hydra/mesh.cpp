@@ -295,8 +295,19 @@ void HdCyclesMesh::Gather(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits)
          _gathered.refineLevel > 0);
 
     if (subdivision) {
-      const HdSubdivisionTagsSchema subdivSchema = HdSubdivisionTagsSchema::GetFromParent(
-          prim.dataSource);
+      /* l'Atelier patch 0034: UsdImaging's scene-index layout nests
+       * subdivisionTags UNDER the mesh schema container
+       * (usdImaging/dataSourceMesh.cpp publishes it as
+       * HdMeshSchemaTokens->subdivisionTags), so the prim-level read this
+       * line used to be found nothing in a UsdImaging chain: creases and
+       * corners authored on ingested meshes never reached the OSD registry
+       * (measured: the prim-level schema is null end to end, and a
+       * fully-creased cube rendered as a smooth disc). The mesh-schema
+       * read hits UsdImaging's layout; the prim-level read stays as the
+       * fallback for flat (HAPD-style) chains. */
+      const HdSubdivisionTagsSchema subdivSchema =
+          meshSchema ? meshSchema.GetSubdivisionTags()
+                     : HdSubdivisionTagsSchema::GetFromParent(prim.dataSource);
       PxOsdSubdivTags subdivTags;
       if (auto ds = subdivSchema.GetInterpolateBoundary()) {
         subdivTags.SetVertexInterpolationRule(ds->GetTypedValue(0.0f));
@@ -330,6 +341,36 @@ void HdCyclesMesh::Gather(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits)
   }
 
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+
+  /* l'Atelier subdivision controls (docs/subdivision-plan.md SB5): the
+   * renderer-family dicing knobs ride constant primvars authored on the
+   * mesh (renderer-neutral levels ride legacy displayStyle, which this
+   * delegate already reads as refineLevel). Read on every gather so a
+   * primvar-only resync picks up changes; PopulateTopology applies them
+   * on topology syncs. Absent primvars keep the engine defaults. */
+  {
+    const VtValue rate =
+        ReadPrimvar(primvars, TfToken("cycles:subdivision:dicingRate"));
+    if (rate.IsHolding<float>()) {
+      _gathered.subdDicingRate = rate.Get<float>();
+    }
+    const VtValue space =
+        ReadPrimvar(primvars, TfToken("cycles:subdivision:adaptiveSpace"));
+    if (space.IsHolding<TfToken>()) {
+      const TfToken spaceToken = space.Get<TfToken>();
+      if (spaceToken == TfToken("object")) {
+        _gathered.subdAdaptiveSpace = Mesh::SUBDIVISION_ADAPTIVE_SPACE_OBJECT;
+      }
+      else if (spaceToken == TfToken("pixel")) {
+        _gathered.subdAdaptiveSpace = Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL;
+      }
+      else {
+        TF_WARN("Unknown cycles:subdivision:adaptiveSpace token '%s' on %s "
+                "(expected pixel or object), keeping the current value",
+                spaceToken.GetText(), GetId().GetText());
+      }
+    }
+  }
 
   if (dirtyBits & HdChangeTracker::DirtyPoints) {
     const VtValue value = ReadPrimvar(primvars, HdTokens->points);
@@ -812,7 +853,12 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
       }
     }
 
-    _geom->set_subd_dicing_rate(1.0f);
+    /* The hardcoded 1.0 was the only value the delegate ever produced;
+     * the gathered value keeps that default for meshes that author no
+     * primvar (patch 0034, docs/subdivision-plan.md). */
+    _geom->set_subd_dicing_rate(_gathered.subdDicingRate);
+    _geom->set_subd_adaptive_space(
+        static_cast<Mesh::SubdivisionAdaptiveSpace>(_gathered.subdAdaptiveSpace));
     _geom->set_subd_max_level(_topology.GetRefineLevel());
     if (!_instances.empty()) {
       _geom->set_subd_objecttoworld(_instances[0]->get_tfm());

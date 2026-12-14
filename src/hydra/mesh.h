@@ -68,6 +68,21 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
     PXR_NS::HdInterpolation normalsInterpolation = PXR_NS::HdInterpolationCount;
     PXR_NS::VtVec3fArray normalsData;
 
+    /* l'Atelier subdivision controls (docs/subdivision-plan.md SB5): the
+     * constant primvars cycles:subdivision:dicingRate (Float) and
+     * cycles:subdivision:adaptiveSpace (Token, pixel|object) authored by
+     * UsdGeoSettings. Defaults are the Cycles engine defaults, so meshes
+     * that author nothing render exactly as before the patch.
+     *
+     * The space is stored as the int mirror of ccl
+     * Mesh::SubdivisionAdaptiveSpace (0 pixel, 1 object — the declaration
+     * order in scene/mesh.h): this header sees ccl::Mesh forward-declared
+     * only (hydra/config.h), and including scene/mesh.h here pulls the
+     * whole scene header chain into every includer — measured: the
+     * include-order discipline of the hydra headers collapses. */
+    float subdDicingRate = 1.0f;
+    int subdAdaptiveSpace = 0;
+
     std::vector<GatheredPrimvar> primvars;
   };
 
