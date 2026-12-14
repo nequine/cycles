@@ -101,6 +101,16 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
 
     _light->set_normalize(false);
 
+    if (_lightType == HdPrimTypeTokens->distantLight) {
+      /* Cycles interprets the strength of a sun light as the radiance of the
+       * sun disc, so the contribution gets scaled by the disc's solid angle
+       * (~6e-5 for the default 0.5 degree USD angle). Normalize so strength
+       * is treated as irradiance, matching USD's DistantLight intensity
+       * semantics. Blender's Cycles integration enables normalization for
+       * sun lights by default for the same reason. */
+      _light->set_normalize(true);
+    }
+
     if (auto ds = GetTypedDataSource<bool>(lightDs, _tokens->visibleInPrimaryRay)) {
       if (ds->GetTypedValue(0.0f)) {
         _object->set_visibility(_object->get_visibility() | PATH_RAY_VISIBILITY_CAMERA);
