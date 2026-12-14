@@ -71,6 +71,21 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
                    const int channels,
                    bool isId = false);
 
+  // Write a source rect bilinear-upscaled at a destination offset (both
+  // given in their own coordinate spaces; the destination is clipped to
+  // the buffer). Used by the output driver when the render scheduler's
+  // resolution divider delivers the film at a fraction of the buffer
+  // size: the film is buffer/k, so a film-space tile (offset, size)
+  // maps to the buffer-space rect (offset*k, size*k). A partial tile at
+  // a nonzero film offset would otherwise land 1:1 at its divided-space
+  // offset - a mispositioned strip. Float32 formats upscale bilinearly;
+  // Int32 (id AOVs) nearest-neighbor (interpolating ids is meaningless).
+  void WriteScaledPixels(const float *pixels,
+                         const PXR_NS::GfVec2i &srcDims,
+                         const PXR_NS::GfVec2i &dstOffset,
+                         const PXR_NS::GfVec2i &dstDims,
+                         const int srcChannels);
+
  private:
   void _Deallocate() override;
 

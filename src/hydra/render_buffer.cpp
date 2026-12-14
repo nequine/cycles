@@ -282,4 +282,92 @@ void HdCyclesRenderBuffer::WritePixels(const float *srcPixels,
   }
 }
 
+void HdCyclesRenderBuffer::WriteScaledPixels(const float *srcPixels,
+                                             const GfVec2i &srcDims,
+                                             const GfVec2i &dstOffset,
+                                             const GfVec2i &dstDims,
+                                             const int srcChannels)
+{
+  if (srcDims[0] <= 0 || srcDims[1] <= 0 || dstDims[0] <= 0
+      || dstDims[1] <= 0) {
+    return;
+  }
+
+  // Destination rect clipped to the buffer (a k-scaled film-space rect
+  // can overrun by rounding at the film edge). The source is tile-local
+  // data: (0,0)-(srcDims).
+  const int dstX0 = std::max(0, dstOffset[0]);
+  const int dstY0 = std::max(0, dstOffset[1]);
+  const int dstX1 = std::min(int(_width), dstOffset[0] + dstDims[0]);
+  const int dstY1 = std::min(int(_height), dstOffset[1] + dstDims[1]);
+  if (dstX0 >= dstX1 || dstY0 >= dstY1) {
+    return;
+  }
+
+  const float scaleX = static_cast<float>(srcDims[0])
+      / static_cast<float>(dstDims[0]);
+  const float scaleY = static_cast<float>(srcDims[1])
+      / static_cast<float>(dstDims[1]);
+
+  if (_format == HdFormatInt32) {
+    // ID AOVs (primId): nearest-neighbor — interpolating ids is
+    // meaningless; each destination pixel takes its nearest source id.
+    // The -1 matches IdConversion (the buffer stores pass_id - 1, the
+    // Hydra primId convention the 1:1 path applies).
+    int *const dstPixels = static_cast<int *>(Map());
+    for (int y = dstY0; y < dstY1; ++y) {
+      const int sy = std::min(
+          srcDims[1] - 1, static_cast<int>(
+              static_cast<float>(y - dstOffset[1]) * scaleY));
+      for (int x = dstX0; x < dstX1; ++x) {
+        const int sx = std::min(
+            srcDims[0] - 1, static_cast<int>(
+                static_cast<float>(x - dstOffset[0]) * scaleX));
+        dstPixels[size_t(y) * _width + x] =
+            static_cast<int>(srcPixels[size_t(sy) * srcDims[0] + sx]) - 1;
+      }
+    }
+    Unmap();
+    return;
+  }
+
+  if (_format < HdFormatFloat32 || _format > HdFormatFloat32Vec4) {
+    // Only the float formats the AOV pipeline allocates; anything else is
+    // left to the caller's plain WritePixels path.
+    return;
+  }
+
+  const int dstChannels = 1 + (_format - HdFormatFloat32);
+  const int channels = std::min(srcChannels, dstChannels);
+  float *const dstPixels = static_cast<float *>(Map());
+
+  for (int y = dstY0; y < dstY1; ++y) {
+    const float v = (static_cast<float>(y - dstOffset[1]) + 0.5f) * scaleY
+        - 0.5f;
+    const int y0 = std::max(0, static_cast<int>(std::floor(v)));
+    const int y1 = std::min(srcDims[1] - 1, y0 + 1);
+    const float ty = std::min(1.0f, std::max(0.0f, v - static_cast<float>(y0)));
+    for (int x = dstX0; x < dstX1; ++x) {
+      const float u = (static_cast<float>(x - dstOffset[0]) + 0.5f) * scaleX
+          - 0.5f;
+      const int x0 = std::max(0, static_cast<int>(std::floor(u)));
+      const int x1 = std::min(srcDims[0] - 1, x0 + 1);
+      const float tx = std::min(1.0f, std::max(0.0f, u - static_cast<float>(x0)));
+      const float *srcRow0 =
+          srcPixels + (size_t(y0) * srcDims[0] + x0) * srcChannels;
+      const float *srcRow1 =
+          srcPixels + (size_t(y1) * srcDims[0] + x0) * srcChannels;
+      const float *srcNext0 = srcRow0 + srcChannels;
+      const float *srcNext1 = srcRow1 + srcChannels;
+      float *const dst = dstPixels + (size_t(y) * _width + x) * dstChannels;
+      for (int c = 0; c < channels; ++c) {
+        const float a = srcRow0[c] + (srcNext0[c] - srcRow0[c]) * tx;
+        const float b = srcRow1[c] + (srcNext1[c] - srcRow1[c]) * tx;
+        dst[c] = a + (b - a) * ty;
+      }
+    }
+  }
+  Unmap();
+}
+
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
