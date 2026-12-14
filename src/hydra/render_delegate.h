@@ -20,6 +20,8 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     (stageUpAxis) \
     ((device, "cycles:device")) \
     ((threads, "cycles:threads")) \
+    ((interactive, "cycles:interactive")) \
+    ((navigating, "cycles:navigating")) \
     ((timeLimit, "cycles:time_limit")) \
     ((samples, "cycles:samples")) \
     ((sampleOffset, "cycles:sample_offset"))
@@ -55,8 +57,15 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
 
   bool IsPauseSupported() const override;
 
+  bool IsPaused() const override;
+
   bool Pause() override;
   bool Resume() override;
+
+  bool IsStopSupported() const override;
+  bool IsStopped() const override;
+  bool Stop(bool blocking = true) override;
+  bool Restart() override;
 
   PXR_NS::HdRenderPassSharedPtr CreateRenderPass(
       PXR_NS::HdRenderIndex *index, const PXR_NS::HdRprimCollection &collection) override;
@@ -96,6 +105,9 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
  private:
   PXR_NS::Hgi *_hgi = nullptr;
   std::unique_ptr<HdCyclesSession> _renderParam;
+  bool _paused = false;
+  bool _stopped = false;
+  bool _navigating = false;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

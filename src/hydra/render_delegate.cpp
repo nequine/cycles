@@ -71,7 +71,6 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
   /* Tiles are written to disk and merged at the end, which this session does not
    * handle. */
   params.use_auto_tile = false;
-  params.use_resolution_divider = false;
 
   HdRenderSettingsMap::const_iterator it;
 
@@ -79,6 +78,22 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
   it = settings.find(HdCyclesRenderSettingsTokens->threads);
   if (it != settings.end()) {
     params.threads = VtValue::Cast<int>(it->second).GetWithDefault(params.threads);
+  }
+
+  // Interactive viewport mode: enable the adaptive resolution divider, so a
+  // reset (camera move, setting change) shows a low-resolution frame first
+  // and refines to full resolution while idle. Chosen via the
+  // "cycles:interactive" render setting at delegate creation, or the
+  // CYCLES_INTERACTIVE environment (like CYCLES_DEVICE).
+  it = settings.find(HdCyclesRenderSettingsTokens->interactive);
+  if (it != settings.end()) {
+    params.use_resolution_divider = VtValue::Cast<bool>(it->second).GetWithDefault(false);
+  }
+  else {
+    const std::string interactiveEnv = TfGetenv("CYCLES_INTERACTIVE");
+    params.use_resolution_divider = !interactiveEnv.empty() &&
+                                    interactiveEnv != "0" &&
+                                    interactiveEnv != "false";
   }
 
   // Get the Cycles device from settings or environment, falling back to CPU
@@ -134,7 +149,8 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
   for (const auto &setting : settingsMap) {
     // Skip over the settings known to be used for initialization only
     if (setting.first == HdCyclesRenderSettingsTokens->device ||
-        setting.first == HdCyclesRenderSettingsTokens->threads)
+        setting.first == HdCyclesRenderSettingsTokens->threads ||
+        setting.first == HdCyclesRenderSettingsTokens->interactive)
     {
       continue;
     }
@@ -194,15 +210,65 @@ bool HdCyclesDelegate::IsPauseSupported() const
   return true;
 }
 
+bool HdCyclesDelegate::IsPaused() const
+{
+  return _paused;
+}
+
 bool HdCyclesDelegate::Pause()
 {
   _renderParam->session->set_pause(true);
+  _paused = true;
   return true;
 }
 
 bool HdCyclesDelegate::Resume()
 {
   _renderParam->session->set_pause(false);
+  _paused = false;
+  return true;
+}
+
+bool HdCyclesDelegate::IsStopSupported() const
+{
+  return true;
+}
+
+bool HdCyclesDelegate::IsStopped() const
+{
+  return _stopped;
+}
+
+bool HdCyclesDelegate::Stop(bool /*blocking*/)
+{
+  // Cancel the render thread, keeping the render buffers and the scene
+  // intact. The last written image remains available for reading, and
+  // rendering continues where it was stopped when Restart() is called.
+  _renderParam->session->cancel(/*quick=*/true);
+
+  // Cycles flushes a canceled tile through write_render_tile, which marks the
+  // render buffers converged; a stopped render is not finished, so clear the
+  // flag again to keep Hydra clients pumping until a real completion.
+  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
+    if (auto *const renderBuffer =
+            static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer))
+    {
+      renderBuffer->SetConverged(false);
+    }
+  }
+
+  _stopped = true;
+  return true;
+}
+
+bool HdCyclesDelegate::Restart()
+{
+  // Clear the cancel state set by Stop(), so the render pass can run and
+  // the session thread can resume path tracing. Samples accumulated
+  // before Stop() are preserved.
+  _renderParam->session->progress.reset();
+  _renderParam->session->start();
+  _stopped = false;
   return true;
 }
 
@@ -395,6 +461,16 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       HdCyclesRenderSettingsTokens->sampleOffset,
       VtValue(0),
   });
+  descriptors.push_back({
+      "Interactive Viewport",
+      HdCyclesRenderSettingsTokens->interactive,
+      VtValue(false),
+  });
+  descriptors.push_back({
+      "Navigating",
+      HdCyclesRenderSettingsTokens->navigating,
+      VtValue(false),
+  });
 
   for (const SocketType &socket : scene->integrator->type->inputs) {
     descriptors.push_back({socket.ui_name.string(),
@@ -427,6 +503,10 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     int samples = VtValue::Cast<int>(value).GetWithDefault(session->params.samples);
     samples = std::min(std::max(1, samples), max_samples);
     session->set_samples(samples);
+    // A new sample budget must restart convergence tracking: without a
+    // settings-version bump the render buffers stay marked converged and
+    // Hydra clients stop drawing while Cycles refines in the background.
+    ++_settingsVersion;
   }
   else if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
     session->params.sample_subset_offset = VtValue::Cast<int>(value).GetWithDefault(
@@ -434,6 +514,13 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     session->params.sample_subset_length = Integrator::MAX_SAMPLES;
     session->params.use_sample_subset = session->params.sample_subset_offset > 0;
     ++_settingsVersion;
+  }
+  else if (key == HdCyclesRenderSettingsTokens->navigating) {
+    // Transient viewport state, not a persistent render setting: tells the
+    // session the user is navigating, so background work (image cache
+    // eviction) does not thrash while the camera is in motion.
+    _navigating = VtValue::Cast<bool>(value).GetWithDefault(false);
+    session->set_navigating(_navigating);
   }
   else {
     const std::string &keyString = key.GetString();
@@ -472,6 +559,12 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
   }
   if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
     return VtValue((session->params.use_sample_subset) ? session->params.sample_subset_offset : 0);
+  }
+  if (key == HdCyclesRenderSettingsTokens->interactive) {
+    return VtValue(session->params.use_resolution_divider);
+  }
+  if (key == HdCyclesRenderSettingsTokens->navigating) {
+    return VtValue(_navigating);
   }
 
   const std::string &keyString = key.GetString();
