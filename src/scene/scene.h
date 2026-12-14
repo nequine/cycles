@@ -84,7 +84,7 @@ class SceneParams {
   /* Use tx files if they exist. */
   bool use_texture_cache = true;
   /* Auto generate tx files. */
-  bool auto_texture_cache = false;
+  bool auto_texture_cache = true;
   /* Relative (to the image file) or absolute directory for auto generating tx files. */
   std::string texture_cache_path;
 
