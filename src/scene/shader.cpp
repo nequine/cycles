@@ -787,6 +787,7 @@ void ShaderManager::add_default(Scene *scene)
     unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
 
     PrincipledVolumeNode *principled = graph->create_node<PrincipledVolumeNode>();
+    principled->set_density_attribute(ustring("density"));
 
     graph->connect(principled->output("Volume"), graph->output()->input("Volume"));
 

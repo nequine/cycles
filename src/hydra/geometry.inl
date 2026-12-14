@@ -277,6 +277,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     if (material && material->GetCyclesShader()) {
       usedShaders[0] = material->GetCyclesShader();
     }
+    else if (_geom->geometry_type == Geometry::VOLUME) {
+      usedShaders[0] = lock.scene->default_volume;
+    }
     else {
       usedShaders[0] = lock.scene->default_surface;
     }
