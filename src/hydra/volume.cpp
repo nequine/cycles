@@ -56,15 +56,14 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
 
         const AttributeStandard std = Attribute::name_volume_standard(name);
 
-        // Skip attributes that are not needed
-        if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
-            _geom->need_attribute(scene, name))
-        {
-          Attribute *const attr = (std != ATTR_STD_NONE) ?
-                                      _geom->attributes.add(std) :
-                                      _geom->attributes.add(name, TypeFloat, ATTR_ELEMENT_VOXEL);
-          attr->data_voxel_for_write() = openvdbAsset->GetImageHandle();
-        }
+        /* Always attach explicitly bound USD volume fields: during initial
+         * Hydra Sync, ShaderGraph::finalize() has not yet populated
+         * shader->attributes, so Geometry::need_attribute() returns false and
+         * drops every OpenVDB grid on the first render. */
+        Attribute *const attr = (std != ATTR_STD_NONE) ?
+                                    _geom->attributes.add(std) :
+                                    _geom->attributes.add(name, TypeFloat, ATTR_ELEMENT_VOXEL);
+        attr->data_voxel_for_write() = openvdbAsset->GetImageHandle();
       }
     }
 
