@@ -23,11 +23,15 @@ RenderScheduler::RenderScheduler(TileManager &tile_manager, const SessionParams 
       background_(params.background),
       pixel_size_(params.pixel_size),
       tile_manager_(tile_manager),
-      // Atelier patch 0009: the divider's usability depends on the
+      // Atelier patch 0009/0026: the divider's usability depends on the
       // upscaled frame staying legible. 1/8 (upstream's start) reads as
-      // a corrupted viewport on heavy scenes; 1/2 is a 4x pixel
-      // reduction during navigation with a barely visible upscale.
-      default_start_resolution_divider_(params.use_resolution_divider ? pixel_size_ * 2 : 0)
+      // a corrupted viewport on heavy scenes. 1/2 kept swap feedback too
+      // slow on heavy scenes (~300s/sample full-res on the island probe:
+      // a 2-sample half-res first work is 2+ minutes before the first
+      // published frame). 1/4 is the compromise: crisp enough after the
+      // 0007/0010 upscale, and the drop-down chain below still
+      // terminates (it only does while default >= 4 * pixel_size).
+      default_start_resolution_divider_(params.use_resolution_divider ? pixel_size_ * 4 : 0)
 {
   use_progressive_noise_floor_ = !background_;
 }
@@ -887,6 +891,14 @@ static inline uint round_num_samples_to_power_of_2(const uint num_samples)
 int RenderScheduler::get_num_samples_to_path_trace() const
 {
   if (state_.resolution_divider != pixel_size_) {
+    /* Atelier patch 0026: the first work after a reset renders a single sample, mirroring the
+     * full-resolution rule below. The navigation sample count otherwise scales with the divider
+     * (up to 4), which on heavy scenes delays the first published frame by that factor - a
+     * 4-sample work at divider 5 on the island probe is ~50s where 1 sample is ~12s. Feedback
+     * first, refinement after. */
+    if (state_.num_rendered_samples == 0) {
+      return 1;
+    }
     return get_num_samples_during_navigation(state_.resolution_divider);
   }
 
@@ -1222,11 +1234,13 @@ void RenderScheduler::update_start_resolution_divider()
    * render time is somewhere on a boundary between two resolutions. */
 
   /* Don't let resolution drop below the desired one. It's better to be slow than provide an
-   * unreadable viewport render. Atelier patch 0009: additionally hard-cap the divider at
-   * pixel_size * 2 — the legibility bound from the constructor comment applies to the
-   * timing-driven recalculation as well. */
-  start_resolution_divider_ = min(resolution_divider_for_update,
-                                  min(max_res_divider_for_desired_size, pixel_size_ * 2));
+   * unreadable viewport render. Atelier patch 0026: the timing-driven divider must be allowed to
+   * escalate past 2 on heavy scenes - patch 0009's hard cap at pixel_size * 2 defeated its
+   * purpose there (the measured per-sample time calls for a divider around 50 on the island
+   * probe; the legibility bound above is the only cap we keep). The upscale path
+   * (patches 0007/0010, with the scaler fix in 0022) publishes a coherent full-size frame at
+   * any divider, so a higher divider degrades to blur, not corruption. */
+  start_resolution_divider_ = min(resolution_divider_for_update, max_res_divider_for_desired_size);
 
   LOG_DEBUG << "Calculated resolution divider is " << start_resolution_divider_;
 }
