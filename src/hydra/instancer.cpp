@@ -116,22 +116,42 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
 
   /* Atelier patch: the member arrays are shared across every prototype
    * sync of this instancer, all running unlocked on USD's parallel
-   * workers (W6). Serialize their reads against each other and against
-   * SyncPrimvars on _stateLock, and go through const references so no
-   * copy-on-write detach (allocate + copy) happens at all — the
-   * non-const operator[] used to detach on every element access.
+   * workers (W6). Snapshot them under _stateLock (VtArray assignment
+   * is a refcounted alias - no copy, and a later SyncPrimvars write
+   * replaces the member's storage rather than mutating it, so the
+   * snapshot stays valid), then compose UNLOCKED: the compose is a tbb
+   * parallel_for, and waiting on it while holding _stateLock deadlocks.
+   * The wait lets TBB work-stealing run another prototype's rprim sync
+   * on this same thread, which re-enters ComputeInstanceTransforms and
+   * tries to take the mutex it already holds - every other worker ends
+   * up blocked on the same mutex (the island's shared instancers hang
+   * the whole sync; caught in a live sample, threads parked in
+   * __psynch_mutexwait under ComputeInstanceTransforms).
    * instanceIndices and the xform are locals, safe to read unlocked. */
+  /* The snapshots are read through const references below: the
+   * non-const operator[] detaches (allocate + copy) on every element
+   * access from inside the parallel compose - concurrently, across
+   * workers. */
+  VtVec3fArray translateSnapshot;
+  VtVec4fArray rotateSnapshot;
+  VtVec3fArray scaleSnapshot;
+  VtMatrix4dArray instanceTransformsSnapshot;
   {
     std::lock_guard<std::mutex> lock(_stateLock);
+    translateSnapshot = _translate;
+    rotateSnapshot = _rotate;
+    scaleSnapshot = _scale;
+    instanceTransformsSnapshot = _instanceTransform;
+  }
+  const VtVec3fArray &translate = translateSnapshot;
+  const VtVec4fArray &rotate = rotateSnapshot;
+  const VtVec3fArray &scale = scaleSnapshot;
+  const VtMatrix4dArray &instanceTransforms = instanceTransformsSnapshot;
 
-    transforms.resize(instanceIndices.size());
+  transforms.resize(instanceIndices.size());
 
-    const int *const indices = instanceIndices.cdata();
-    const GfMatrix4d &xform = instanceTransform;
-    const VtVec3fArray &translate = _translate;
-    const VtVec4fArray &rotate = _rotate;
-    const VtVec3fArray &scale = _scale;
-    const VtMatrix4dArray &instanceTransforms = _instanceTransform;
+  const int *const indices = instanceIndices.cdata();
+  const GfMatrix4d &xform = instanceTransform;
 
     /* Atelier patch: the per-instance compose is pure math over disjoint
      * array slots — millions of instances on production point instancers —
@@ -169,7 +189,6 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
                      transforms[i] = transform;
                    }
                  });
-  }
 
   /* Recurse into the parent instancer. */
   VtMatrix4dArray resultTransforms;
