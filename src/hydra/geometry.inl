@@ -15,6 +15,7 @@
 #include "scene/volume.h"
 #include "session/session.h"
 #include "util/hash.h"
+#include "util/tbb.h"
 
 #include <pxr/base/tf/getenv.h>
 #include <type_traits>
@@ -193,9 +194,18 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       _instances.resize(1);
 
       prototype->instance_tfm.resize(transforms.size());
-      for (size_t i = 0; i < transforms.size(); ++i) {
-        prototype->instance_tfm[i] = convert_transform(_geomTransform * transforms[i]);
-      }
+      const GfMatrix4d &geomTransform = _geomTransform;
+      Transform *const packedTfm = prototype->instance_tfm.data();
+      const GfMatrix4d *const transformsData = transforms.cdata();
+      const size_t numTfms = transforms.size();
+      /* Atelier patch: pure math over disjoint slots, up to tens of
+       * millions of instances — parallelize the compose. */
+      parallel_for(blocked_range<size_t>(0, numTfms, 4096),
+                   [&](const blocked_range<size_t> &r) {
+                     for (size_t i = r.begin(); i != r.end(); i++) {
+                       packedTfm[i] = convert_transform(geomTransform * transformsData[i]);
+                     }
+                   });
       // The prototype's own transform no longer places anything; per-hit
       // transforms come from the packed array.
       prototype->set_tfm(transform_identity());

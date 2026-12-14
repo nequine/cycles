@@ -6,6 +6,8 @@
 #include "hydra/instancer.h"
 #include "hydra/util.h"
 
+#include "util/tbb.h"
+
 #include <pxr/base/gf/quatd.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
@@ -107,37 +109,46 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
   }
 
   VtMatrix4dArray transforms;
-  transforms.reserve(instanceIndices.size());
+  transforms.resize(instanceIndices.size());
 
-  for (const int index : instanceIndices) {
-    /* Gf uses row vectors: apply per-instance transforms before the instancer. */
-    GfMatrix4d transform = instanceTransform;
+  /* Atelier patch: the per-instance compose is pure math over disjoint
+   * array slots — millions of instances on production point instancers —
+   * and it used to run serially on the render thread. Parallelize. */
+  const int *const indices = instanceIndices.cdata();
+  const GfMatrix4d &xform = instanceTransform;
+  parallel_for(blocked_range<size_t>(0, instanceIndices.size(), 4096),
+               [&](const blocked_range<size_t> &r) {
+                 for (size_t i = r.begin(); i != r.end(); i++) {
+                   const int index = indices[i];
+                   /* Gf uses row vectors: apply per-instance transforms before the instancer. */
+                   GfMatrix4d transform = xform;
 
-    if (index < _translate.size()) {
-      GfMatrix4d translateMat(1);
-      translateMat.SetTranslate(_translate[index]);
-      transform = translateMat * transform;
-    }
+                   if (index < _translate.size()) {
+                     GfMatrix4d translateMat(1);
+                     translateMat.SetTranslate(_translate[index]);
+                     transform = translateMat * transform;
+                   }
 
-    if (index < _rotate.size()) {
-      GfMatrix4d rotateMat(1);
-      const GfVec4f &quat = _rotate[index];
-      rotateMat.SetRotate(GfQuatd(quat[0], quat[1], quat[2], quat[3]));
-      transform = rotateMat * transform;
-    }
+                   if (index < _rotate.size()) {
+                     GfMatrix4d rotateMat(1);
+                     const GfVec4f &quat = _rotate[index];
+                     rotateMat.SetRotate(GfQuatd(quat[0], quat[1], quat[2], quat[3]));
+                     transform = rotateMat * transform;
+                   }
 
-    if (index < _scale.size()) {
-      GfMatrix4d scaleMat(1);
-      scaleMat.SetScale(_scale[index]);
-      transform = scaleMat * transform;
-    }
+                   if (index < _scale.size()) {
+                     GfMatrix4d scaleMat(1);
+                     scaleMat.SetScale(_scale[index]);
+                     transform = scaleMat * transform;
+                   }
 
-    if (index < _instanceTransform.size()) {
-      transform = _instanceTransform[index] * transform;
-    }
+                   if (index < _instanceTransform.size()) {
+                     transform = _instanceTransform[index] * transform;
+                   }
 
-    transforms.push_back(transform);
-  }
+                   transforms[i] = transform;
+                 }
+               });
 
   /* Recurse into the parent instancer. */
   VtMatrix4dArray resultTransforms;
@@ -158,11 +169,19 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
     auto *const parentInstancer = static_cast<HdCyclesInstancer *>(
         sceneDelegate->GetRenderIndex().GetInstancer(parentId));
     if (parentInstancer) {
-      for (const GfMatrix4d &parentTransform : parentInstancer->ComputeInstanceTransforms(id)) {
-        for (const GfMatrix4d &localTransform : transforms) {
-          resultTransforms.push_back(localTransform * parentTransform);
-        }
-      }
+      const VtMatrix4dArray parentTransforms = parentInstancer->ComputeInstanceTransforms(id);
+      const size_t parentCount = parentTransforms.size();
+      const size_t localCount = transforms.size();
+      resultTransforms.resize(parentCount * localCount);
+      /* Nested instancing flattens by multiplication; also pure math over
+       * disjoint slots (Atelier patch: parallelize). */
+      parallel_for(blocked_range<size_t>(0, parentCount * localCount, 4096),
+                   [&](const blocked_range<size_t> &r) {
+                     for (size_t i = r.begin(); i != r.end(); i++) {
+                       resultTransforms[i] =
+                           transforms[i % localCount] * parentTransforms[i / localCount];
+                     }
+                   });
       return resultTransforms;
     }
   }

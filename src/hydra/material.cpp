@@ -21,6 +21,8 @@
 #include <pxr/imaging/hd/sceneDelegate.h>
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_set>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -332,7 +334,22 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
     else {
       unique_ptr<ShaderGraph> graph;
       if (!network) {
-        TF_WARN("Could not get a material network for %s.", id.GetText());
+        /* Atelier patch: production scenes carry thousands of per-prim
+         * material networks that all fail translation (the island has one
+         * material prim per prototype mesh, every one of them untranslatable
+         * today) — TF_WARN per prim floods stderr with blocking stdio writes
+         * on the render thread and re-fires on every resync. Warn once per
+         * material prim path instead. */
+        static std::mutex s_warned_mutex;
+        static std::unordered_set<SdfPath, SdfPath::Hash> s_warned;
+        bool already_warned = false;
+        {
+          std::lock_guard<std::mutex> lock(s_warned_mutex);
+          already_warned = !s_warned.insert(id).second;
+        }
+        if (!already_warned) {
+          TF_WARN("Could not get a material network for %s.", id.GetText());
+        }
       }
       else {
         graph = BuildShaderGraph(network);

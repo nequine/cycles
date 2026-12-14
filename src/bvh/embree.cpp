@@ -30,6 +30,7 @@
 #  include "util/log.h"
 #  include "util/progress.h"
 #  include "util/stats.h"
+#  include "util/tbb.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -364,12 +365,17 @@ void BVHEmbree::add_instance_array(Object *ob, const int i)
                                                    3 * 4 * sizeof(float),
                                                    num_instances);
   if (transforms) {
-    char *dst = static_cast<char *>(transforms);
-    for (size_t inst = 0; inst < num_instances; inst++) {
-      memcpy(dst + inst * 3 * 4 * sizeof(float),
-             &ob->instance_tfm[inst],
-             3 * 4 * sizeof(float));
-    }
+    /* Atelier patch: tens of millions of instances — parallelize the copy. */
+    char *const dst = static_cast<char *>(transforms);
+    const Transform *const src = ob->instance_tfm.data();
+    parallel_for(blocked_range<size_t>(0, num_instances, 65536),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t inst = r.begin(); inst != r.end(); inst++) {
+                     memcpy(dst + inst * 3 * 4 * sizeof(float),
+                            &src[inst],
+                            3 * 4 * sizeof(float));
+                   }
+                 });
   }
 
 #  if RTC_VERSION >= 40400
@@ -851,7 +857,42 @@ void BVHEmbree::refit(Progress &progress)
   /* Update all vertex buffers, then tell Embree to rebuild/-fit the BVHs. */
   unsigned geom_id = 0;
   for (Object *ob : objects) {
-    if (!params.top_level || (ob->is_traceable() && !ob->get_geometry()->is_instanced())) {
+    /* Atelier patch: at the top level, instanced objects carry their
+     * transform on the instance (or instance-array) geometry — a
+     * transform-only refit updates those in place instead of rebuilding
+     * the whole scene over every instance (docs/cycles-instancing.md §7).
+     * Hidden objects are not attached (build-time culling, patch 0011), so
+     * the geometry handle is null for their slots. */
+    if (params.top_level && ob->is_traceable() && ob->get_geometry()->is_instanced() &&
+        !ob->use_motion())
+    {
+      RTCGeometry geom = rtcGetGeometry(scene, geom_id);
+      if (geom) {
+        if (ob->is_packed()) {
+          void *const transforms = rtcGetGeometryBufferData(
+              geom, RTC_BUFFER_TYPE_TRANSFORM, 0);
+          if (transforms) {
+            const size_t num_instances = ob->instance_tfm.size();
+            char *const dst = static_cast<char *>(transforms);
+            const Transform *const src = ob->instance_tfm.data();
+            parallel_for(blocked_range<size_t>(0, num_instances, 65536),
+                         [&](const blocked_range<size_t> &r) {
+                           for (size_t inst = r.begin(); inst != r.end(); inst++) {
+                             memcpy(dst + inst * 3 * 4 * sizeof(float),
+                                    &src[inst],
+                                    3 * 4 * sizeof(float));
+                           }
+                         });
+          }
+        }
+        else {
+          rtcSetGeometryTransform(
+              geom, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, (const float *)&ob->get_tfm());
+        }
+        rtcCommitGeometry(geom);
+      }
+    }
+    else if (!params.top_level || (ob->is_traceable() && !ob->get_geometry()->is_instanced())) {
       Geometry *geom = ob->get_geometry();
 
       if (geom->is_mesh() || geom->is_volume()) {

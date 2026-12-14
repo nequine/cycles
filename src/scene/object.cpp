@@ -907,11 +907,22 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
       Transform *instance_tfm_data = dscene->instance_tfm.alloc(num_instances);
       Transform *instance_itfm_data = dscene->instance_itfm.alloc(num_instances);
       for (Object *ob : scene->objects) {
-        for (size_t i = 0; i < ob->instance_tfm.size(); i++) {
-          instance_tfm_data[ob->instance_offset + i] = ob->instance_tfm[i];
-          instance_itfm_data[ob->instance_offset + i] =
-              transform_inverse(ob->instance_tfm[i]);
+        const size_t count = ob->instance_tfm.size();
+        if (count == 0) {
+          continue;
         }
+        memcpy(instance_tfm_data + ob->instance_offset,
+               ob->instance_tfm.data(),
+               count * sizeof(Transform));
+        /* Atelier patch: inverting millions of per-instance transforms is
+         * pure math over disjoint slots — parallelize. */
+        parallel_for(blocked_range<size_t>(0, count, 65536),
+                     [&](const blocked_range<size_t> &r) {
+                       for (size_t i = r.begin(); i != r.end(); i++) {
+                         instance_itfm_data[ob->instance_offset + i] =
+                             transform_inverse(ob->instance_tfm[i]);
+                       }
+                     });
       }
     }
     state.have_packed_instances = (num_instances > 0);

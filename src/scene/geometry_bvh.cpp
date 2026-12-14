@@ -115,9 +115,22 @@ void GeometryManager::device_update_bvh(Device *device,
 
   LOG_INFO << "Using " << bvh_layout_name(bparams.bvh_layout) << " layout.";
 
-  const bool can_refit = scene->bvh != nullptr && scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
+  /* Atelier patch: Embree can also refit the top-level scene — but only for
+   * transform-only updates. Visibility changes require a rebuild here
+   * (fully-hidden objects are culled at build time, patch 0011 — they are
+   * not attached), added/removed objects change the geometry set, and
+   * motion-blurred instance transforms would need per-step updates.
+   * OptiX/Metal keep their existing conditions untouched. */
+  const bool objects_changed = (update_flags & (GEOMETRY_ADDED | GEOMETRY_REMOVED)) != 0;
+  const bool embree_can_refit = !objects_changed && (update_flags & VISIBILITY_MODIFIED) == 0 &&
+                                scene->need_motion() == Scene::MOTION_NONE;
+
+  const bool can_refit = scene->bvh != nullptr &&
+                         scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
                          (bparams.bvh_layout == BVHLayout::BVH_LAYOUT_OPTIX ||
-                          bparams.bvh_layout == BVHLayout::BVH_LAYOUT_METAL);
+                          bparams.bvh_layout == BVHLayout::BVH_LAYOUT_METAL ||
+                          (bparams.bvh_layout == BVHLayout::BVH_LAYOUT_EMBREE &&
+                           embree_can_refit));
 
   BVH *bvh = scene->bvh.get();
   if (bvh == nullptr) {
