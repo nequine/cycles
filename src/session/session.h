@@ -140,6 +140,16 @@ class Session {
   bool ready_to_reset();
   void reset(const SessionParams &session_params, const BufferParams &buffer_params);
 
+  /* Atelier patch 0036: the camera-only restart (render_pass.cpp's
+   * camera_only gate). The full reset() protocol with the scene tags
+   * removed — the accumulation restart (the delayed buffer reset, the
+   * scheduler reset, the render-loop reschedule, the kernel-camera
+   * push by the session thread), minus Scene::reset()'s UPDATE_ALL tag
+   * storm and the device_update walk it triggers. A camera-only change
+   * moves no manager state (render_pass.cpp's gate proves it); the
+   * walk beside a clean scene is the navigation floor this skips. */
+  void reset_camera();
+
   void set_pause(bool pause);
   void set_navigating(bool navigating);
 

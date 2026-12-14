@@ -484,11 +484,11 @@ bool Scene::need_update()
   return (need_reset() || film->is_modified());
 }
 
-bool Scene::need_data_update()
+bool Scene::need_data_update(const bool check_light)
 {
   return (
       background->is_modified() || image_manager->need_update() || object_manager->need_update() ||
-      geometry_manager->need_update() || light_manager->need_update() ||
+      geometry_manager->need_update() || (check_light && light_manager->need_update()) ||
       lookup_tables->need_update() || integrator->is_modified() || shader_manager->need_update() ||
       particle_system_manager->need_update() || bake_manager->need_update() ||
       film->is_modified() || procedural_manager->need_update() || scene_attribute->is_modified());
@@ -497,6 +497,16 @@ bool Scene::need_data_update()
 bool Scene::need_reset(const bool check_camera)
 {
   return need_data_update() || (check_camera && camera->is_modified());
+}
+
+bool Scene::need_camera_only_reset()
+{
+  /* The light manager is excluded: the viewport light rides the camera
+   * (Atelier's shading scene index re-authors it on every camera
+   * publish), so a navigation dirties it by design. Its own tag_update
+   * schedules the device update; Scene::reset()'s UPDATE_ALL over every
+   * other manager is what the cheap path exists to skip. */
+  return !need_data_update(false) && camera->is_modified();
 }
 
 void Scene::reset()

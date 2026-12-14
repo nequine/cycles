@@ -477,6 +477,14 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
     status += " | " + substatus;
   }
 
+  // Atelier patch 0036: the reset-path attribution. A camera move that
+  // takes the cheap path bumps atelierCameraOnlyResets and leaves
+  // atelierFullResets alone; the full path does the opposite. The image
+  // cannot tell the two apart, so the gate reads these.
+  unsigned int cameraOnlyResets = 0;
+  unsigned int fullResets = 0;
+  GetResetCounts(cameraOnlyResets, fullResets);
+
   return {{"rendererName", VtValue("Cycles")},
           {"rendererVersion", VtValue(GfVec3i(0, 0, 0))},
           {"percentDone", VtValue(floor_to_int(fractionDone * 100))},
@@ -485,6 +493,8 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"peakMemory", VtValue(stats.mem_peak)},
           {"totalClockTime", VtValue(totalTime)},
           {"totalMemory", VtValue(stats.mem_used)},
+          {"atelierCameraOnlyResets", VtValue(static_cast<int>(cameraOnlyResets))},
+          {"atelierFullResets", VtValue(static_cast<int>(fullResets))},
           {"renderProgressAnnotation", VtValue(status)}};
 }
 

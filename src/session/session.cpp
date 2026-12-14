@@ -600,6 +600,38 @@ void Session::reset(const SessionParams &session_params, const BufferParams &buf
   pause_cond_.notify_all();
 }
 
+/* Atelier patch 0036: the camera-only restart (render_pass.cpp's
+ * camera_only gate). The full reset() protocol with Scene::reset()
+ * removed: the delayed buffer/scheduler reset (the accumulation
+ * restart, the SAME params and buffers — the tile layout unchanged,
+ * eviction keeps its state: a camera-only change evicts no images),
+ * the render-loop cancel (the reschedule), the kernel-load re-check.
+ * thread_render restarts the sample count and the render start time;
+ * the kernel camera reaches the device through the session thread's
+ * scene update (the camera's dirty socket flags — the
+ * Scene::update_camera_resolution route). The tag storm the full
+ * reset() pays — every manager UPDATE_ALL, the walk beside a scene
+ * nothing dirtied — is the navigation floor this skips. A move posted
+ * while the session is paused lands on resume: the pump restarts
+ * Execute on every publish. */
+void Session::reset_camera()
+{
+  {
+    const thread_scoped_lock reset_lock(delayed_reset_.mutex);
+    const thread_scoped_lock pause_lock(pause_mutex_);
+
+    delayed_reset_.do_reset = true;
+    delayed_reset_.session_params = params;
+    delayed_reset_.buffer_params = buffer_params_;
+
+    scene->scene_updated_while_loading_kernels = true;
+
+    path_trace_->cancel();
+  }
+
+  pause_cond_.notify_all();
+}
+
 void Session::set_samples(const int samples)
 {
   if (samples == params.samples) {

@@ -22,7 +22,24 @@
 
 #include <pxr/imaging/hd/renderPassState.h>
 
+#include <atomic>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+namespace {
+
+/* The two reset paths, counted (patch 0036's gate). Relaxed ordering: the
+ * counters are read for attribution, never to order anything. */
+std::atomic<unsigned int> g_camera_only_resets{0};
+std::atomic<unsigned int> g_full_resets{0};
+
+}  // namespace
+
+void GetResetCounts(unsigned int &camera_only, unsigned int &full)
+{
+  camera_only = g_camera_only_resets.load(std::memory_order_relaxed);
+  full = g_full_resets.load(std::memory_order_relaxed);
+}
 
 HdCyclesRenderPass::HdCyclesRenderPass(HdRenderIndex *index,
                                        const HdRprimCollection &collection,
@@ -132,8 +149,58 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
                                           scene->camera);
     }
 
-    // Reset session if the session, scene, camera or AOV bindings changed
-    if (scene->need_reset() || settingsVersion != _lastSettingsVersion) {
+    // Reset session if the session, scene, camera or AOV bindings changed.
+    // Atelier patch 0036: a camera-only move (nothing else in the scene
+    // modified, the settings version steady) pays the cheap path: the
+    // accumulation restart with the SAME params and buffers, minus
+    // Scene::reset()'s UPDATE_ALL tag storm and the device_update walk
+    // it triggers (the walk beside a scene nothing dirtied is the
+    // navigation floor, docs/viewport-interactivity.md finding 3). The
+    // gate is Scene::need_camera_only_reset(): every manager plus the
+    // film unmodified, the camera modified — the camera alone is the
+    // cause, and the cheap path is exactly right. The light manager is
+    // the one exclusion: the viewport light rides the camera, so a
+    // navigation dirties it by design, and its own tag_update already
+    // schedules the device update. Motion blur (an integrator
+    // modification) lands inside need_data_update(), so it keeps the
+    // full path. No real work hides behind the camera-only gate: it is
+    // need_reset()'s definition split, not a new rule.
+    //
+    // The gate must NOT be spelled `!need_update() && camera->is_modified()`:
+    // need_update() is need_reset() || film->is_modified(), and need_reset()
+    // defaults check_camera to true, so need_update() is true exactly when
+    // the camera is modified — that spelling is unsatisfiable. It shipped
+    // that way and the cheap path was dead code from the day it landed:
+    // every camera move paid the full walk (measured 2026-11-19 on the
+    // island: a camera publish re-synced 17,376 shaders / 120,320 objects
+    // / 119,419 meshes and rebuilt the EMBREE layout and the light tree,
+    // then the next sample took 33.5 s against 2.7-5.7 s before the move).
+    // The kernel camera
+    // (ApplyCameraSettings authored it above, under the scene lock)
+    // reaches the device through the session thread's scene update —
+    // the Scene::update_camera_resolution route (the in-tree precedent
+    // for a camera-only device push), the render-pass thread never
+    // touches dscene.
+    const bool camera_only = scene->need_camera_only_reset() &&
+                             settingsVersion == _lastSettingsVersion;
+    if (camera_only) {
+      g_camera_only_resets.fetch_add(1, std::memory_order_relaxed);
+      // The frames after this publish restart accumulation; a buffer
+      // left "converged" stops the Hydra client from drawing the
+      // refinement.
+      ResetConverged();
+      // The camera's socket flags (matrix, viewplane, ...) are already
+      // dirty (ApplyCameraSettings, above). Tag the flags
+      // (need_flags_update) so the session thread's scene update runs
+      // the device_update_volume pass (the is_inside_volume flag —
+      // camera rays into a volume) — the camera-only device push,
+      // Scene::update_camera_resolution is the in-tree precedent; the
+      // render-pass thread never touches dscene.
+      scene->camera->tag_modified();
+      session->reset_camera();
+    }
+    else if (scene->need_reset() || settingsVersion != _lastSettingsVersion) {
+      g_full_resets.fetch_add(1, std::memory_order_relaxed);
       _lastSettingsVersion = settingsVersion;
 
       // Reset convergence state of all render buffers

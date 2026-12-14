@@ -11,6 +11,14 @@
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
+/* Atelier patch 0036: which reset path a render pass took, counted since
+ * process start. The camera-only path is invisible in the output — a
+ * converged frame lands either way — so the gate that pins it counts the
+ * resets instead of looking at the image. Before the gate was fixed the
+ * camera-only count stayed at zero for every camera move, which is what
+ * makes this able to fail. */
+void GetResetCounts(unsigned int &camera_only, unsigned int &full);
+
 class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
  public:
   HdCyclesRenderPass(PXR_NS::HdRenderIndex *index,

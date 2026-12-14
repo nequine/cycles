@@ -105,6 +105,19 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
 
   PXR_NS::VtValue GetRenderSetting(const PXR_NS::TfToken &key) const override;
 
+  // Bumped by every SetRenderSetting that changes what the render should
+  // look like (the sample budget, the sample offset, an integrator
+  // socket). The render pass compares it against the version it last
+  // reset for: a change means the accumulation must restart, and — patch
+  // 0036 — it also disqualifies the camera-only reset path, because a
+  // settings change is not a camera move. Atomic because the settings
+  // arrive on the render thread (the renderSettings observer in Update())
+  // and the pass reads it on the render-pass thread.
+  unsigned int GetRenderSettingsVersion() const
+  {
+    return _settingsVersion.load(std::memory_order_relaxed);
+  }
+
   // Hydra 2.0: renderer controls published as a renderSettings prim in the
   // scene index (namespaced cycles:* settings; e.g. an interactive viewport
   // prim that never lives on the USD stage). SetTerminalSceneIndex registers
@@ -131,6 +144,7 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   std::unique_ptr<_RenderSettingsObserver> _renderSettingsObserver;
   PXR_NS::VtDictionary _appliedRenderSettings;
   std::atomic<bool> _renderSettingsDirty{false};
+  std::atomic<unsigned int> _settingsVersion{0};
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

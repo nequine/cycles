@@ -211,6 +211,13 @@ class Scene : public NodeOwner {
   bool need_update();
   bool need_reset(const bool check_camera = true);
 
+  /* True when the camera is the only thing modified: the gate for the
+   * camera-only reset path (Atelier patch 0036). need_reset() cannot answer
+   * this — it includes the camera, so `!need_reset() && camera->is_modified()`
+   * is unsatisfiable. need_data_update() is every manager plus the film, the
+   * camera excluded, which is exactly the question. */
+  bool need_camera_only_reset();
+
   void reset();
   void device_free();
 
@@ -262,8 +269,16 @@ class Scene : public NodeOwner {
  protected:
   /* Check if some heavy data worth logging was updated.
    * Mainly used to suppress extra annoying logging.
+   *
+   * `check_light` is false for the camera-only reset gate (Atelier patch
+   * 0036): the viewport light rides the camera, so a navigation dirties
+   * the light manager on every publish, and the light's own tag_update
+   * already schedules its device update on the session thread. What the
+   * cheap path skips is Scene::reset()'s UPDATE_ALL storm over every
+   * other manager, which a light move does not need. One list, one
+   * parameter — a manager added here stays visible to both callers.
    */
-  bool need_data_update();
+  bool need_data_update(const bool check_light = true);
 
   void free_memory(bool final);
 
