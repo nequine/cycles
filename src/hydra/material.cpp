@@ -1083,6 +1083,43 @@ class VexCodegenInterpreter {
 
 }  // namespace
 
+/* Atelier patch 0029: digest of a sourceCode node's translation inputs -
+ * the node parameters plus the sourceCode text - so a params-only sync can
+ * tell whether the baked subgraph is stale without retranslating every
+ * time. The parameters are sorted by name; the data sources arrive in
+ * schema order, which is not guaranteed stable across syncs. */
+static std::string SourceCodeNodeDigest(HdMaterialNodeSchema nodeSchema)
+{
+  std::string digest;
+
+  HdMaterialNodeParameterContainerSchema params = nodeSchema.GetParameters();
+  if (params) {
+    TfTokenVector names = params.GetNames();
+    std::sort(names.begin(), names.end());
+    for (const TfToken &name : names) {
+      if (const HdMaterialNodeParameterSchema param = params.Get(name)) {
+        if (const auto valueDs = param.GetValue()) {
+          digest += name.GetString();
+          digest += '=';
+          digest += TfStringify(valueDs->GetValue(0.0f));
+          digest += '\x1f';
+        }
+      }
+    }
+  }
+
+  if (const HdContainerDataSourceHandle nodeTypeInfo = nodeSchema.GetNodeTypeInfo()) {
+    if (const HdSampledDataSourceHandle sourceValueDs = HdSampledDataSource::Cast(
+            nodeTypeInfo->Get(TfToken("sourceCode"))))
+    {
+      digest += '\x1e';
+      digest += TfStringify(sourceValueDs->GetValue(0.0f));
+    }
+  }
+
+  return digest;
+}
+
 static void AddInstanceIdAOV(ShaderGraph *graph)
 {
   /* Instance AOV is provided for every network, to make picking work. */
@@ -1142,11 +1179,17 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
 
     const SceneLock lock(renderParam);
 
+    bool needRebuild = true;
     if (network && !_nodes.empty() && !dirtyResource) {
-      UpdateParameters(network);
-      _shader->tag_update(lock.scene);
+      if (UpdateParameters(network)) {
+        _shader->tag_update(lock.scene);
+        needRebuild = false;
+      }
+      /* else: a sourceCode node's inputs (or its sourceCode) changed;
+       * the params-only path cannot apply that in place - fall through
+       * to the rebuild, which retranslates. */
     }
-    else {
+    if (needRebuild) {
       unique_ptr<ShaderGraph> graph;
       if (!network) {
         /* Atelier patch: production scenes carry thousands of per-prim
@@ -1252,7 +1295,7 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
   }
 }
 
-void HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
+bool HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
 {
   HdMaterialNodeContainerSchema nodes = network.GetNodes();
   for (const TfToken &nodeName : nodes.GetNames()) {
@@ -1267,13 +1310,21 @@ void HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
     }
 
     /* SourceCode-translated nodes bake their parameters at translation
-     * time; a parameter change requires the DirtyResource rebuild. */
+     * time. The params-only path cannot apply changes to them in place;
+     * compare the digest of what they were translated from, and when it
+     * changed, tell the caller to rebuild (which retranslates). */
     if (nodeIt->second.node == nullptr) {
+      if (!nodeIt->second.translatedOutputs.empty()) {
+        if (SourceCodeNodeDigest(nodes.Get(nodeName)) != nodeIt->second.paramDigest) {
+          return false;
+        }
+      }
       continue;
     }
 
     UpdateParameters(nodeIt->second, nodes.Get(nodeName).GetParameters(), nodePath);
   }
+  return true;
 }
 
 bool HdCyclesMaterial::TranslateSourceCodeNode(HdMaterialNodeSchema nodeSchema,
@@ -1307,6 +1358,9 @@ bool HdCyclesMaterial::TranslateSourceCodeNode(HdMaterialNodeSchema nodeSchema,
   }
 
   nodeDesc.translatedOutputs = interpreter.outputs();
+  /* Record what the subgraph was translated from, so params-only syncs
+   * can detect a stale translation (patch 0029). */
+  nodeDesc.paramDigest = SourceCodeNodeDigest(nodeSchema);
   return true;
 }
 

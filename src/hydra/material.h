@@ -52,6 +52,10 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
      * null and its USD outputs resolve through `translatedOutputs`, keyed
      * by the USD output name (e.g. "base"). */
     std::map<PXR_NS::TfToken, CCL_NS::ShaderOutput *> translatedOutputs;
+    /* Atelier patch 0029: digest of the node's inputs recorded at
+     * translation time; a params-only sync compares against it to detect
+     * that the translation is stale and needs a rebuild. */
+    std::string paramDigest;
   };
 
   /* Atelier patch 0027: translate a shader prim with info:sourceCode
@@ -65,7 +69,10 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
                         PXR_NS::HdMaterialNodeParameterContainerSchema params,
                         const PXR_NS::SdfPath &nodePath);
 
-  void UpdateParameters(PXR_NS::HdMaterialNetworkSchema network);
+  /* Returns false when a sourceCode-translated node's inputs changed and
+   * the caller must rebuild the graph (retranslate) instead of applying
+   * the params-only update. */
+  bool UpdateParameters(PXR_NS::HdMaterialNetworkSchema network);
 
   void UpdateConnections(NodeDesc &nodeDesc,
                          PXR_NS::HdMaterialNodeSchema nodeSchema,
