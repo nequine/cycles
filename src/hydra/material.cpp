@@ -191,6 +191,44 @@ class UsdToCycles {
       }};
   const UsdToCyclesMapping UsdPrimvarReader = {"attribute",
                                                {{TfToken("varname"), ustring("attribute")}}};
+  /* MaterialX standard_surface (USD info:id ND_standard_surface_surfaceshader,
+   * node definition from MaterialX pbrlib, version 1.0.x). Cycles' principled
+   * BSDF is a standard_surface derivative, so most inputs map one-to-one.
+   * Unmapped inputs (e.g. 'base' weight multiplier, 'opacity' which is a
+   * color3 in MaterialX but a float 'alpha' socket in Cycles, transmission
+   * volume parameters) are ignored by the parameter mapping fallback. */
+  const UsdToCyclesMapping MaterialXStandardSurface = {
+      "principled_bsdf",
+      {
+          {TfToken("base_color"), ustring("base_color")},
+          {TfToken("metalness"), ustring("metallic")},
+          {TfToken("specular_roughness"), ustring("roughness")},
+          {TfToken("diffuse_roughness"), ustring("diffuse_roughness")},
+          {TfToken("specular"), ustring("specular_ior_level")},
+          {TfToken("specular_color"), ustring("specular_tint")},
+          {TfToken("specular_IOR"), ustring("ior")},
+          {TfToken("specular_anisotropy"), ustring("anisotropic")},
+          {TfToken("specular_rotation"), ustring("anisotropic_rotation")},
+          {TfToken("transmission"), ustring("transmission_weight")},
+          {TfToken("subsurface"), ustring("subsurface_weight")},
+          {TfToken("subsurface_radius"), ustring("subsurface_radius")},
+          {TfToken("subsurface_scale"), ustring("subsurface_scale")},
+          {TfToken("subsurface_anisotropy"), ustring("subsurface_anisotropy")},
+          {TfToken("sheen"), ustring("sheen_weight")},
+          {TfToken("sheen_color"), ustring("sheen_tint")},
+          {TfToken("sheen_roughness"), ustring("sheen_roughness")},
+          {TfToken("coat"), ustring("coat_weight")},
+          {TfToken("coat_color"), ustring("coat_tint")},
+          {TfToken("coat_roughness"), ustring("coat_roughness")},
+          {TfToken("coat_IOR"), ustring("coat_ior")},
+          {TfToken("coat_normal"), ustring("coat_normal")},
+          {TfToken("thin_film_thickness"), ustring("thin_film_thickness")},
+          {TfToken("thin_film_IOR"), ustring("thin_film_ior")},
+          {TfToken("emission"), ustring("emission_strength")},
+          {TfToken("emission_color"), ustring("emission_color")},
+          {TfToken("normal"), ustring("normal")},
+          {TfToken("tangent"), ustring("tangent")},
+      }};
 
  public:
   const UsdToCyclesMapping *findUsd(const TfToken &usdNodeType)
@@ -208,6 +246,12 @@ class UsdToCycles {
         usdNodeType == CyclesMaterialTokens->UsdPrimvarReader_int)
     {
       return &UsdPrimvarReader;
+    }
+
+    /* MaterialX standard_surface, any version (e.g.
+     * ND_standard_surface_surfaceshader or ..._surfaceshader_101). */
+    if (usdNodeType.GetString().starts_with("ND_standard_surface")) {
+      return &MaterialXStandardSurface;
     }
 
     return nullptr;
