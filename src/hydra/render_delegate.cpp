@@ -76,7 +76,8 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
 {
   SessionParams params;
   params.threads = 0;
-  params.background = false;
+  const std::string backgroundEnv = TfGetenv("CYCLES_BACKGROUND");
+  params.background = !backgroundEnv.empty() && backgroundEnv != "0" && backgroundEnv != "false";
   /* Tiles are written to disk and merged at the end, which this session does not
    * handle (and interactive viewport requires full-frame updates only). */
   params.use_auto_tile = false;
@@ -546,6 +547,12 @@ HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) c
   }
   if (name == HdAovTokens->primId || name == HdAovTokens->instanceId) {
     return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
+  }
+  if (name == TfToken("sampleCount")) {
+    return HdAovDescriptor(HdFormatFloat32, false, VtValue(0.0f));
+  }
+  if (name == TfToken("denoisingAlbedo")) {
+    return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
   }
 
   return HdAovDescriptor();

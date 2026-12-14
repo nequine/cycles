@@ -25,6 +25,8 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
     {HdAovTokens->normal, PASS_NORMAL},
     {HdAovTokens->primId, PASS_OBJECT_ID},
     {HdAovTokens->instanceId, PASS_AOV_VALUE},
+    {TfToken("sampleCount"), PASS_SAMPLE_COUNT},
+    {TfToken("denoisingAlbedo"), PASS_DENOISING_ALBEDO},
 };
 
 }  // namespace
@@ -444,7 +446,9 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
     }
 
     const PassType type = cyclesAov->second;
-    const PassMode mode = PassMode::DENOISED;
+    const PassMode mode = (type == PASS_SAMPLE_COUNT || type == PASS_DENOISING_ALBEDO) ?
+                              PassMode::NOISY :
+                              PassMode::DENOISED;
 
     Pass *pass = scene->create_node<Pass>();
     pass->set_type(type);

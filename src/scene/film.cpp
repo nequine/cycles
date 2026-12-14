@@ -569,6 +569,9 @@ void Film::update_passes(Scene *scene)
   if (adaptive_sampling.use) {
     add_auto_pass(scene, PASS_SAMPLE_COUNT);
     add_auto_pass(scene, PASS_ADAPTIVE_AUX_BUFFER);
+    if (integrator->get_use_perceptual_adaptive_sampling()) {
+      add_auto_pass(scene, PASS_DENOISING_ALBEDO);
+    }
   }
 
   /* Create passes needed for denoising. */
