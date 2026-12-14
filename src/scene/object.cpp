@@ -964,6 +964,7 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
   dscene->data.bvh.have_curves = state.have_curves;
   dscene->data.bvh.have_points = state.have_points;
   dscene->data.bvh.have_volumes = state.have_volumes;
+  dscene->data.packed_tlas_offset = state.have_packed_instances ? (uint)scene->objects.size() : 0u;
 
   dscene->objects.clear_modified();
   dscene->object_motion_pass.clear_modified();

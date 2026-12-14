@@ -15,6 +15,7 @@
 #  include "scene/pointcloud.h"
 
 #  include "util/progress.h"
+#  include "util/task.h"
 
 #  include "device/metal/bvh.h"
 #  include "device/metal/util.h"
@@ -1038,10 +1039,12 @@ bool BVHMetal::build_TLAS(Progress &progress,
   };
 
   uint32_t num_instances = 0;
+  uint32_t num_packed_instances = 0;
   uint32_t num_motion_transforms = 0;
   uint32_t num_motion_instances = 0;
   for (Object *ob : objects) {
     num_instances++;
+    num_packed_instances += (uint32_t)ob->instance_tfm.size();
 
     if (ob->use_motion()) {
       num_motion_transforms += max((size_t)1, ob->get_motion().size());
@@ -1053,6 +1056,16 @@ bool BVHMetal::build_TLAS(Progress &progress,
   }
 
   const bool use_instance_motion = motion_blur && num_motion_instances;
+  /* Atelier packed instances: emit N TLAS descriptors per packed prototype
+   * starting at packed_tlas_offset == objects.size(). Motion blur is gated
+   * off in hdCycles when packing, so packed instances always use the
+   * non-motion UserID descriptor path. */
+  const bool have_packed = (num_packed_instances > 0) && !use_instance_motion;
+  const uint32_t packed_tlas_offset = num_instances;
+  const uint32_t num_tlas_instances = num_instances + (have_packed ? num_packed_instances : 0);
+  if (refit && num_tlas_instances != last_tlas_instance_count) {
+    refit = false;
+  }
   const bool use_fast_trace_bvh = (params.bvh_type == BVH_TYPE_STATIC) || !support_refit_blas();
 
   NSMutableArray *all_blas = [NSMutableArray array];
@@ -1079,7 +1092,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
   }
 
   /* Allocate a GPU buffer for the instance data and populate it */
-  id<MTLBuffer> instanceBuf = [mtl_device newBufferWithLength:num_instances * instance_size
+  id<MTLBuffer> instanceBuf = [mtl_device newBufferWithLength:(size_t)num_tlas_instances *
+                                                              instance_size
                                                       options:MTLResourceStorageModeShared];
   id<MTLBuffer> motion_transforms_buf = nil;
   MTLPackedFloat4x3 *matrix_motion_transforms = nullptr;
@@ -1245,6 +1259,22 @@ bool BVHMetal::build_TLAS(Progress &progress,
           (MTLAccelerationStructureUserIDInstanceDescriptor *)[instanceBuf contents];
       MTLAccelerationStructureUserIDInstanceDescriptor &desc = instances[currIndex];
 
+      if (have_packed && ob->is_packed()) {
+        /* Prototype slot in [0..objects.size()-1] is a masked-out placeholder;
+         * actual instances live at [packed_tlas_offset + ob->instance_offset ..]. */
+        if (!null_BLAS) {
+          null_BLAS = make_null_BLAS(mtl_device, queue);
+        }
+        desc.accelerationStructureIndex = get_blas_index(nullptr);
+        desc.userID = 0;
+        desc.mask = 0;
+        desc.intersectionFunctionTableOffset = 0;
+        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+        float *t = (float *)&desc.transformationMatrix;
+        t[0] = t[4] = t[8] = 1.0f;
+        continue;
+      }
+
       desc.accelerationStructureIndex = accel_struct_index;
       desc.userID = primitive_offset;
       desc.mask = mask;
@@ -1266,6 +1296,63 @@ bool BVHMetal::build_TLAS(Progress &progress,
     }
   }
 
+  if (have_packed) {
+    MTLAccelerationStructureUserIDInstanceDescriptor *instances =
+        (MTLAccelerationStructureUserIDInstanceDescriptor *)[instanceBuf contents];
+    for (uint32_t ob_index = 0; ob_index < (uint32_t)objects.size(); ++ob_index) {
+      Object *ob = objects[ob_index];
+      if (!ob->is_packed()) {
+        continue;
+      }
+
+      const Geometry *geom = ob->get_geometry();
+      const BVHMetal *blas = static_cast<const BVHMetal *>(geom->bvh.get());
+      const bool traceable = blas && blas->accel_struct && ob->is_traceable();
+      if (!traceable && !null_BLAS) {
+        null_BLAS = make_null_BLAS(mtl_device, queue);
+      }
+      const uint32_t accel_struct_index = get_blas_index(traceable ? blas : nullptr);
+
+      const uint32_t vis = ob->visibility_for_tracing();
+      uint32_t mask = 0;
+      if (traceable && vis != 0) {
+        mask = vis & 0xFF;
+        if (0 == mask) {
+          mask = 0xFF;
+        }
+      }
+
+      const size_t count = ob->instance_tfm.size();
+      const uint32_t base_index = packed_tlas_offset + (uint32_t)ob->instance_offset;
+      const Transform *tfms = ob->instance_tfm.data();
+
+      auto fill_range = [&](size_t begin, size_t end) {
+        for (size_t k = begin; k < end; ++k) {
+          MTLAccelerationStructureUserIDInstanceDescriptor &desc = instances[base_index + k];
+          desc.accelerationStructureIndex = accel_struct_index;
+          desc.userID = ob_index;
+          desc.mask = mask;
+          desc.intersectionFunctionTableOffset = 0;
+          desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+
+          float *t = (float *)&desc.transformationMatrix;
+          const auto *src = (const float *)&tfms[k];
+          for (int c = 0; c < 12; c++) {
+            t[c] = src[(c / 3) + 4 * (c % 3)];
+          }
+        }
+      };
+
+      if (count >= 4096) {
+        parallel_for(blocked_range<size_t>(0, count, 4096),
+                     [&](const blocked_range<size_t> &r) { fill_range(r.begin(), r.end()); });
+      }
+      else {
+        fill_range(0, count);
+      }
+    }
+  }
+
   if (use_instance_motion) {
     BVH_status(
         "Building motion TLAS      | %7d instances | %7d motion instances | %7d motion "
@@ -1274,13 +1361,18 @@ bool BVHMetal::build_TLAS(Progress &progress,
         (int)num_motion_instances,
         (int)num_motion_transforms);
   }
+  else if (have_packed) {
+    BVH_status("Building TLAS      | %7d instances (%7d packed)",
+               (int)num_tlas_instances,
+               (int)num_packed_instances);
+  }
   else {
     BVH_status("Building TLAS      | %7d instances", (int)num_instances);
   }
 
   MTLInstanceAccelerationStructureDescriptor *accelDesc =
       [MTLInstanceAccelerationStructureDescriptor descriptor];
-  accelDesc.instanceCount = num_instances;
+  accelDesc.instanceCount = num_tlas_instances;
   accelDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
   accelDesc.instanceDescriptorBuffer = instanceBuf;
   accelDesc.instanceDescriptorBufferOffset = 0;
@@ -1345,6 +1437,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
 
   /* Cache top and bottom-level acceleration structs */
   set_accel_struct(accel);
+  last_tlas_instance_count = num_tlas_instances;
 
   unique_blas_array.clear();
   unique_blas_array.reserve(all_blas.count);

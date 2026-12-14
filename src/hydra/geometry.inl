@@ -311,18 +311,29 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     // shaders (lights would collapse to one prototype light), and the env
     // kill-switch HD_CYCLES_PACK_INSTANCES=0.
     pack = (transforms.size() > 1) && instance_packing_enabled();
-#if defined(WITH_EMBREE)
-    // Only the Embree CPU backend understands packed instances; other
+    // Embree CPU and MetalRT GPU backends understand packed instances; other
     // devices and BVH2 keep the per-object path (docs/cycles-instancing.md).
     if (pack) {
       const HdCyclesSession *session =
           static_cast<HdCyclesSession *>(renderParam);
-      pack = (session->session->device->info.type == DEVICE_CPU) &&
+      const Device *device = session->session->device.get();
+      const DeviceType devType = device->info.type;
+      bool deviceSupportsPacked = false;
+#if defined(WITH_EMBREE)
+      if (devType == DEVICE_CPU) {
+        deviceSupportsPacked = true;
+      }
+#endif
+#if defined(WITH_METAL)
+      if (devType == DEVICE_METAL &&
+          (device->get_bvh_layout_mask(0) & BVH_LAYOUT_METAL) != 0)
+      {
+        deviceSupportsPacked = true;
+      }
+#endif
+      pack = deviceSupportsPacked &&
              lock.scene->need_motion() == Scene::MOTION_NONE;
     }
-#else
-    pack = false;
-#endif
     if (pack) {
       for (const Node *shaderNode : _geom->get_used_shaders()) {
         if (static_cast<const Shader *>(shaderNode)->emission_sampling !=

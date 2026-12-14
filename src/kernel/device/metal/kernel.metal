@@ -185,7 +185,8 @@ inline Intersection get_intersection(constant KernelParamsMetal &launch_params_m
                                      const float t,
                                      const float2 uv,
                                      uint object,
-                                     uint prim)
+                                     uint prim,
+                                     int instance = OBJECT_NONE)
 {
   Intersection isect;
   isect.t = t;
@@ -193,6 +194,7 @@ inline Intersection get_intersection(constant KernelParamsMetal &launch_params_m
   isect.v = uv.y;
   isect.prim = prim;
   isect.object = object;
+  isect.instance = instance;
   isect.type = kernel_data_fetch(objects, object).primitive_type;
 
 #  ifdef __HAIR__
@@ -218,14 +220,15 @@ bool metalrt_shadow_all_hit(constant KernelParamsMetal &launch_params_metal,
                             uint prim,
                             const float2 uv,
                             const float t,
-                            const ccl_private Ray *ray = nullptr)
+                            const ccl_private Ray *ray = nullptr,
+                            int instance = OBJECT_NONE)
 {
 #  if defined(__TRANSPARENT_SHADOWS__)
   MetalKernelContext context(launch_params_metal);
 
   KernelGlobals kg = nullptr;
 
-  const Intersection isect = get_intersection(launch_params_metal, t, uv, object, prim);
+  const Intersection isect = get_intersection(launch_params_metal, t, uv, object, prim, instance);
 
 #    ifdef __HAIR__
   if constexpr (intersection_type == METALRT_HIT_CURVE) {
@@ -264,17 +267,27 @@ bool metalrt_shadow_all_hit(constant KernelParamsMetal &launch_params_metal,
 __intersection__tri_shadow_all(constant KernelParamsMetal &launch_params_metal [[buffer(1)]],
                                ray_data MetalKernelContext::BVHShadowAllPayload &payload
                                [[payload]],
-                               const unsigned int object [[instance_id]],
+                               const unsigned int tlas_instance_id [[instance_id]],
                                const unsigned int primitive_id [[primitive_id]],
-                               const uint primitive_id_offset [[user_instance_id]],
+                               const uint user_instance_id [[user_instance_id]],
                                const float2 uv [[barycentric_coord]],
                                const float t [[distance]])
 {
-  uint prim = primitive_id + primitive_id_offset;
+  uint object = tlas_instance_id;
+  int instance = OBJECT_NONE;
+  uint prim_offset = user_instance_id;
+  const uint packed_offset = kernel_data.packed_tlas_offset;
+  if (packed_offset != 0 && tlas_instance_id >= packed_offset) {
+    object = user_instance_id;
+    instance = (int)((tlas_instance_id - packed_offset) -
+                     kernel_data_fetch(objects, object).instance_offset);
+    prim_offset = kernel_data_fetch(object_prim_offset, object);
+  }
+  uint prim = primitive_id + prim_offset;
 
   PrimitiveIntersectionResult result;
   result.continue_search = metalrt_shadow_all_hit<METALRT_HIT_TRIANGLE>(
-      launch_params_metal, payload, object, prim, uv, t);
+      launch_params_metal, payload, object, prim, uv, t, nullptr, instance);
   result.accept = !result.continue_search;
   return result;
 }
@@ -286,9 +299,9 @@ __intersection__tri_shadow_all(constant KernelParamsMetal &launch_params_metal [
 __intersection__volume_tri(constant KernelParamsMetal &launch_params_metal [[buffer(1)]],
                            ray_data MetalKernelContext::MetalRTIntersectionShadowPayload &payload
                            [[payload]],
-                           const unsigned int object [[instance_id]],
+                           const unsigned int tlas_instance_id [[instance_id]],
                            const unsigned int primitive_id [[primitive_id]],
-                           const uint primitive_id_offset [[user_instance_id]])
+                           const uint user_instance_id [[user_instance_id]])
 {
   PrimitiveIntersectionResult result;
   result.continue_search = true;
@@ -296,7 +309,14 @@ __intersection__volume_tri(constant KernelParamsMetal &launch_params_metal [[buf
   KernelGlobals kg = nullptr;
   MetalKernelContext context(launch_params_metal);
 
-  uint prim = primitive_id + primitive_id_offset;
+  uint object = tlas_instance_id;
+  uint prim_offset = user_instance_id;
+  const uint packed_offset = kernel_data.packed_tlas_offset;
+  if (packed_offset != 0 && tlas_instance_id >= packed_offset) {
+    object = user_instance_id;
+    prim_offset = kernel_data_fetch(object_prim_offset, object);
+  }
+  uint prim = primitive_id + prim_offset;
 
   if (context.bvh_volume_anyhit_triangle_filter(
           kg, object, prim, payload.self, payload.visibility))
@@ -435,12 +455,20 @@ inline TReturnType metalrt_visibility_test_shadow(
                METALRT_TAGS METALRT_LIMITS)]] PrimitiveIntersectionResult
 __intersection__tri(constant KernelParamsMetal &launch_params_metal [[buffer(1)]],
                     ray_data MetalKernelContext::MetalRTIntersectionPayload &payload [[payload]],
-                    const unsigned int object [[instance_id]],
-                    const uint primitive_id_offset [[user_instance_id]],
+                    const unsigned int tlas_instance_id [[instance_id]],
+                    const uint user_instance_id [[user_instance_id]],
                     const unsigned int primitive_id [[primitive_id]])
 {
   PrimitiveIntersectionResult result;
   result.continue_search = true;
+
+  uint object = tlas_instance_id;
+  uint prim_offset = user_instance_id;
+  const uint packed_offset = kernel_data.packed_tlas_offset;
+  if (packed_offset != 0 && tlas_instance_id >= packed_offset) {
+    object = user_instance_id;
+    prim_offset = kernel_data_fetch(object_prim_offset, object);
+  }
 
   if ((kernel_data_fetch(objects, object).visibility & payload.visibility) == 0) {
     result.accept = false;
@@ -448,7 +476,7 @@ __intersection__tri(constant KernelParamsMetal &launch_params_metal [[buffer(1)]
   }
 
   result.accept = (payload.self_object != object ||
-                   payload.self_prim != (primitive_id + primitive_id_offset));
+                   payload.self_prim != (primitive_id + prim_offset));
   return result;
 }
 
@@ -459,11 +487,18 @@ __intersection__tri(constant KernelParamsMetal &launch_params_metal [[buffer(1)]
 __intersection__tri_shadow(constant KernelParamsMetal &launch_params_metal [[buffer(1)]],
                            ray_data MetalKernelContext::MetalRTIntersectionShadowPayload &payload
                            [[payload]],
-                           const unsigned int object [[instance_id]],
-                           const uint primitive_id_offset [[user_instance_id]],
+                           const unsigned int tlas_instance_id [[instance_id]],
+                           const uint user_instance_id [[user_instance_id]],
                            const unsigned int primitive_id [[primitive_id]])
 {
-  uint prim = primitive_id + primitive_id_offset;
+  uint object = tlas_instance_id;
+  uint prim_offset = user_instance_id;
+  const uint packed_offset = kernel_data.packed_tlas_offset;
+  if (packed_offset != 0 && tlas_instance_id >= packed_offset) {
+    object = user_instance_id;
+    prim_offset = kernel_data_fetch(object_prim_offset, object);
+  }
+  uint prim = primitive_id + prim_offset;
   PrimitiveIntersectionResult result =
       metalrt_visibility_test_shadow<PrimitiveIntersectionResult, METALRT_HIT_TRIANGLE>(
           launch_params_metal, payload, object, prim, 0.0f);

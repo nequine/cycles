@@ -1463,7 +1463,12 @@ struct ccl_align(16) KernelData {
   int device_bvh, pad1;
 #  endif
 #endif
-  int pad2, pad3;
+  /* Atelier packed instances (Metal): TLAS instance_id offset where packed
+   * prototype instances begin (== scene->objects.size() when packed
+   * instances are present, 0 when none). Replaces pad2 so sizeof(KernelData)
+   * is unchanged and no function-constant specialization is triggered. */
+  uint packed_tlas_offset;
+  int pad3;
 };
 static_assert_align(KernelData, 16);
 

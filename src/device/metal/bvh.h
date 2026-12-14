@@ -37,6 +37,10 @@ class BVHMetal : public BVH {
 
   bool extended_limits = false;
 
+  /* Atelier packed instances: track previous TLAS instance count so refit
+   * falls back to a full rebuild whenever packed instance counts change. */
+  uint32_t last_tlas_instance_count = 0;
+
   bool build(Progress &progress, id<MTLDevice> device, id<MTLCommandQueue> queue, bool refit);
 
   BVHMetal(const BVHParams &params,

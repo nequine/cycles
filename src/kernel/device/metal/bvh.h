@@ -211,11 +211,23 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
     return false;
   }
 
-  isect->object = intersection.instance_id;
+  int object = (int)intersection.instance_id;
+  int instance = OBJECT_NONE;
+  uint prim_offset = intersection.user_instance_id;
+  const uint packed_offset = kernel_data.packed_tlas_offset;
+  if (packed_offset != 0 && intersection.instance_id >= packed_offset) {
+    object = (int)intersection.user_instance_id;
+    instance = (int)((intersection.instance_id - packed_offset) -
+                     kernel_data_fetch(objects, object).instance_offset);
+    prim_offset = kernel_data_fetch(object_prim_offset, object);
+  }
+
+  isect->object = object;
+  isect->instance = instance;
   isect->t = intersection.distance;
   if (intersection.type == metal::raytracing::intersection_type::triangle) {
-    isect->prim = intersection.primitive_id + intersection.user_instance_id;
-    isect->type = kernel_data_fetch(objects, intersection.instance_id).primitive_type;
+    isect->prim = intersection.primitive_id + prim_offset;
+    isect->type = kernel_data_fetch(objects, object).primitive_type;
     isect->u = intersection.triangle_barycentric_coord.x;
     isect->v = intersection.triangle_barycentric_coord.y;
   }
@@ -368,6 +380,7 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
     local_isect->hits[0].prim = prim;
     local_isect->hits[0].type = prim_type;
     local_isect->hits[0].object = local_object;
+    local_isect->hits[0].instance = OBJECT_NONE;
     local_isect->hits[0].u = intersection.triangle_barycentric_coord.x;
     local_isect->hits[0].v = intersection.triangle_barycentric_coord.y;
     local_isect->hits[0].t = intersection.distance;
@@ -439,6 +452,7 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
         local_isect->hits[hit].u = payload.hits[hit].u;
         local_isect->hits[hit].v = payload.hits[hit].v;
         local_isect->hits[hit].object = local_object;
+        local_isect->hits[hit].instance = OBJECT_NONE;
         local_isect->hits[hit].type = prim_type;
 
         const int position_offset = kernel_data_fetch(objects, local_object).position_offset;
@@ -533,11 +547,19 @@ ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
 #  endif
 
   if (intersection.type == metal::raytracing::intersection_type::triangle) {
-    isect->prim = intersection.primitive_id + intersection.user_instance_id;
-    isect->type = kernel_data_fetch(objects, intersection.instance_id).primitive_type;
+    int object = (int)intersection.instance_id;
+    uint prim_offset = intersection.user_instance_id;
+    const uint packed_offset = kernel_data.packed_tlas_offset;
+    if (packed_offset != 0 && intersection.instance_id >= packed_offset) {
+      object = (int)intersection.user_instance_id;
+      prim_offset = kernel_data_fetch(object_prim_offset, object);
+    }
+    isect->prim = intersection.primitive_id + prim_offset;
+    isect->type = kernel_data_fetch(objects, object).primitive_type;
     isect->u = intersection.triangle_barycentric_coord.x;
     isect->v = intersection.triangle_barycentric_coord.y;
-    isect->object = intersection.instance_id;
+    isect->object = object;
+    isect->instance = OBJECT_NONE;
     isect->t = intersection.distance;
     return true;
   }
