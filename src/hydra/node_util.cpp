@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/node_util.h"
+#include "graph/node_enum.h"
 #include "util/transform.h"
+
+#include <cctype>
 
 #include <pxr/base/gf/matrix3d.h>
 #include <pxr/base/gf/matrix3f.h>
@@ -453,7 +456,37 @@ void SetNodeValue(Node *node, const SocketType &socket, const VtValue &value)
     case SocketType::ENUM:
       // Enum's can accept a string or an int
       if (value.IsHolding<TfToken>() || value.IsHolding<std::string>()) {
-        node->set(socket, convertToCycles<ustring>(value));
+        const ustring raw = convertToCycles<ustring>(value);
+        if (socket.enum_values && socket.enum_values->exists(raw)) {
+          node->set(socket, raw);
+        }
+        else if (socket.enum_values) {
+          auto normalize = [](const std::string &s) {
+            std::string out;
+            out.reserve(s.size());
+            for (const unsigned char ch : s) {
+              if (ch != '-' && ch != '_' && ch != ' ') {
+                out.push_back(static_cast<char>(std::tolower(ch)));
+              }
+            }
+            return out;
+          };
+          const std::string target = normalize(raw.string());
+          bool matched = false;
+          for (const auto &entry : *socket.enum_values) {
+            if (normalize(entry.first.string()) == target) {
+              node->set(socket, entry.first);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            TF_WARN("Unknown enum value '%s' for socket '%s' on node '%s'",
+                    raw.c_str(),
+                    socket.name.c_str(),
+                    node->type->name.c_str());
+          }
+        }
       }
       else {
         node->set(socket, convertToCycles<int>(value));

@@ -3593,6 +3593,19 @@ NODE_DEFINE(PrincipledVolumeNode)
   SOCKET_IN_COLOR(color, "Color", make_float3(0.5f, 0.5f, 0.5f));
   SOCKET_IN_FLOAT(density, "Density", 1.0f);
   SOCKET_IN_FLOAT(anisotropy, "Anisotropy", 0.0f);
+  SOCKET_IN_FLOAT(IOR, "IOR", 1.33f);
+  SOCKET_IN_FLOAT(backscatter, "Backscatter", 0.1f);
+  SOCKET_IN_FLOAT(alpha, "Alpha", 0.5f);
+  SOCKET_IN_FLOAT(diameter, "Diameter", 20.0f);
+
+  static NodeEnum phase_enum;
+  phase_enum.insert("Henyey-Greenstein", CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID);
+  phase_enum.insert("Fournier-Forand", CLOSURE_VOLUME_FOURNIER_FORAND_ID);
+  phase_enum.insert("Draine", CLOSURE_VOLUME_DRAINE_ID);
+  phase_enum.insert("Rayleigh", CLOSURE_VOLUME_RAYLEIGH_ID);
+  phase_enum.insert("Mie", CLOSURE_VOLUME_MIE_ID);
+  SOCKET_ENUM(phase, "Phase", phase_enum, CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID);
+
   SOCKET_IN_COLOR(absorption_color, "Absorption Color", zero_float3());
   SOCKET_IN_FLOAT(emission_strength, "Emission Strength", 0.0f);
   SOCKET_IN_COLOR(emission_color, "Emission Color", one_float3());
@@ -3606,7 +3619,7 @@ NODE_DEFINE(PrincipledVolumeNode)
   return type;
 }
 
-PrincipledVolumeNode::PrincipledVolumeNode() : VolumeNode(get_node_type())
+PrincipledVolumeNode::PrincipledVolumeNode() : ScatterVolumeNode(get_node_type())
 {
   closure = CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID;
   density_attribute = ustring("density");
@@ -3634,6 +3647,32 @@ void PrincipledVolumeNode::attributes(Shader *shader, AttributeRequestSet *attri
 
 void PrincipledVolumeNode::compile(SVMCompiler &compiler)
 {
+  closure = phase;
+  const char *param1 = nullptr;
+  const char *param2 = nullptr;
+
+  switch (phase) {
+    case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID:
+      param1 = "Anisotropy";
+      break;
+    case CLOSURE_VOLUME_FOURNIER_FORAND_ID:
+      param1 = "IOR";
+      param2 = "Backscatter";
+      break;
+    case CLOSURE_VOLUME_RAYLEIGH_ID:
+      break;
+    case CLOSURE_VOLUME_DRAINE_ID:
+      param1 = "Anisotropy";
+      param2 = "Alpha";
+      break;
+    case CLOSURE_VOLUME_MIE_ID:
+      param1 = "Diameter";
+      break;
+    default:
+      assert(false);
+      break;
+  }
+
   ShaderInput *color_in = input("Color");
 
   if (color_in->link) {
@@ -3655,11 +3694,13 @@ void PrincipledVolumeNode::compile(SVMCompiler &compiler)
       this,
       NODE_PRINCIPLED_VOLUME,
       SVMNodePrincipledVolume{
+          .closure_type = closure,
           .absorption_color = compiler.input_float3("Absorption Color"),
           .emission_color = compiler.input_float3("Emission Color"),
           .blackbody_tint = compiler.input_float3("Blackbody Tint"),
           .density = compiler.input_float("Density"),
-          .anisotropy = compiler.input_float("Anisotropy"),
+          .param1 = (param1) ? compiler.input_float(param1) : SVMInputFloat{0},
+          .param_extra = (param2) ? compiler.input_float(param2) : SVMInputFloat{0},
           .emission = compiler.input_float("Emission Strength"),
           .blackbody = compiler.input_float("Blackbody Intensity"),
           .temperature = compiler.input_float("Temperature"),
@@ -3676,6 +3717,7 @@ void PrincipledVolumeNode::compile(OSLCompiler &compiler)
   color_attribute = Attribute::osl_name(color_attribute);
   temperature_attribute = Attribute::osl_name(temperature_attribute);
 
+  compiler.parameter(this, "phase");
   compiler.add(this, "node_principled_volume");
 }
 

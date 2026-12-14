@@ -1016,11 +1016,13 @@ static_assert(sizeof(SVMNodeVolumeCoefficients) % sizeof(uint) == 0);
 
 /* NODE_PRINCIPLED_VOLUME */
 struct SVMNodePrincipledVolume {
+  ClosureType closure_type;
   SVMInputFloat3 absorption_color;
   SVMInputFloat3 emission_color;
   SVMInputFloat3 blackbody_tint;
   SVMInputFloat density;
-  SVMInputFloat anisotropy;
+  SVMInputFloat param1;
+  SVMInputFloat param_extra;
   SVMInputFloat emission;
   SVMInputFloat blackbody;
   SVMInputFloat temperature;

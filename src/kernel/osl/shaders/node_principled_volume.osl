@@ -3,11 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "node_math.h"
+#include "node_scatter.h"
 #include "stdcycles.h"
 
-shader node_principled_volume(color Color = color(0.5, 0.5, 0.5),
+shader node_principled_volume(string phase = "Henyey-Greenstein",
+                              color Color = color(0.5, 0.5, 0.5),
                               float Density = 1.0,
                               float Anisotropy = 0.0,
+                              float IOR = 1.33,
+                              float Backscatter = 0.1,
+                              float Alpha = 0.5,
+                              float Diameter = 20.0,
                               color AbsorptionColor = color(0.0, 0.0, 0.0),
                               float EmissionStrength = 0.0,
                               color EmissionColor = color(1.0, 1.0, 1.0),
@@ -40,9 +46,16 @@ shader node_principled_volume(color Color = color(0.5, 0.5, 0.5),
     /* Add scattering and absorption closures. */
     color absorption_color = sqrt(max(AbsorptionColor, 0.0));
     color absorption_coeff = max(1.0 - scatter_color, 0.0) * max(1.0 - absorption_color, 0.0);
-    color extinction = scatter_color + absorption_coeff;
-    color albedo = safe_divide(scatter_color, extinction);
-    Volume = density * anisotropic_vdf(albedo, extinction, Anisotropy);
+    if (phase == "Henyey-Greenstein") {
+      color extinction = scatter_color + absorption_coeff;
+      color albedo = safe_divide(scatter_color, extinction);
+      Volume = density * anisotropic_vdf(albedo, extinction, Anisotropy);
+    }
+    else {
+      closure color scatter_closure = scatter(
+          phase, Anisotropy, IOR, Backscatter, Alpha, Diameter);
+      Volume = density * (scatter_color * scatter_closure + absorption_coeff * absorption());
+    }
   }
 
   /* Compute emission. */

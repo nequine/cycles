@@ -936,7 +936,7 @@ class VolumeCoefficientsNode : public ScatterVolumeNode {
   NODE_SOCKET_API(float3, emission_coeffs)
 };
 
-class PrincipledVolumeNode : public VolumeNode {
+class PrincipledVolumeNode : public ScatterVolumeNode {
  public:
   SHADER_NODE_CLASS(PrincipledVolumeNode)
   void attributes(Shader *shader, AttributeRequestSet *attributes) override;
@@ -949,7 +949,6 @@ class PrincipledVolumeNode : public VolumeNode {
   NODE_SOCKET_API(ustring, color_attribute)
   NODE_SOCKET_API(ustring, temperature_attribute)
 
-  NODE_SOCKET_API(float, anisotropy)
   NODE_SOCKET_API(float3, absorption_color)
   NODE_SOCKET_API(float, emission_strength)
   NODE_SOCKET_API(float3, emission_color)

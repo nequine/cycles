@@ -1298,12 +1298,9 @@ ccl_device_noinline void svm_node_principled_volume(
     }
 
     /* Add closure for volume scattering. */
-    ccl_private HenyeyGreensteinVolume *volume = (ccl_private HenyeyGreensteinVolume *)bsdf_alloc(
-        sd, sizeof(HenyeyGreensteinVolume), color * density);
-    if (volume) {
-      const float anisotropy = stack_load(stack, node.anisotropy);
-      volume->g = anisotropy;
-      sd->runtime_flag |= volume_henyey_greenstein_setup(volume);
+    if (!is_zero(color) && CLOSURE_IS_VOLUME_SCATTER(node.closure_type)) {
+      svm_alloc_closure_volume_scatter(
+          sd, stack, color * density, node.closure_type, node.param1, node.param_extra);
     }
 
     /* Add extinction weight. */
