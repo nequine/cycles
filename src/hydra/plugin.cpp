@@ -33,7 +33,13 @@ HdCyclesPlugin::HdCyclesPlugin()
 
 HdCyclesPlugin::~HdCyclesPlugin() {}
 
-#if PXR_VERSION >= 2511
+#if PXR_VERSION >= 2608
+bool HdCyclesPlugin::IsSupported(HdRendererCreateArgsSchema const & /*rendererCreateArgs*/,
+                                 std::string * /*reasonWhyNot*/) const
+{
+  return true;
+}
+#elif PXR_VERSION >= 2511
 bool HdCyclesPlugin::IsSupported(HdRendererCreateArgs const & /*rendererCreateArgs*/,
                                  std::string * /*reasonWhyNot*/) const
 {

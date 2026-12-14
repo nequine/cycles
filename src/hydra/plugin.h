@@ -15,7 +15,10 @@ class HdCyclesPlugin final : public PXR_NS::HdRendererPlugin {
   HdCyclesPlugin();
   ~HdCyclesPlugin() override;
 
-#if PXR_VERSION >= 2511
+#if PXR_VERSION >= 2608
+  bool IsSupported(HdRendererCreateArgsSchema const &rendererCreateArgs,
+                   std::string *reasonWhyNot = nullptr) const override;
+#elif PXR_VERSION >= 2511
   bool IsSupported(HdRendererCreateArgs const &rendererCreateArgs,
                    std::string *reasonWhyNot = nullptr) const override;
 #endif
