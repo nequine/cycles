@@ -73,6 +73,9 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     }
 
     _object->set_tfm(convert_transform(xform));
+    /* Atelier patch: a light's transform reaches the kernel through
+     * LightManager::device_update_lights -> Light::copy_to_kernel. */
+    _object->tag_update(lock.scene);
   }
 
   if (*dirtyBits & (DirtyBits::DirtyParams | DirtyBits::DirtyTransform)) {
