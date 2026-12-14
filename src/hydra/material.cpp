@@ -136,6 +136,10 @@ class UsdToCyclesMapping {
     return it != _paramMap.end() ? it->second.string() : name.GetString();
   }
 
+  /* Socket defaults applied when a node is created with this mapping,
+   * before UpdateParameters (authored parameters still win). */
+  virtual void applySocketDefaults(ShaderNode * /*node*/) const {}
+
  private:
   const ustring _nodeType;
   ParamMap _paramMap;
@@ -167,14 +171,38 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
   }
 };
 
+/* UsdPreviewSurface emissiveColor is a full-strength emission — the USD
+ * schema has no weight input. Cycles' principled BSDF splits emission into
+ * an "Emission Color" and an "Emission Strength" socket and the strength
+ * defaults to 0, so the color alone would never emit. */
+class UsdPreviewSurfaceMapping : public UsdToCyclesMapping {
+ public:
+  using UsdToCyclesMapping::UsdToCyclesMapping;
+
+  void applySocketDefaults(ShaderNode *node) const override
+  {
+    /* ShaderIO::name() is the socket's ui_name ("Emission Strength"), the
+     * same convention PrincipledBsdfNode's own code uses. Cycles' emission
+     * color socket defaults to white, so the strength default must come
+     * with the USD default (black) or every UsdPreviewSurface without an
+     * authored emissiveColor would glow. */
+    if (ShaderInput *strength = node->input("Emission Strength")) {
+      strength->set(1.0f);
+    }
+    if (ShaderInput *color = node->input("Emission Color")) {
+      color->set(zero_float3());
+    }
+  }
+};
+
 namespace {
 
 class UsdToCycles {
-  const UsdToCyclesMapping UsdPreviewSurface = {
+  const UsdPreviewSurfaceMapping UsdPreviewSurface = {
       "principled_bsdf",
       {
           {TfToken("diffuseColor"), ustring("base_color")},
-          {TfToken("emissiveColor"), ustring("emission")},
+          {TfToken("emissiveColor"), ustring("emission_color")},
           {TfToken("specularColor"), ustring("specular")},
           {TfToken("clearcoatRoughness"), ustring("coat_roughness")},
           {TfToken("opacity"), ustring("alpha")},
@@ -609,6 +637,9 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
       /* If it's a native Cycles' node-type, just do the lookup now. */
       if (const NodeType *nodeType = NodeType::find(cyclesType)) {
         nodeDesc.node = graph->create_node(nodeType);
+        if (nodeDesc.mapping) {
+          nodeDesc.mapping->applySocketDefaults(nodeDesc.node);
+        }
         _nodes.emplace(nodePath, nodeDesc);
       }
       else {
