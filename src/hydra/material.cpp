@@ -21,6 +21,7 @@
 #include <pxr/imaging/hd/sceneDelegate.h>
 
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <unordered_set>
 
@@ -392,6 +393,696 @@ static ShaderOutput *FindOutput(ShaderNode *node, const std::string &name)
   return nullptr;
 }
 
+/* Atelier patch 0027: Houdini exports USD-native VOP subnets as VEX
+ * sourceCode (info:implementationSource = "sourceCode") when the subnet
+ * cannot be represented as a USD NodeGraph - e.g. when the material is
+ * published per prim instead of shared. The generated VEX is mechanical: a
+ * straight-line body of named-argument calls to the three UsdShade standard
+ * node functions (UsdPrimvarReader, UsdTransform2d, UsdUVTexture), with
+ * the subnet's promoted parameters passed as function defaults and the
+ * results assigned to subnet output variables in an epilogue. Karma
+ * renders this natively (VEX); every other consumer sees a node with no
+ * shader identifier, which upstream hdCycles dropped with a runtime error
+ * - the downstream UsdPreviewSurface inputs then fall back to their
+ * authored defaults and the prim renders untextured.
+ *
+ * The interpreter below understands exactly that codegen subset - not VEX
+ * in general. Anything else fails the translation and the node is treated
+ * as untranslatable (outputs unresolved, consumers fall back), which is the
+ * same behavior as before, minus the error. */
+
+namespace {
+
+struct VexValue {
+  enum class Type {
+    Number,
+    String,
+    Vector2,
+    Vector3,
+    Output,
+  };
+
+  Type type = Type::Number;
+  float number = 0.0f;
+  GfVec2f vector2 = GfVec2f(0.0f);
+  GfVec3f vector3 = GfVec3f(0.0f);
+  std::string str;
+  ShaderOutput *output = nullptr;
+
+  static VexValue makeNumber(float f)
+  {
+    VexValue v;
+    v.type = Type::Number;
+    v.number = f;
+    return v;
+  }
+
+  static VexValue makeString(std::string s)
+  {
+    VexValue v;
+    v.type = Type::String;
+    v.str = std::move(s);
+    return v;
+  }
+
+  static VexValue makeOutput(ShaderOutput *output)
+  {
+    VexValue v;
+    v.type = Type::Output;
+    v.output = output;
+    return v;
+  }
+};
+
+class VexTokenizer {
+ public:
+  VexTokenizer(const std::string &source) : _source(source) {}
+
+  enum class Kind {
+    Identifier,
+    Number,
+    String,
+    Punctuation,
+    End,
+  };
+
+  struct Token {
+    Kind kind = Kind::End;
+    std::string text;
+  };
+
+  /* One-token pushback, for lookahead. */
+  void push(Token token)
+  {
+    _pushback = std::move(token);
+    _hasPushback = true;
+  }
+
+  Token next()
+  {
+    if (_hasPushback) {
+      _hasPushback = false;
+      return std::move(_pushback);
+    }
+    while (_pos < _source.size()) {
+      const char c = _source[_pos];
+      if (isspace(c)) {
+        ++_pos;
+        continue;
+      }
+      /* Houdini writes the generated body with \\t (and \\n) escape
+       * sequences rather than literal whitespace, so a tab reaches this
+       * tokenizer as the two characters backslash and 't'. */
+      if (c == '\\' && _pos + 1 < _source.size() &&
+          (_source[_pos + 1] == 't' || _source[_pos + 1] == 'n'))
+      {
+        _pos += 2;
+        continue;
+      }
+      /* Line and block comments. */
+      if (c == '/' && _pos + 1 < _source.size()) {
+        if (_source[_pos + 1] == '/') {
+          while (_pos < _source.size() && _source[_pos] != '\n') {
+            ++_pos;
+          }
+          continue;
+        }
+        if (_source[_pos + 1] == '*') {
+          _pos += 2;
+          while (_pos + 1 < _source.size() &&
+                 !(_source[_pos] == '*' && _source[_pos + 1] == '/'))
+          {
+            ++_pos;
+          }
+          _pos = std::min(_pos + 2, _source.size());
+          continue;
+        }
+      }
+      break;
+    }
+    if (_pos >= _source.size()) {
+      return Token{Kind::End, ""};
+    }
+    const char c = _source[_pos];
+    if (isalpha(c) || c == '_') {
+      const size_t start = _pos;
+      while (_pos < _source.size() && (isalnum(_source[_pos]) || _source[_pos] == '_')) {
+        ++_pos;
+      }
+      return Token{Kind::Identifier, _source.substr(start, _pos - start)};
+    }
+    if (isdigit(c) ||
+        ((c == '-' || c == '+' || c == '.') && _pos + 1 < _source.size() &&
+         isdigit(_source[_pos + 1])))
+    {
+      const size_t start = _pos;
+      while (_pos < _source.size() &&
+             (isdigit(_source[_pos]) || _source[_pos] == '.' || _source[_pos] == 'e' ||
+              _source[_pos] == 'E' ||
+              ((_source[_pos] == '-' || _source[_pos] == '+') && _pos > start &&
+               (_source[_pos - 1] == 'e' || _source[_pos - 1] == 'E'))))
+      {
+        ++_pos;
+      }
+      return Token{Kind::Number, _source.substr(start, _pos - start)};
+    }
+    if (c == '"') {
+      ++_pos;
+      std::string value;
+      while (_pos < _source.size() && _source[_pos] != '"') {
+        if (_source[_pos] == '\\' && _pos + 1 < _source.size()) {
+          ++_pos;
+        }
+        value += _source[_pos++];
+      }
+      ++_pos;
+      return Token{Kind::String, std::move(value)};
+    }
+    ++_pos;
+    return Token{Kind::Punctuation, std::string(1, c)};
+  }
+
+ private:
+  const std::string &_source;
+  size_t _pos = 0;
+  Token _pushback;
+  bool _hasPushback = false;
+};
+
+class VexCodegenInterpreter {
+ public:
+  VexCodegenInterpreter(ShaderGraph *graph, HdMaterialNodeParameterContainerSchema params)
+      : _graph(graph), _params(params)
+  {
+  }
+
+  /* Returns false if the source is not the codegen subset. */
+  bool run(const std::string &source, HdMaterialNodeParameterContainerSchema params)
+  {
+    _params = params;
+
+    VexTokenizer tokenizer(source);
+
+    /* Find the surface shader signature: "surface <name> ( <params> )".
+     * Record the export parameter names; defaults are ignored because the
+     * USD input attributes (always authored for promoted parameters) carry
+     * the values. */
+    while (true) {
+      const VexTokenizer::Token token = tokenizer.next();
+      if (token.kind == VexTokenizer::Kind::End) {
+        return fail("no surface signature found");
+      }
+      if (token.kind == VexTokenizer::Kind::Identifier && token.text == "surface") {
+        const VexTokenizer::Token name = tokenizer.next();
+        if (name.kind != VexTokenizer::Kind::Identifier) {
+          return fail("missing shader name after 'surface'");
+        }
+        if (!parseParameterList(tokenizer)) {
+          return false;
+        }
+        break;
+      }
+    }
+
+    /* The body: statements up to the end of the source. */
+    while (true) {
+      const VexTokenizer::Token token = tokenizer.next();
+      if (token.kind == VexTokenizer::Kind::End) {
+        break;
+      }
+      if (token.kind == VexTokenizer::Kind::Punctuation) {
+        /* Statement separators and bare block braces. */
+        continue;
+      }
+      if (token.kind != VexTokenizer::Kind::Identifier) {
+        return fail("unexpected token '" + token.text + "'");
+      }
+      const VexTokenizer::Token after = tokenizer.next();
+      if (after.kind == VexTokenizer::Kind::Punctuation && after.text == "=") {
+        if (!parseAssignment(tokenizer, token.text)) {
+          return false;
+        }
+      }
+      else if (after.kind == VexTokenizer::Kind::Punctuation && after.text == "(") {
+        if (!parseCall(tokenizer, token.text)) {
+          return false;
+        }
+      }
+      else if (after.kind == VexTokenizer::Kind::Identifier && isTypeName(token.text)) {
+        /* A type keyword followed by an identifier is a declaration; a
+         * type keyword followed by anything else is a variable name that
+         * happens to collide with a VEX type (the codegen names an
+         * export "normal"). */
+        tokenizer.push(after);
+        if (!parseDeclaration(tokenizer, token.text)) {
+          return false;
+        }
+      }
+      else {
+        return fail("unexpected token after identifier '" + token.text + "'");
+      }
+    }
+
+    /* Register outputs under the names a USD connection can ask for: every
+     * variable that holds a node output, plus digit-stripped aliases (the
+     * codegen appends indices to local names, e.g. "normal1" carries the
+     * value of the subnet output "normal"). */
+    for (const auto &entry : _env) {
+      if (entry.second.type != VexValue::Type::Output || entry.second.output == nullptr) {
+        continue;
+      }
+      _outputs[TfToken(entry.first)] = entry.second.output;
+      std::string stripped = entry.first;
+      while (!stripped.empty() && isdigit(stripped.back())) {
+        stripped.pop_back();
+      }
+      if (stripped != entry.first) {
+        _outputs.emplace(TfToken(stripped), entry.second.output);
+      }
+    }
+    return true;
+  }
+
+  const std::map<TfToken, ShaderOutput *> &outputs() const
+  {
+    return _outputs;
+  }
+
+  const std::string &failReason() const
+  {
+    return _failReason;
+  }
+
+ private:
+  static bool isTypeName(const std::string &name)
+  {
+    static const std::unordered_set<std::string> types = {
+        "string", "int",    "float",   "vector", "vector2", "vector4",
+        "point",  "point2", "point4",  "normal", "matrix",  "matrix3",
+        "bsdf",   "color",  "surface", "light",  "array",
+    };
+    return types.count(name) != 0;
+  }
+
+  /* Extract a parameter value from the USD node parameters (the shader
+   * prim's inputs, e.g. "_autopromote_diffuse_file"). */
+  std::string parameterValue(const std::string &name) const
+  {
+    if (_params) {
+      if (const HdMaterialNodeParameterSchema param = _params.Get(TfToken(name))) {
+        if (const auto valueDs = param.GetValue()) {
+          const VtValue value = valueDs->GetValue(0.0f);
+          if (value.IsHolding<SdfAssetPath>()) {
+            const SdfAssetPath &assetPath = value.UncheckedGet<SdfAssetPath>();
+            const std::string &resolved = assetPath.GetResolvedPath();
+            if (!resolved.empty()) {
+              return resolved;
+            }
+            return assetPath.GetAssetPath();
+          }
+          const VtValue cast = VtValue::Cast<std::string>(value);
+          if (cast.IsHolding<std::string>()) {
+            return cast.UncheckedGet<std::string>();
+          }
+        }
+      }
+    }
+    return {};
+  }
+
+  bool parseParameterList(VexTokenizer &tokenizer)
+  {
+    /* The opening '(' raises depth to 1; the signature ends when it is
+     * matched. Nested parens inside default initializers are balanced. */
+    int depth = 0;
+    while (true) {
+      const VexTokenizer::Token token = tokenizer.next();
+      if (token.kind == VexTokenizer::Kind::End) {
+        return fail("unterminated parameter list");
+      }
+      if (token.kind == VexTokenizer::Kind::Punctuation) {
+        if (token.text == "(") {
+          ++depth;
+        }
+        else if (token.text == ")") {
+          if (--depth == 0) {
+            return true;
+          }
+        }
+      }
+      else if (token.kind == VexTokenizer::Kind::Identifier && token.text == "export") {
+        /* "export" only appears in the signature; the identifiers that
+         * follow are the parameter's type and name. */
+        const VexTokenizer::Token type = tokenizer.next();
+        const VexTokenizer::Token name = tokenizer.next();
+        if (type.kind == VexTokenizer::Kind::Identifier &&
+            name.kind == VexTokenizer::Kind::Identifier)
+        {
+          _exportNames.insert(name.text);
+        }
+      }
+      /* Default initializers are consumed as ordinary tokens. */
+    }
+  }
+
+  bool parseDeclaration(VexTokenizer &tokenizer, const std::string &type)
+  {
+    const VexTokenizer::Token name = tokenizer.next();
+    if (name.kind != VexTokenizer::Kind::Identifier) {
+      return fail("missing name in declaration");
+    }
+    const VexTokenizer::Token after = tokenizer.next();
+    if (after.kind == VexTokenizer::Kind::Punctuation && after.text == "=") {
+      _env[name.text] = parseExpression(tokenizer, type);
+    }
+    else if (after.kind == VexTokenizer::Kind::Punctuation && after.text == ";") {
+      _env[name.text] = defaultValue(type);
+    }
+    else {
+      return fail("unsupported declaration of '" + name.text + "'");
+    }
+    return true;
+  }
+
+  bool parseAssignment(VexTokenizer &tokenizer, const std::string &name)
+  {
+    const VexTokenizer::Token token = tokenizer.next();
+    if (token.kind == VexTokenizer::Kind::Punctuation && token.text == "{") {
+      float components[3] = {0.0f, 0.0f, 0.0f};
+      for (int i = 0; i < 3; ++i) {
+        const VexTokenizer::Token value = tokenizer.next();
+        if (value.kind == VexTokenizer::Kind::Number) {
+          components[i] = static_cast<float>(atof(value.text.c_str()));
+        }
+        tokenizer.next();  // ',' or '}'
+      }
+      VexValue v;
+      v.type = VexValue::Type::Vector3;
+      v.vector3 = GfVec3f(components[0], components[1], components[2]);
+      _env[name] = v;
+      return true;
+    }
+    if (token.kind == VexTokenizer::Kind::Number) {
+      _env[name] = VexValue::makeNumber(static_cast<float>(atof(token.text.c_str())));
+      return true;
+    }
+    if (token.kind == VexTokenizer::Kind::String) {
+      _env[name] = VexValue::makeString(token.text);
+      return true;
+    }
+    if (token.kind == VexTokenizer::Kind::Identifier) {
+      const auto it = _env.find(token.text);
+      if (it != _env.end()) {
+        _env[name] = it->second;
+        return true;
+      }
+      /* Unknown identifier: a promoted parameter reference or a VEX global.
+       * Parameters resolve from the USD inputs; globals become defaults. */
+      const std::string param = parameterValue(token.text);
+      _env[name] = !param.empty() ? VexValue::makeString(param) : defaultValue("");
+      return true;
+    }
+    return fail("unsupported assignment to '" + name + "'");
+  }
+
+  VexValue parseExpression(VexTokenizer &tokenizer, const std::string &declaredType)
+  {
+    const VexTokenizer::Token token = tokenizer.next();
+    if (token.kind == VexTokenizer::Kind::Number) {
+      return VexValue::makeNumber(static_cast<float>(atof(token.text.c_str())));
+    }
+    if (token.kind == VexTokenizer::Kind::String) {
+      return VexValue::makeString(token.text);
+    }
+    if (token.kind == VexTokenizer::Kind::Punctuation && token.text == "{") {
+      float components[3] = {0.0f, 0.0f, 0.0f};
+      for (int i = 0; i < 3; ++i) {
+        const VexTokenizer::Token value = tokenizer.next();
+        if (value.kind == VexTokenizer::Kind::Number) {
+          components[i] = static_cast<float>(atof(value.text.c_str()));
+        }
+        tokenizer.next();  // ',' or '}'
+      }
+      VexValue v;
+      v.type = VexValue::Type::Vector3;
+      v.vector3 = GfVec3f(components[0], components[1], components[2]);
+      return v;
+    }
+    if (token.kind == VexTokenizer::Kind::Identifier) {
+      const auto it = _env.find(token.text);
+      if (it != _env.end()) {
+        return it->second;
+      }
+      /* Unknown identifier: a promoted parameter reference or a VEX global.
+       * Constructors (vector2() etc.) also land here and read as zeros via
+       * the declared type. */
+      const std::string param = parameterValue(token.text);
+      if (!param.empty()) {
+        return VexValue::makeString(param);
+      }
+      return defaultValue(declaredType);
+    }
+    return defaultValue(declaredType);
+  }
+
+  VexValue defaultValue(const std::string &type) const
+  {
+    VexValue v;
+    if (type == "string") {
+      v.type = VexValue::Type::String;
+    }
+    else if (type == "vector2" || type == "point2") {
+      v.type = VexValue::Type::Vector2;
+    }
+    else if (type == "vector" || type == "vector4" || type == "point" || type == "point4" ||
+             type == "normal" || type == "color")
+    {
+      v.type = VexValue::Type::Vector3;
+    }
+    else {
+      v.type = VexValue::Type::Number;
+    }
+    return v;
+  }
+
+  /* Call argument: a pair of (slot name, receiving value). The receiving
+   * token is either a variable name (output slots like "result"/"rgb") or
+   * an input value (slots like "varname"/"file"/"in"). */
+  struct CallArg {
+    std::string varName;  // receiving variable name, empty for literals
+    VexValue value;       // evaluated input value, default for output slots
+  };
+
+  /* Call statement: Ident("slotname", value, "slotname", value, ...). */
+  bool parseCall(VexTokenizer &tokenizer, const std::string &function)
+  {
+    std::map<std::string, CallArg> args;
+    while (true) {
+      VexTokenizer::Token token = tokenizer.next();
+      if (token.kind == VexTokenizer::Kind::End) {
+        return fail("unterminated call to " + function);
+      }
+      if (token.kind == VexTokenizer::Kind::Punctuation && token.text == ")") {
+        break;
+      }
+      /* Pair separators between the (slot, value) arguments. */
+      if (token.kind == VexTokenizer::Kind::Punctuation && token.text == ",") {
+        continue;
+      }
+      if (token.kind != VexTokenizer::Kind::String) {
+        return fail("expected slot name in call to " + function);
+      }
+      const std::string slotName = token.text;
+      /* Skip the separator between the slot name and its value. */
+      do {
+        token = tokenizer.next();
+      } while (token.kind == VexTokenizer::Kind::Punctuation && token.text == ",");
+      if (token.kind == VexTokenizer::Kind::End) {
+        return fail("unterminated call to " + function);
+      }
+      CallArg arg;
+      if (token.kind == VexTokenizer::Kind::Number) {
+        arg.value = VexValue::makeNumber(static_cast<float>(atof(token.text.c_str())));
+      }
+      else if (token.kind == VexTokenizer::Kind::String) {
+        arg.value = VexValue::makeString(token.text);
+      }
+      else if (token.kind == VexTokenizer::Kind::Identifier) {
+        arg.varName = token.text;
+        const auto it = _env.find(token.text);
+        if (it != _env.end()) {
+          arg.value = it->second;
+        }
+        else {
+          const std::string param = parameterValue(token.text);
+          arg.value = !param.empty() ? VexValue::makeString(param) : defaultValue("");
+        }
+      }
+      else {
+        return fail("unsupported argument '" + slotName + "' in call to " + function);
+      }
+      args[slotName] = std::move(arg);
+    }
+
+    if (function == "UsdPrimvarReader") {
+      return createPrimvarReader(args);
+    }
+    if (function == "UsdTransform2d") {
+      return createTransform2d(args);
+    }
+    if (function == "UsdUVTexture") {
+      return createUVTexture(args);
+    }
+    /* The codegen does not emit other calls; anything else is outside the
+     * subset (a hand-written or Houdini-specific VEX body). */
+    return fail("unsupported call to " + function);
+  }
+
+  ShaderNode *createNode(const char *cyclesType)
+  {
+    const NodeType *nodeType = NodeType::find(ustring(cyclesType));
+    if (!nodeType) {
+      return nullptr;
+    }
+    return _graph->create_node(nodeType);
+  }
+
+  bool createPrimvarReader(const std::map<std::string, CallArg> &args)
+  {
+    const auto varname = args.find("varname");
+    const auto result = args.find("result");
+    const auto signature = args.find("signature");
+    if (varname == args.end() || result == args.end() ||
+        varname->second.value.type != VexValue::Type::String)
+    {
+      return fail("UsdPrimvarReader: missing varname/result");
+    }
+    ShaderNode *node = createNode("attribute");
+    if (!node) {
+      return fail("UsdPrimvarReader: could not create attribute node");
+    }
+    for (const SocketType &socket : node->type->inputs) {
+      if (string_iequals(socket.name.string(), "attribute")) {
+        SetNodeValue(node, socket, VtValue(varname->second.value.str));
+        break;
+      }
+    }
+    /* float2/float3 signatures read through the Vector output, float/int
+     * through Fac - the same resolution the UsdPrimvarReader mapping makes
+     * from the connected socket type. */
+    const char *outputName = "Vector";
+    if (signature != args.end() && signature->second.value.type == VexValue::Type::String &&
+        (signature->second.value.str == "float" || signature->second.value.str == "int"))
+    {
+      outputName = "Fac";
+    }
+    _env[result->second.varName] = VexValue::makeOutput(node->output(outputName));
+    return true;
+  }
+
+  bool createTransform2d(const std::map<std::string, CallArg> &args)
+  {
+    const auto in = args.find("in");
+    const auto result = args.find("result");
+    if (in == args.end() || result == args.end()) {
+      return fail("UsdTransform2d: missing in/result");
+    }
+    ShaderNode *node = createNode("mapping");
+    if (!node) {
+      return fail("UsdTransform2d: could not create mapping node");
+    }
+    if (const auto rotation = args.find("rotation");
+        rotation != args.end() && rotation->second.value.type == VexValue::Type::Number)
+    {
+      node->input("Rotation")
+          ->set(make_float3(0.0f, 0.0f, rotation->second.value.number * M_PI_F / 180.0f));
+    }
+    if (const auto scale = args.find("scale");
+        scale != args.end() && scale->second.value.type == VexValue::Type::Vector2)
+    {
+      node->input("Scale")
+          ->set(make_float3(scale->second.value.vector2[0], scale->second.value.vector2[1], 1.0f));
+    }
+    if (const auto translation = args.find("translation");
+        translation != args.end() && translation->second.value.type == VexValue::Type::Vector2)
+    {
+      node->input("Location")
+          ->set(make_float3(
+              translation->second.value.vector2[0], translation->second.value.vector2[1], 0.0f));
+    }
+    if (in->second.value.type == VexValue::Type::Output && in->second.value.output != nullptr) {
+      _graph->connect(in->second.value.output, node->input("Vector"));
+    }
+    else if (in->second.value.type == VexValue::Type::Vector2) {
+      node->input("Vector")
+          ->set(make_float3(in->second.value.vector2[0], in->second.value.vector2[1], 0.0f));
+    }
+    _env[result->second.varName] = VexValue::makeOutput(node->output("Vector"));
+    return true;
+  }
+
+  bool createUVTexture(const std::map<std::string, CallArg> &args)
+  {
+    const auto file = args.find("file");
+    const auto st = args.find("st");
+    if (file == args.end() || st == args.end() ||
+        file->second.value.type != VexValue::Type::String)
+    {
+      return fail("UsdUVTexture: missing file/st");
+    }
+    ShaderNode *node = createNode("image_texture");
+    if (!node) {
+      return fail("UsdUVTexture: could not create image_texture node");
+    }
+    for (const SocketType &socket : node->type->inputs) {
+      if (string_iequals(socket.name.string(), "filename")) {
+        SetNodeValue(node, socket, VtValue(file->second.value.str));
+        break;
+      }
+    }
+    if (st->second.value.type == VexValue::Type::Output && st->second.value.output != nullptr) {
+      _graph->connect(st->second.value.output, node->input("Vector"));
+    }
+    else if (st->second.value.type == VexValue::Type::Vector2) {
+      node->input("Vector")
+          ->set(make_float3(st->second.value.vector2[0], st->second.value.vector2[1], 0.0f));
+    }
+    /* "rgb" (and r/g/b, which the codegen pairs with the same texture)
+     * read the Color output; "a"/"rgba" read Alpha. Other slots (VEX
+     * globals plumbing) receive nothing. */
+    ShaderOutput *color = node->output("Color");
+    ShaderOutput *alpha = node->output("Alpha");
+    for (const auto &arg : args) {
+      if (arg.first == "a" || arg.first == "rgba") {
+        if (!arg.second.varName.empty()) {
+          _env[arg.second.varName] = VexValue::makeOutput(alpha);
+        }
+      }
+      else if (arg.first == "r" || arg.first == "g" || arg.first == "b" || arg.first == "rgb") {
+        if (!arg.second.varName.empty()) {
+          _env[arg.second.varName] = VexValue::makeOutput(color);
+        }
+      }
+    }
+    return true;
+  }
+
+  bool fail(const std::string &reason)
+  {
+    _failReason = reason;
+    return false;
+  }
+
+  ShaderGraph *_graph;
+  HdMaterialNodeParameterContainerSchema _params;
+  std::map<std::string, VexValue> _env;
+  std::unordered_set<std::string> _exportNames;
+  std::map<TfToken, ShaderOutput *> _outputs;
+  std::string _failReason;
+};
+
+}  // namespace
+
 static void AddInstanceIdAOV(ShaderGraph *graph)
 {
   /* Instance AOV is provided for every network, to make picking work. */
@@ -569,12 +1260,54 @@ void HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
 
     const auto nodeIt = _nodes.find(nodePath);
     if (nodeIt == _nodes.end()) {
-      TF_RUNTIME_ERROR("Could not update parameters on missing node '%s'", nodePath.GetText());
+      if (_untranslatedNodes.find(nodePath) == _untranslatedNodes.end()) {
+        TF_RUNTIME_ERROR("Could not update parameters on missing node '%s'", nodePath.GetText());
+      }
+      continue;
+    }
+
+    /* SourceCode-translated nodes bake their parameters at translation
+     * time; a parameter change requires the DirtyResource rebuild. */
+    if (nodeIt->second.node == nullptr) {
       continue;
     }
 
     UpdateParameters(nodeIt->second, nodes.Get(nodeName).GetParameters(), nodePath);
   }
+}
+
+bool HdCyclesMaterial::TranslateSourceCodeNode(HdMaterialNodeSchema nodeSchema,
+                                               const SdfPath &nodePath,
+                                               ShaderGraph *shaderGraph,
+                                               NodeDesc &nodeDesc)
+{
+  /* info:sourceCode lives in nodeTypeInfo, which UsdImaging only publishes
+   * when the implementation source is not info:id (see
+   * dataSourceMaterial.cpp). */
+  const HdContainerDataSourceHandle nodeTypeInfo = nodeSchema.GetNodeTypeInfo();
+  if (!nodeTypeInfo) {
+    return false;
+  }
+  const HdDataSourceBaseHandle sourceDs = nodeTypeInfo->Get(TfToken("sourceCode"));
+  const HdSampledDataSourceHandle sourceValueDs = HdSampledDataSource::Cast(sourceDs);
+  if (!sourceValueDs) {
+    return false;
+  }
+  const VtValue sourceValue = sourceValueDs->GetValue(0.0f);
+  if (!sourceValue.IsHolding<std::string>()) {
+    return false;
+  }
+
+  VexCodegenInterpreter interpreter(shaderGraph, nodeSchema.GetParameters());
+  if (!interpreter.run(sourceValue.UncheckedGet<std::string>(), nodeSchema.GetParameters())) {
+    TF_WARN("Could not translate sourceCode of node '%s' (%s); its outputs fall back to defaults",
+            nodePath.GetText(),
+            interpreter.failReason().c_str());
+    return false;
+  }
+
+  nodeDesc.translatedOutputs = interpreter.outputs();
+  return true;
 }
 
 void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
@@ -587,6 +1320,18 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
     HdMaterialConnectionVectorSchema connVec = conns.Get(dstSocketName);
     const size_t count = connVec.GetNumElements();
     if (count == 0) {
+      continue;
+    }
+
+    /* SourceCode-translated nodes have no single Cycles node; their wiring
+     * was established during translation. USD input connections on such a
+     * node are outside the codegen pattern and remain unsupported. */
+    if (nodeDesc.node == nullptr) {
+      if (!nodeDesc.translatedOutputs.empty()) {
+        TF_WARN("Ignoring %zu input connections on sourceCode node '%s'",
+                count,
+                nodePath.GetText());
+      }
       continue;
     }
 
@@ -663,7 +1408,27 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
                                        outputMapping->parameterName(upstreamOutputName, input) :
                                        upstreamOutputName.GetString();
 
-    ShaderOutput *const output = FindOutput(srcNodeIt->second.node, outputName);
+    ShaderOutput *output = nullptr;
+    if (!srcNodeIt->second.translatedOutputs.empty()) {
+      /* A sourceCode node resolves its USD outputs through the translated
+       * subgraph, keyed by the output name (e.g. "base"). */
+      const auto translatedIt = srcNodeIt->second.translatedOutputs.find(upstreamOutputName);
+      if (translatedIt != srcNodeIt->second.translatedOutputs.end()) {
+        output = translatedIt->second;
+      }
+      else {
+        TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', output '%s' was not translated",
+                upstreamNodePath.GetText(),
+                upstreamOutputName.GetText(),
+                nodePath.GetText(),
+                dstSocketName.GetText(),
+                upstreamOutputName.GetText());
+        continue;
+      }
+    }
+    else {
+      output = FindOutput(srcNodeIt->second.node, outputName);
+    }
 
     if (!output) {
       TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', output '%s' was not found",
@@ -727,13 +1492,32 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
         }
         _nodes.emplace(nodePath, nodeDesc);
       }
+      else if (TranslateSourceCodeNode(nodeSchema, nodePath, graph.get(), nodeDesc)) {
+        /* A Houdini sourceCode node translated to a subgraph; its outputs
+         * resolve through nodeDesc.translatedOutputs at connection time. */
+        _nodes.emplace(nodePath, nodeDesc);
+      }
       else {
-        TF_RUNTIME_ERROR("Could not create node '%s'", nodePath.GetText());
+        /* Untranslatable: no usable identifier (Houdini exports shaders
+         * with an empty sourceAsset, or VEX sourceCode outside the
+         * codegen subset), or a type Cycles has no node for. Warn once per
+         * path and skip; consumers of its outputs fall back to their
+         * defaults, which is the same result upstream's runtime error
+         * produced, without the per-sync error noise. */
+        if (_untranslatedNodes.insert(nodePath).second) {
+          TF_WARN("Could not translate node '%s' (id '%s'); its outputs fall back to defaults",
+                  nodePath.GetText(),
+                  nodeTypeId.c_str());
+        }
         continue;
       }
     }
 
-    UpdateParameters(nodeDesc, nodeSchema.GetParameters(), nodePath);
+    /* SourceCode-translated nodes consume their parameters during
+     * translation; they have no single node to apply them to. */
+    if (nodeDesc.node) {
+      UpdateParameters(nodeDesc, nodeSchema.GetParameters(), nodePath);
+    }
   }
 
   /* Now that all nodes have been constructed, iterate the network again and build up any
@@ -743,7 +1527,10 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
 
     const auto nodeIt = _nodes.find(nodePath);
     if (nodeIt == _nodes.end()) {
-      TF_RUNTIME_ERROR("Could not find node '%s' to connect", nodePath.GetText());
+      /* Known-untranslatable nodes were warned about during creation. */
+      if (_untranslatedNodes.find(nodePath) == _untranslatedNodes.end()) {
+        TF_RUNTIME_ERROR("Could not find node '%s' to connect", nodePath.GetText());
+      }
       continue;
     }
 
@@ -770,6 +1557,16 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
     }
 
     ShaderNode *const node = nodeIt->second.node;
+    if (node == nullptr) {
+      /* A sourceCode node cannot be a terminal; there is no single node
+       * to close over and no Closure output to connect. */
+      if (!nodeIt->second.translatedOutputs.empty()) {
+        TF_WARN("Ignoring terminal '%s': node '%s' is a translated sourceCode subgraph",
+                terminalName.GetText(),
+                upstreamNodePath.GetText());
+      }
+      continue;
+    }
 
     const char *inputName = nullptr;
     const char *outputName = nullptr;

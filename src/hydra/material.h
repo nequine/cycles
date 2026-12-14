@@ -9,12 +9,19 @@
 
 #include "util/unique_ptr.h"
 
+#include <map>
 #include <string>
+#include <unordered_set>
 
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hd/materialNetworkSchema.h>
 #include <pxr/imaging/hd/materialNodeParameterSchema.h>
 #include <pxr/imaging/hd/materialNodeSchema.h>
+
+/* Cycles shader types are only used as pointers here. */
+CCL_NAMESPACE_BEGIN
+class ShaderOutput;
+CCL_NAMESPACE_END
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -40,7 +47,19 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   struct NodeDesc {
     CCL_NS::ShaderNode *node;
     const class UsdToCyclesMapping *mapping;
+    /* Atelier patch 0027: a node translated from Houdini VEX sourceCode
+     * becomes a subgraph rather than a single Cycles node; `node` stays
+     * null and its USD outputs resolve through `translatedOutputs`, keyed
+     * by the USD output name (e.g. "base"). */
+    std::map<PXR_NS::TfToken, CCL_NS::ShaderOutput *> translatedOutputs;
   };
+
+  /* Atelier patch 0027: translate a shader prim with info:sourceCode
+   * authored by Houdini's USD-native VOP codegen into Cycles nodes. */
+  bool TranslateSourceCodeNode(PXR_NS::HdMaterialNodeSchema nodeSchema,
+                               const PXR_NS::SdfPath &nodePath,
+                               CCL_NS::ShaderGraph *shaderGraph,
+                               NodeDesc &nodeDesc);
 
   void UpdateParameters(NodeDesc &nodeDesc,
                         PXR_NS::HdMaterialNodeParameterContainerSchema params,
@@ -57,6 +76,10 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
 
   CCL_NS::Shader *_shader = nullptr;
   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
+  /* Node paths skipped because their shader could not be translated (no
+   * identifier, unsupported type, failed sourceCode translation). Used to
+   * keep the connection pass quiet about the same nodes. */
+  std::unordered_set<PXR_NS::SdfPath, PXR_NS::SdfPath::Hash> _untranslatedNodes;
 };
 
 /* USD property names cannot contain '.', so replace '.' with '_'. */
