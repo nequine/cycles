@@ -18,6 +18,8 @@
 
 #ifdef WITH_EMBREE
 
+#  include <cstdlib>
+
 #  include <embree4/rtcore_geometry.h>
 
 #  include "bvh/embree.h"
@@ -163,6 +165,33 @@ void BVHEmbree::build(Progress &progress,
   build_quality = dynamic ? RTC_BUILD_QUALITY_LOW :
                             (params.use_spatial_split ? RTC_BUILD_QUALITY_HIGH :
                                                         RTC_BUILD_QUALITY_MEDIUM);
+#if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+  /* Atelier patch (0041): in Embree 4, RTC_SCENE_FLAG_DYNAMIC +
+   * RTC_BUILD_QUALITY_LOW selects BVHNBuilderTwoLevel, which builds one
+   * separate BVH8 per RTC_GEOMETRY_TYPE_INSTANCE_ARRAY prototype and puts
+   * only their root AABBs in the top-level tree. When hundreds/thousands of
+   * packed prototypes overlap in world space (e.g. Disney Island vegetation
+   * and ground cover), grazing rays descend every overlapping prototype BVH8
+   * in O(P) time (99.2% of CPU time in beachCam profiles; 66x slower at
+   * 1,000 prototypes). Using RTC_BUILD_QUALITY_MEDIUM on top-level scenes
+   * carrying packed instance arrays builds one unified SAH BVH8 across all
+   * instances in O(log N) traversal time and slightly less memory, while
+   * keeping RTC_SCENE_FLAG_DYNAMIC so BVHEmbree::refit remains valid.
+   * Non-packed scenes keep DYNAMIC + LOW for fast ~2ms refits.
+   * Env kill-switch: CYCLES_EMBREE_PACKED_MEDIUM=0 restores LOW for A/B. */
+  if (dynamic && params.top_level) {
+    const char *env = std::getenv("CYCLES_EMBREE_PACKED_MEDIUM");
+    const bool allow_medium = !(env && (env[0] == '0' && env[1] == '\0'));
+    if (allow_medium) {
+      for (const Object *ob : objects) {
+        if (ob->is_packed() && object_is_attachable(ob, params.top_level)) {
+          build_quality = RTC_BUILD_QUALITY_MEDIUM;
+          break;
+        }
+      }
+    }
+  }
+#endif
   if (build_quality == RTC_BUILD_QUALITY_HIGH && rtc_device_is_sycl) {
     /* To work around a known issue in the Intel GPU driver regarding the High
      * quality BVH build option, we reduce it to Medium. There is no impact on
@@ -388,6 +417,7 @@ void BVHEmbree::add_instance_array(Object *ob, const int i)
   assert(ob->is_packed());
 
   RTCGeometry geom_id = rtcNewGeometry(rtc_device, RTC_GEOMETRY_TYPE_INSTANCE_ARRAY);
+  rtcSetGeometryBuildQuality(geom_id, build_quality);
   rtcSetGeometryInstancedScene(geom_id, instance_bvh->scene);
 
   /* ccl::Transform is float4 x/y/z/w with the 3x4 matrix in the first three
