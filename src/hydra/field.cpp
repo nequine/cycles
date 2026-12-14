@@ -26,12 +26,26 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
 class HdCyclesVolumeLoader : public VDBImageLoader {
  public:
   HdCyclesVolumeLoader(const std::string &filePath, const std::string &gridName)
-      : VDBImageLoader(gridName)
+      : VDBImageLoader(gridName), _filePath(filePath)
   {
+  }
+
+  bool equals(const ImageLoader &other) const override
+  {
+    const auto &other_loader = static_cast<const HdCyclesVolumeLoader &>(other);
+    return _filePath == other_loader._filePath && VDBImageLoader::equals(other);
+  }
+
+ protected:
+  void load_grid() override
+  {
+    if (grid) {
+      return;
+    }
     /* Disable delay loading and file copying, this has poor performance on network drives. */
     try {
       openvdb::initialize();
-      openvdb::io::File file(filePath);
+      openvdb::io::File file(_filePath);
 #  ifdef OPENVDB_USE_DELAYED_LOADING
       file.setCopyMaxBytes(0);
 #  endif
@@ -41,18 +55,21 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
       const bool file_opened = file.open(false);
 #  endif
       if (file_opened) {
-        grid = file.readGrid(gridName);
+        grid = file.readGrid(grid_name);
       }
     }
     catch (const std::exception &e) {
-      LOG_ERROR << "Error loading OpenVDB file '" << filePath << "', grid '" << gridName
+      LOG_ERROR << "Error loading OpenVDB file '" << _filePath << "', grid '" << grid_name
                 << "': " << e.what();
     }
     catch (...) {
-      LOG_ERROR << "Error loading OpenVDB file '" << filePath << "', grid '" << gridName
+      LOG_ERROR << "Error loading OpenVDB file '" << _filePath << "', grid '" << grid_name
                 << "': Unknown non-standard exception";
     }
   }
+
+ private:
+  std::string _filePath;
 };
 #endif
 

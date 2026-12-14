@@ -315,10 +315,24 @@ RenderWork Session::run_update_for_next_iteration()
   thread_scoped_lock scene_lock(scene->mutex);
 
   /* Perform delayed reset if requested. */
-  const bool reset_buffers = delayed_reset_buffer_params();
+  bool reset_buffers = delayed_reset_buffer_params();
 
   /* Update scene */
   const bool reset_scene = update_scene(delayed_reset_.do_reset);
+
+  /* If scene update changed the pass layout (for example, toggling denoising or
+   * adaptive sampling via HdCyclesDelegate::SetRenderSetting before
+   * HdCyclesRenderPass::_Execute calls session->reset()), kernel_data.film.pass_stride
+   * now reflects the new passes while RenderBuffers still holds the old stride.
+   * Force a buffer reset before path_trace_->render() so kernels never index past
+   * the allocated render buffer. */
+  if (!reset_buffers && buffer_params_.width > 0 && buffer_params_.height > 0 &&
+      buffer_params_.pass_stride != scene->dscene.data.film.pass_stride)
+  {
+    const thread_scoped_lock buffers_lock(buffers_mutex_);
+    tile_manager_.reset_scheduling(buffer_params_, get_effective_tile_size());
+    reset_buffers = true;
+  }
 
   /* Update buffers for new parameters. After scene update which influences the passes used. */
   bool have_tiles = true;

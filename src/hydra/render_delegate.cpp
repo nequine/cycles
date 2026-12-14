@@ -636,6 +636,7 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     if (keyString.rfind("cycles:integrator:", 0) == 0) {
       const ustring socketName(keyString, sizeof("cycles:integrator:") - 1);
       if (const SocketType *socket = scene->integrator->type->find_input(socketName)) {
+        const SceneLock lock(_renderParam.get());
         SetNodeValue(scene->integrator, *socket, value);
         ++_settingsVersion;
       }
