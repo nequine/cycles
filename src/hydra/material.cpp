@@ -61,6 +61,10 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
     (UsdPrimvarReader_int)
     (UsdTransform2d)
     (a)
+    (in)
+    (rotation)
+    (scale)
+    (translation)
     (rgb)
     (r)
     (g)
@@ -171,6 +175,82 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
   }
 };
 
+/* UsdTransform2d (UsdShade standard shader): transforms 2D coordinates.
+ * The USD contract (pxr/usd/plugin/usdShaders/shaders/shaderDefs.usda) is
+ * result = in * scale * rotate + translation, rotation counter-clockwise in
+ * degrees. Cycles' mapping node computes exactly that when its Type enum
+ * is left at the default "point": svm_mapping(POINT) is
+ * transform_direction(R, vector * scale) + location, and a pure-z Euler
+ * is the standard CCW rotation. The value shapes differ though - USD
+ * authors float2 (float for rotation), the mapping node wants float3
+ * radians - so the parameter values are converted here.
+ */
+class UsdToCyclesTransform2d : public UsdToCyclesMapping {
+ public:
+  using UsdToCyclesMapping::UsdToCyclesMapping;
+
+  std::string parameterName(const TfToken &name,
+                            const ShaderInput *inputConnection,
+                            VtValue *value) const override
+  {
+    if (name == CyclesMaterialTokens->in) {
+      if (value) {
+        const GfVec2f in = GetValue<GfVec2f>(*value);
+        *value = VtValue(GfVec3f(in[0], in[1], 0.0f));
+      }
+      return "Vector";
+    }
+    if (name == CyclesMaterialTokens->rotation) {
+      if (value) {
+        const float degrees = GetValue<float>(*value);
+        *value = VtValue(GfVec3f(0.0f, 0.0f, degrees * M_PI_F / 180.0f));
+      }
+      return "Rotation";
+    }
+    if (name == CyclesMaterialTokens->scale) {
+      if (value) {
+        const GfVec2f scale = GetValue<GfVec2f>(*value);
+        /* z = 1 keeps the matrix well-conditioned; the z row of the
+         * coordinate is 0 throughout, so it never affects the result. */
+        *value = VtValue(GfVec3f(scale[0], scale[1], 1.0f));
+      }
+      return "Scale";
+    }
+    if (name == CyclesMaterialTokens->translation) {
+      if (value) {
+        const GfVec2f translation = GetValue<GfVec2f>(*value);
+        *value = VtValue(GfVec3f(translation[0], translation[1], 0.0f));
+      }
+      return "Location";
+    }
+    if (name == CyclesMaterialTokens->result) {
+      /* The mapping node's only output; the base class would pick "color"
+       * from the destination socket type, which does not exist here. */
+      return "Vector";
+    }
+
+    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
+  }
+
+ private:
+  /* Authored values arrive as the schema's declared types (float, float2);
+   * accept the double-typed variants usda files can carry as well. */
+  template<typename T>
+  static T GetValue(const VtValue &value)
+  {
+    if (value.IsHolding<T>()) {
+      return value.UncheckedGet<T>();
+    }
+    const VtValue cast = VtValue::Cast<T>(value);
+    if (cast.IsHolding<T>()) {
+      return cast.UncheckedGet<T>();
+    }
+    TF_WARN("UsdTransform2d: could not convert parameter value to %s",
+            TfType::Find<T>().GetTypeName().c_str());
+    return T();
+  }
+};
+
 /* UsdPreviewSurface emissiveColor is a full-strength emission — the USD
  * schema has no weight input. Cycles' principled BSDF splits emission into
  * an "Emission Color" and an "Emission Strength" socket and the strength
@@ -221,6 +301,9 @@ class UsdToCycles {
       }};
   const UsdToCyclesMapping UsdPrimvarReader = {"attribute",
                                                {{TfToken("varname"), ustring("attribute")}}};
+  /* UsdTransform2d maps to Cycles' mapping node; the value conversions
+   * (degrees to radians, float2 to float3) live in the class. */
+  const UsdToCyclesTransform2d UsdTransform2d = {"mapping", {}};
   /* MaterialX standard_surface (USD info:id ND_standard_surface_surfaceshader,
    * node definition from MaterialX pbrlib, version 1.0.x). Cycles' principled
    * BSDF is a standard_surface derivative, so most inputs map one-to-one.
@@ -276,6 +359,9 @@ class UsdToCycles {
         usdNodeType == CyclesMaterialTokens->UsdPrimvarReader_int)
     {
       return &UsdPrimvarReader;
+    }
+    if (usdNodeType == CyclesMaterialTokens->UsdTransform2d) {
+      return &UsdTransform2d;
     }
 
     /* MaterialX standard_surface, any version (e.g.
@@ -605,7 +691,6 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
   for (const TfToken &nodeName : nodes.GetNames()) {
     HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
-
     NodeDesc nodeDesc = {};
 
     const auto nodeIt = _nodes.find(nodePath);
