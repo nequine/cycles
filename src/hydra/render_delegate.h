@@ -27,7 +27,11 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((navigating, "cycles:navigating")) \
     ((timeLimit, "cycles:time_limit")) \
     ((samples, "cycles:samples")) \
-    ((sampleOffset, "cycles:sample_offset"))
+    ((sampleOffset, "cycles:sample_offset")) \
+    ((useTextureCache, "cycles:use_texture_cache")) \
+    ((autoTextureCache, "cycles:auto_texture_cache")) \
+    ((textureCachePath, "cycles:texture_cache_path")) \
+    ((textureLimit, "cycles:texture_limit"))
 // clang-format on
 
 TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);

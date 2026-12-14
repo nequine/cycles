@@ -868,6 +868,39 @@ bool ImageManager::get_auto_texture_cache() const
   return auto_texture_cache;
 }
 
+const std::string &ImageManager::get_texture_cache_path() const
+{
+  return texture_cache_path;
+}
+
+void ImageManager::tag_reload_all()
+{
+  const thread_scoped_lock lock(images_mutex);
+  for (ImageSingle *img : images) {
+    if (img && !img->builtin) {
+      img->need_metadata = true;
+      img->need_load = true;
+    }
+  }
+  need_update_ = true;
+}
+
+bool ImageManager::set_texture_cache_params(const bool use_cache,
+                                            const bool auto_cache,
+                                            const std::string &cache_path)
+{
+  if (use_texture_cache == use_cache && auto_texture_cache == auto_cache &&
+      texture_cache_path == cache_path)
+  {
+    return false;
+  }
+  use_texture_cache = use_cache;
+  auto_texture_cache = auto_cache;
+  texture_cache_path = cache_path;
+  tag_reload_all();
+  return true;
+}
+
 void ImageManager::report_failures()
 {
   /* Report failure once after the full update. If we report an error immediately then

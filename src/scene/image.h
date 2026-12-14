@@ -183,6 +183,15 @@ class ImageManager {
 
   bool get_use_texture_cache() const;
   bool get_auto_texture_cache() const;
+  const std::string &get_texture_cache_path() const;
+
+  /* Update texture cache configuration at runtime and mark all non-builtin
+   * images for metadata + pixel reload. Returns true if anything changed. */
+  bool set_texture_cache_params(bool use_cache,
+                                bool auto_cache,
+                                const std::string &cache_path);
+  /* Mark all non-builtin images for reload (e.g. after texture_limit change). */
+  void tag_reload_all();
 
  private:
   bool need_update_ = true;

@@ -17,6 +17,7 @@
 #include "hydra/render_pass.h"
 #include "hydra/session.h"
 #include "hydra/volume.h"
+#include "scene/image.h"
 #include "scene/integrator.h"
 #include "scene/scene.h"
 #include "session/session.h"
@@ -581,6 +582,26 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       HdCyclesRenderSettingsTokens->navigating,
       VtValue(false),
   });
+  descriptors.push_back({
+      "Use Texture Cache",
+      HdCyclesRenderSettingsTokens->useTextureCache,
+      VtValue(scene->params.use_texture_cache),
+  });
+  descriptors.push_back({
+      "Auto Texture Cache",
+      HdCyclesRenderSettingsTokens->autoTextureCache,
+      VtValue(scene->params.auto_texture_cache),
+  });
+  descriptors.push_back({
+      "Texture Cache Path",
+      HdCyclesRenderSettingsTokens->textureCachePath,
+      VtValue(scene->params.texture_cache_path),
+  });
+  descriptors.push_back({
+      "Texture Size Limit",
+      HdCyclesRenderSettingsTokens->textureLimit,
+      VtValue(scene->params.texture_limit),
+  });
 
   for (const SocketType &socket : scene->integrator->type->inputs) {
     descriptors.push_back({socket.ui_name.string(),
@@ -632,6 +653,58 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     _navigating = VtValue::Cast<bool>(value).GetWithDefault(false);
     session->set_navigating(_navigating);
   }
+  else if (key == HdCyclesRenderSettingsTokens->useTextureCache) {
+    const bool next = VtValue::Cast<bool>(value).GetWithDefault(scene->params.use_texture_cache);
+    const SceneLock lock(_renderParam.get());
+    scene->params.use_texture_cache = next;
+    if (scene->image_manager->set_texture_cache_params(scene->params.use_texture_cache,
+                                                       scene->params.auto_texture_cache,
+                                                       scene->params.texture_cache_path))
+    {
+      scene->shader_manager->tag_update(scene, ShaderManager::UPDATE_ALL);
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->autoTextureCache) {
+    const bool next = VtValue::Cast<bool>(value).GetWithDefault(scene->params.auto_texture_cache);
+    const SceneLock lock(_renderParam.get());
+    scene->params.auto_texture_cache = next;
+    if (scene->image_manager->set_texture_cache_params(scene->params.use_texture_cache,
+                                                       scene->params.auto_texture_cache,
+                                                       scene->params.texture_cache_path))
+    {
+      scene->shader_manager->tag_update(scene, ShaderManager::UPDATE_ALL);
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->textureCachePath) {
+    std::string next = scene->params.texture_cache_path;
+    if (value.IsHolding<std::string>()) {
+      next = value.UncheckedGet<std::string>();
+    }
+    else if (value.IsHolding<TfToken>()) {
+      next = value.UncheckedGet<TfToken>().GetString();
+    }
+    const SceneLock lock(_renderParam.get());
+    scene->params.texture_cache_path = next;
+    if (scene->image_manager->set_texture_cache_params(scene->params.use_texture_cache,
+                                                       scene->params.auto_texture_cache,
+                                                       scene->params.texture_cache_path))
+    {
+      scene->shader_manager->tag_update(scene, ShaderManager::UPDATE_ALL);
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->textureLimit) {
+    const int next = std::max(
+        0, VtValue::Cast<int>(value).GetWithDefault(scene->params.texture_limit));
+    const SceneLock lock(_renderParam.get());
+    if (scene->params.texture_limit != next) {
+      scene->params.texture_limit = next;
+      scene->image_manager->tag_reload_all();
+      ++_settingsVersion;
+    }
+  }
   else {
     const std::string &keyString = key.GetString();
     if (keyString.rfind("cycles:integrator:", 0) == 0) {
@@ -676,6 +749,18 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
   }
   if (key == HdCyclesRenderSettingsTokens->navigating) {
     return VtValue(_navigating);
+  }
+  if (key == HdCyclesRenderSettingsTokens->useTextureCache) {
+    return VtValue(scene->params.use_texture_cache);
+  }
+  if (key == HdCyclesRenderSettingsTokens->autoTextureCache) {
+    return VtValue(scene->params.auto_texture_cache);
+  }
+  if (key == HdCyclesRenderSettingsTokens->textureCachePath) {
+    return VtValue(scene->params.texture_cache_path);
+  }
+  if (key == HdCyclesRenderSettingsTokens->textureLimit) {
+    return VtValue(scene->params.texture_limit);
   }
 
   const std::string &keyString = key.GetString();
