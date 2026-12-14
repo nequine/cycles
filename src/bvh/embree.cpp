@@ -156,7 +156,15 @@ void BVHEmbree::build(Progress &progress,
   int i = 0;
   for (Object *ob : objects) {
     if (params.top_level) {
-      if (!ob->is_traceable()) {
+      /* Atelier patch: an object fully hidden by per-object visibility
+       * (Object::visibility == 0, e.g. an hdCycles session-visibility
+       * toggle) must be culled at build time. rtcSetGeometryMask(0) does
+       * not cull the instance in Embree 4.4 when filter functions are
+       * enabled through the arguments (rtcSetGeometryEnableFilter-
+       * FunctionFromArguments), so rays keep hitting the object and the
+       * render silently ignores the visibility change. Skipping it here
+       * matches BVH2, which culls by object_flag at traversal time. */
+      if (!ob->is_traceable() || ob->visibility_for_tracing() == 0) {
         ++i;
         continue;
       }
