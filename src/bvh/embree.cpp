@@ -105,6 +105,33 @@ BVHEmbree::~BVHEmbree()
   }
 }
 
+/* Atelier patch: the single cull predicate. build skips an object it returns
+ * false for, and attach_set_matches compares the current verdict against the
+ * one build recorded — so the two can never drift apart. */
+bool BVHEmbree::object_is_attachable(const Object *ob, bool top_level)
+{
+  if (!top_level) {
+    return true;
+  }
+  return ob->is_traceable() && ob->visibility_for_tracing() != 0;
+}
+
+bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
+{
+  if (!params.top_level) {
+    return true;
+  }
+  if (attachable_.size() != objects.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < objects.size(); i++) {
+    if (attachable_[i] != (object_is_attachable(objects[i], true) ? 1 : 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void BVHEmbree::build(Progress &progress,
                       Stats *stats,
                       RTCDevice rtc_device_,
@@ -154,6 +181,12 @@ void BVHEmbree::build(Progress &progress,
   }
   rtcSetSceneBuildQuality(scene, build_quality);
 
+  /* Atelier patch: record the attach decisions this build makes, so refit
+   * touches only slots that exist and attach_set_matches can tell whether
+   * the set has changed since. */
+  attachable_.assign(objects.size(), 0);
+  attached_.assign(objects.size(), 0);
+
   int i = 0;
   for (Object *ob : objects) {
     if (params.top_level) {
@@ -166,10 +199,11 @@ void BVHEmbree::build(Progress &progress,
        * hitting the object and the render silently ignores the visibility
        * change. Skipping it here matches BVH2, which culls by object_flag
        * at traversal time. */
-      if (!ob->is_traceable() || ob->visibility_for_tracing() == 0) {
+      if (!object_is_attachable(ob, params.top_level)) {
         ++i;
         continue;
       }
+      attachable_[i] = 1;
       if (!ob->get_geometry()->is_instanced()) {
         add_object(ob, i);
       }
@@ -330,6 +364,7 @@ void BVHEmbree::add_instance(Object *ob, const int i)
 
   rtcCommitGeometry(geom_id);
   rtcAttachGeometryByID(scene, geom_id, i * 2);
+  attached_[i] = 1;
   rtcReleaseGeometry(geom_id);
 }
 
@@ -390,6 +425,7 @@ void BVHEmbree::add_instance_array(Object *ob, const int i)
 
   rtcCommitGeometry(geom_id);
   rtcAttachGeometryByID(scene, geom_id, i * 2);
+  attached_[i] = 1;
   rtcReleaseGeometry(geom_id);
 }
 #endif
@@ -461,6 +497,7 @@ void BVHEmbree::add_triangles(const Object *ob, const Mesh *mesh, const int i)
 
   rtcCommitGeometry(geom_id);
   rtcAttachGeometryByID(scene, geom_id, i * 2);
+  attached_[i] = 1;
   rtcReleaseGeometry(geom_id);
 }
 
@@ -717,6 +754,7 @@ void BVHEmbree::add_points(const Object *ob, const PointCloud *pointcloud, const
 
   rtcCommitGeometry(geom_id);
   rtcAttachGeometryByID(scene, geom_id, i * 2);
+  attached_[i] = 1;
   rtcReleaseGeometry(geom_id);
 }
 
@@ -847,6 +885,7 @@ void BVHEmbree::add_curves(const Object *ob, const Hair *hair, const int i)
 
   rtcCommitGeometry(geom_id);
   rtcAttachGeometryByID(scene, geom_id, i * 2 + 1);
+  attached_[i] = 1;
   rtcReleaseGeometry(geom_id);
 }
 
@@ -854,18 +893,29 @@ void BVHEmbree::refit(Progress &progress)
 {
   progress.set_substatus("Refitting BVH nodes");
 
+  /* Atelier patch: refit may only touch slots build actually attached.
+   * Re-testing the object here cannot work: the cull predicate is evaluated
+   * against the state at build time, and an object that was untraceable then
+   * (zero-size bounds) is traceable now — which is precisely the update that
+   * asks for a refit. attached_ is the record of what exists; a slot that is
+   * not in it has no geometry to update. */
+  if (attached_.size() != objects.size()) {
+    return;
+  }
+
   /* Update all vertex buffers, then tell Embree to rebuild/-fit the BVHs. */
   unsigned geom_id = 0;
-  for (Object *ob : objects) {
+  for (size_t i = 0; i < objects.size(); i++) {
+    Object *ob = objects[i];
+    if (!attached_[i]) {
+      geom_id += 2;
+      continue;
+    }
     /* Atelier patch: at the top level, instanced objects carry their
      * transform on the instance (or instance-array) geometry — a
      * transform-only refit updates those in place instead of rebuilding
-     * the whole scene over every instance (docs/cycles-instancing.md §7).
-     * Hidden objects are not attached (build-time culling, patch 0011), so
-     * the geometry handle is null for their slots. */
-    if (params.top_level && ob->is_traceable() && ob->get_geometry()->is_instanced() &&
-        !ob->use_motion())
-    {
+     * the whole scene over every instance (docs/cycles-instancing.md §7). */
+    if (params.top_level && ob->get_geometry()->is_instanced() && !ob->use_motion()) {
       RTCGeometry geom = rtcGetGeometry(scene, geom_id);
       if (geom) {
         if (ob->is_packed()) {
@@ -892,7 +942,7 @@ void BVHEmbree::refit(Progress &progress)
         rtcCommitGeometry(geom);
       }
     }
-    else if (!params.top_level || (ob->is_traceable() && !ob->get_geometry()->is_instanced())) {
+    else if (!params.top_level || !ob->get_geometry()->is_instanced()) {
       Geometry *geom = ob->get_geometry();
 
       if (geom->is_mesh() || geom->is_volume()) {

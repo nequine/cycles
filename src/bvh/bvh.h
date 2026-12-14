@@ -83,6 +83,17 @@ class BVH {
     this->objects = objects;
   }
 
+  /* Atelier patch: whether the geometry this BVH attached still matches the
+   * objects it would attach now. A refit can only update what build
+   * attached, so a changed attachable set must rebuild instead
+   * (scene/geometry_bvh.cpp). The default has no opinion, which leaves the
+   * OptiX, Metal and BVH2 refit gates exactly as they were. */
+  virtual bool attach_set_matches(const vector<Object *> &objects) const
+  {
+    (void)objects;
+    return true;
+  }
+
  protected:
   BVH(const BVHParams &params,
       const vector<Geometry *> &geometry,

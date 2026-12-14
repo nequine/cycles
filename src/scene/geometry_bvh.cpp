@@ -138,7 +138,15 @@ void GeometryManager::device_update_bvh(Device *device,
     bvh = scene->bvh.get();
   }
 
-  device->build_bvh(bvh, progress, can_refit);
+  /* Atelier patch: a refit can only update geometry build attached. An object
+   * crossing the traceable or visibility threshold changes the attachable set
+   * without setting GEOMETRY_ADDED/REMOVED or VISIBILITY_MODIFIED, so the
+   * flags above cannot see it — ask the BVH, which recorded what it attached.
+   * Without this the refit indexes slots that were never attached (a null
+   * geometry array when nothing was), and the object that just became
+   * traceable stays out of the render until an unrelated rebuild. */
+  const bool refit = can_refit && bvh->attach_set_matches(scene->objects);
+  device->build_bvh(bvh, progress, refit);
 
   if (progress.get_cancel()) {
     return;

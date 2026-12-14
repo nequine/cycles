@@ -21,4 +21,14 @@ void BVHMulti::replace_geometry(const vector<Geometry *> &geometry,
   }
 }
 
+bool BVHMulti::attach_set_matches(const vector<Object *> &objects) const
+{
+  for (const unique_ptr<BVH> &bvh : sub_bvhs) {
+    if (bvh && !bvh->attach_set_matches(objects)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 CCL_NAMESPACE_END

@@ -28,6 +28,11 @@ class BVHEmbree : public BVH {
              const bool rtc_device_is_sycl_ = false);
   void refit(Progress &progress);
 
+  /* Atelier patch: whether the objects build attached still match the ones
+   * it would attach now. A refit may only touch attached slots, so a changed
+   * attachable set forces a rebuild (scene/geometry_bvh.cpp). */
+  bool attach_set_matches(const vector<Object *> &objects) const override;
+
 #  if defined(WITH_EMBREE_GPU) && RTC_VERSION >= 40302
   RTCError offload_scenes_to_gpu(const vector<RTCScene> &scenes);
 #  endif
@@ -52,6 +57,20 @@ class BVHEmbree : public BVH {
   void add_triangles(const Object *ob, const Mesh *mesh, const int i);
 
  private:
+  /* Atelier patch: the attach decisions build made, one entry per object
+   * slot. attachable_ is the cull predicate's verdict — what
+   * attach_set_matches compares against, so a change in it is a rebuild.
+   * attached_ is whether a geometry actually exists at the slot — what refit
+   * may touch. They differ for an object that passes the cull but has
+   * nothing to attach (a mesh with no triangles), which is why they are two
+   * records and not one. */
+  vector<uint8_t> attachable_;
+  vector<uint8_t> attached_;
+
+  /* The one cull predicate. build and attach_set_matches must agree on it,
+   * so it is written once here rather than twice. */
+  static bool object_is_attachable(const Object *ob, bool top_level);
+
   void set_tri_vertex_buffer(RTCGeometry geom_id, const Mesh *mesh, const bool update);
   void set_curve_vertex_buffer(RTCGeometry geom_id, const Hair *hair, const bool update);
   void set_point_vertex_buffer(RTCGeometry geom_id,

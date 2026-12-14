@@ -20,6 +20,11 @@ class BVHMulti : public BVH {
            const vector<Geometry *> &geometry,
            const vector<Object *> &objects);
 
+  /* Atelier patch: a multi-device top level is a wrapper, so the attach-set
+   * question has to reach the sub-BVHs — otherwise the default (no opinion)
+   * would let a multi-GPU Embree layout refit past the check. */
+  bool attach_set_matches(const vector<Object *> &objects) const override;
+
  protected:
   void replace_geometry(const vector<Geometry *> &geometry,
                         const vector<Object *> &objects) override;
