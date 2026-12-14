@@ -211,7 +211,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   bool have_light_linking = false;
   int receiver_light_set = 0;
   int blocker_shadow_set = 0;
-  {
+  if (prim.dataSource) {
     const HdContainerDataSourceHandle linkingDs =
         HdContainerDataSource::Cast(
             prim.dataSource->Get(TfToken("cycles:lightLinking")));

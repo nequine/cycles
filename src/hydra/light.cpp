@@ -140,11 +140,11 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
      * bitmasks; the bridge resolves the UsdLux link collections). A
      * child is present only when the light is linked on that axis, so
      * absence keeps the socket default (all bits). */
-    if (const HdDataSourceBaseHandle linkingDsBase =
-            primDs->Get(TfToken("cycles:lightLinking")))
+    if (const HdContainerDataSourceHandle linkingDs =
+            primDs ? HdContainerDataSource::Cast(
+                         primDs->Get(TfToken("cycles:lightLinking")))
+                   : HdContainerDataSourceHandle())
     {
-      const HdContainerDataSourceHandle linkingDs =
-          HdContainerDataSource::Cast(linkingDsBase);
       bool linking_changed = false;
       if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
               linkingDs->Get(TfToken("lightSetMembership"))))
