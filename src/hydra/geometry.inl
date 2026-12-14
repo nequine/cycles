@@ -303,6 +303,22 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       const size_t oldSize = _instances.size();
       const size_t newSize = transforms.size();
 
+      /* Atelier patch: leaving the packed path. A previous sync may have
+       * packed this prim's instances onto the prototype object
+       * (instance_tfm, the >1-instance CPU/Embree fast path above). The
+       * array is a plain member invisible to socket-based modified
+       * tracking, so it survives this sync untouched and the device keeps
+       * drawing the stale packed instances alongside whatever per-object
+       * state follows - an instancer edit that drops a prim to a single
+       * instance (or disables packing: motion blur, an emissive shader)
+       * left the old instances on screen forever. Clear it so the
+       * per-object instances below are the only instance source, and tag
+       * the object so the device update sees the change. */
+      if (oldSize > 0 && _instances[0]->is_packed()) {
+        _instances[0]->instance_tfm.clear();
+        _instances[0]->tag_modified();
+      }
+
       // Resize instance list
       for (size_t i = newSize; i < oldSize; ++i) {
         static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
