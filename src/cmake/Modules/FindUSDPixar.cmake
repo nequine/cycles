@@ -121,8 +121,24 @@ if(pxr_FOUND)
   endif()
   set(USD_OVERRIDE_MATERIALX ON)
 
-  message(STATUS "OSL is not part of the USD package, disabling WITH_CYCLES_OSL")
-  set(WITH_CYCLES_OSL OFF)
+  # Atelier patch: OSL is not part of this USD package, but that is not a reason
+  # to refuse it. external_libs.cmake finds a separate OpenShadingLanguage install
+  # with find_package(OSL REQUIRED CONFIG) whenever USD_OVERRIDE_OSL stays unset,
+  # and that call is REQUIRED — so naming an install that does not exist still
+  # fails the configure loudly instead of quietly building a Cycles without OSL.
+  # Disabling here unconditionally was worse than either option: it left
+  # WITH_CYCLES_OSL:BOOL=ON in the CMake cache while shadowing it with a normal
+  # variable, so the configured build had no OSL, the cache said it did, and every
+  # log line that checked the feature reported success. The whole point of
+  # USD_OVERRIDE_* (TBB, OpenImageIO, MaterialX, OpenVDB above) is "the USD package
+  # carries its own copy, use that"; nothing sets it for OSL, which is the signal
+  # that Cycles should look for its own.
+  if(OSL_ROOT_DIR)
+    message(STATUS "OSL is not part of the USD package, using the separate install at ${OSL_ROOT_DIR}")
+  else()
+    message(STATUS "OSL is not part of the USD package, disabling WITH_CYCLES_OSL")
+    set(WITH_CYCLES_OSL OFF)
+  endif()
   message(STATUS "NanoVDB is not part of the USD package, disabling WITH_CYCLES_NANOVDB")
   set(WITH_CYCLES_NANOVDB OFF)
 
