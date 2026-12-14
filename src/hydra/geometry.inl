@@ -89,6 +89,48 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), Base::GetInstancerId());
   Base::_UpdateVisibility(sceneDelegate, dirtyBits);
 
+  /* Atelier patch 0037 — transform-only fast path. A parent xform change
+   * (the viewport's live drag preview on a container) marks every
+   * descendant's world transform dirty; the full Sync below then
+   * re-composes each descendant's whole container TWICE (the GetPrim here
+   * and Gather's own GetPrim), runs the locked structure phase and
+   * Populate, for a matrix-only change — measured ~1 s per move on a
+   * 2.7k-prim scene (docs/viewport-interactivity.md, the heavy floor's
+   * L6). When the prim is already initialized and the ONLY dirty bit is
+   * transform (no instancer — instance transforms need the instancer
+   * chain, 0019/0021's contracts, so those take the full path), read the
+   * xform, set the objects' transforms, tag under one short lock — done.
+   * The pass id (a static path hash), visibility, linking and material
+   * are untouched by a pure transform change, so skipping their passes is
+   * exact, not approximate. */
+  if (_geom && *dirtyBits == HdChangeTracker::DirtyTransform
+      && !HdChangeTracker::IsInstancerDirty(*dirtyBits, Base::GetId())) {
+    const SdfPath &id = Base::GetId();
+    const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
+    if (auto matrixDs = HdXformSchema::GetFromParent(prim.dataSource).GetMatrix()) {
+      _geomTransform = matrixDs->GetTypedValue(0.0f);
+    }
+    else {
+      _geomTransform = GfMatrix4d(1.0);
+    }
+    const float metersPerUnit =
+        static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
+    const Transform tfm = transform_scale(make_float3(metersPerUnit)) *
+                          convert_transform(_geomTransform);
+    // No instancer on this path: exactly one object (created by
+    // InitializeLocked); guard anyway and fall through to the full path
+    // if the invariant ever breaks.
+    if (_instances.size() == 1) {
+      _instances[0]->set_tfm(tfm);
+      {
+        const SceneLock lock(renderParam);
+        _instances[0]->tag_update(lock.scene);
+      }
+      *dirtyBits = HdChangeTracker::Clean;
+      return;
+    }
+  }
+
   /* ---- Gather (W6, docs/performance-plan.md): every scene-index read,
    * unlocked. USD runs per-prim Sync across its worker pool; these reads
    * used to sit under the scene mutex, serializing the whole sync —
