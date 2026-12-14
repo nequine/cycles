@@ -137,6 +137,10 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
+  /* Atelier patch (see below): true when this sync found the instancer's
+   * mask empty — every instance of the prototype hidden. */
+  bool all_masked = false;
+
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
       HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
   {
@@ -151,6 +155,27 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       // Default to a single instance with an identity transform
       transforms.push_back(GfMatrix4d(1.0));
     }
+
+    /* Atelier patch: an instancer's topology mask can legitimately hide
+     * every instance of a prototype at once (per-instance session
+     * visibility; a group toggle covers a whole aggregated instancer),
+     * which leaves ComputeInstanceTransforms empty. hdCycles has no
+     * zero-instance state: the resize below used to delete every object,
+     * _instances[0] included, and the next Sync dereferenced
+     * _instances[0] on an empty vector and crashed. Keep one stand-in
+     * object at an identity transform and zero its visibility after the
+     * visibility pass below instead. */
+    all_masked = instancer && transforms.empty();
+    if (transforms.empty()) {
+      transforms.push_back(GfMatrix4d(1.0));
+    }
+
+    // Make sure the first object attribute is the instanceId
+    assert(_instances[0]->attributes.size() >= 1 &&
+           _instances[0]->attributes.front().name() == HdAovTokens->instanceId.GetString());
+
+    _instances[0]->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
+                                                   instancer ? +0.0f : -1.0f);
 
     // Atelier packed instances (docs/cycles-instancing.md): when enabled and
     // the session runs CPU/Embree, the prim's instances live as a transform
@@ -243,6 +268,16 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
+  /* Atelier patch: a stand-in kept across an all-masked sync (empty
+   * instancer mask — every instance hidden) carries visibility 0; the
+   * mask coming back non-empty must restore it, and freshly created
+   * instances need the prim's visibility — the IsVisibilityDirty pass
+   * below does not run when only the mask changed. Covers both the
+   * packed and the per-object instance paths. */
+  for (Object *instance : _instances) {
+    instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_ALL : 0);
+  }
+
   // Stable pass id for every instance object of this prim: a hash of the
   // prim path (HdCyclesPassIdFromPath). Unconditional on purpose — the
   // primId dirty bit never arrives through the scene-index flow, and the
@@ -309,6 +344,15 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   if (HdChangeTracker::IsVisibilityDirty(*dirtyBits, id)) {
     for (Object *instance : _instances) {
       instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_OBJECT_ALL : 0);
+    }
+  }
+
+  /* Atelier patch: the all-masked stand-in renders nothing even though
+   * its prim is visible — the mask, not the prim, hides it. Runs after the
+   * visibility pass above so the order cannot matter. */
+  if (all_masked) {
+    for (Object *instance : _instances) {
+      instance->set_visibility(0);
     }
   }
 
