@@ -22,6 +22,10 @@
 #include "session/session.h"
 
 #include <pxr/base/tf/getenv.h>
+#include <pxr/imaging/hd/renderSettingsSchema.h>
+#include <pxr/imaging/hd/sceneGlobalsSchema.h>
+#include <pxr/imaging/hd/sceneIndexObserver.h>
+#include <pxr/imaging/hd/utils.h>
 #include <pxr/imaging/hgi/tokens.h>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -69,7 +73,7 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
   params.threads = 0;
   params.background = false;
   /* Tiles are written to disk and merged at the end, which this session does not
-   * handle. */
+   * handle (and interactive viewport requires full-frame updates only). */
   params.use_auto_tile = false;
 
   HdRenderSettingsMap::const_iterator it;
@@ -138,6 +142,64 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
 
 }  // namespace
 
+// Observes the terminal scene index for the active render settings prim, so
+// clients can publish renderer controls as renderSettings prim data (Hydra
+// 2.0 scene data) instead of imperative SetRenderSetting calls - e.g. an
+// interactive viewport prim that never lives on the USD stage. Only a
+// "settings may have changed" flag is recorded here; the values are read
+// and applied in Update(), on the render thread.
+class HdCyclesDelegate::_RenderSettingsObserver final : public HdSceneIndexObserver {
+ public:
+  explicit _RenderSettingsObserver(std::atomic<bool> *dirty) : _dirty(dirty) {}
+
+  void PrimsAdded(const HdSceneIndexBase & /*sender*/,
+                  const AddedPrimEntries &entries) override
+  {
+    for (const AddedPrimEntry &entry : entries) {
+      if (entry.primType == HdPrimTypeTokens->renderSettings) {
+        _dirty->store(true);
+        return;
+      }
+    }
+  }
+
+  void PrimsRemoved(const HdSceneIndexBase & /*sender*/,
+                    const RemovedPrimEntries & /*entries*/) override
+  {
+    // The active render settings prim may be gone; re-evaluate on next Update().
+    _dirty->store(true);
+  }
+
+  void PrimsDirtied(const HdSceneIndexBase & /*sender*/,
+                    const DirtiedPrimEntries &entries) override
+  {
+    // Locators are hierarchical: the schema-root locator overlaps any
+    // renderSettings child (namespacedSettings, active, ...), so a single
+    // intersection covers both schema-root and per-child dirty notices.
+    static const HdDataSourceLocator renderSettingsLocator(
+        HdRenderSettingsSchema::GetSchemaToken());
+    static const HdDataSourceLocator activeRenderSettingsLocator =
+        HdSceneGlobalsSchema::GetActiveRenderSettingsPrimLocator();
+
+    for (const DirtiedPrimEntry &entry : entries) {
+      if (entry.dirtyLocators.Intersects(renderSettingsLocator) ||
+          entry.dirtyLocators.Intersects(activeRenderSettingsLocator))
+      {
+        _dirty->store(true);
+        return;
+      }
+    }
+  }
+
+  void PrimsRenamed(const HdSceneIndexBase & /*sender*/,
+                    const RenamedPrimEntries & /*entries*/) override
+  {
+  }
+
+ private:
+  std::atomic<bool> *_dirty;
+};
+
 HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
                                    Session *session_,
                                    const bool keep_nodes)
@@ -159,7 +221,12 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
   }
 }
 
-HdCyclesDelegate::~HdCyclesDelegate() = default;
+HdCyclesDelegate::~HdCyclesDelegate()
+{
+  if (_terminalSceneIndex && _renderSettingsObserver) {
+    _terminalSceneIndex->RemoveObserver(TfCreateWeakPtr(_renderSettingsObserver.get()));
+  }
+}
 
 void HdCyclesDelegate::SetDrivers(const HdDriverVector &drivers)
 {
@@ -576,6 +643,100 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
   }
 
   return VtValue();
+}
+
+TfTokenVector HdCyclesDelegate::GetRenderSettingsNamespaces() const
+{
+  return {TfToken("cycles:")};
+}
+
+void HdCyclesDelegate::SetTerminalSceneIndex(const HdSceneIndexBaseRefPtr &terminalSceneIndex)
+{
+  if (_terminalSceneIndex) {
+    if (_renderSettingsObserver) {
+      _terminalSceneIndex->RemoveObserver(TfCreateWeakPtr(_renderSettingsObserver.get()));
+    }
+    _terminalSceneIndex = nullptr;
+  }
+
+  _terminalSceneIndex = terminalSceneIndex;
+
+  if (_terminalSceneIndex) {
+    if (!_renderSettingsObserver) {
+      _renderSettingsObserver = std::make_unique<_RenderSettingsObserver>(&_renderSettingsDirty);
+    }
+    // Pick up the render settings prim (if any) at the first Update().
+    _renderSettingsDirty.store(true);
+    _terminalSceneIndex->AddObserver(TfCreateWeakPtr(_renderSettingsObserver.get()));
+  }
+}
+
+void HdCyclesDelegate::Update()
+{
+  if (!_renderSettingsDirty.exchange(false)) {
+    return;
+  }
+
+  if (!_terminalSceneIndex) {
+    return;
+  }
+
+  // Resolve the active render settings prim through the scene globals, the
+  // standard Hydra 2.0 indirection (HdsiSceneGlobalsSceneIndex publishes the
+  // path; the app decides which prim is active - e.g. its interactive
+  // viewport prim over a stage-authored UsdRenderSettings prim).
+  SdfPath renderSettingsPath;
+  if (!HdUtils::HasActiveRenderSettingsPrim(_terminalSceneIndex, &renderSettingsPath)) {
+    return;
+  }
+
+  const HdSceneIndexPrim prim = _terminalSceneIndex->GetPrim(renderSettingsPath);
+  if (!prim.dataSource) {
+    return;
+  }
+
+  const HdRenderSettingsSchema settingsSchema =
+      HdRenderSettingsSchema::GetFromParent(prim.dataSource);
+  const HdContainerDataSourceHandle namespacedSettings =
+      settingsSchema.GetNamespacedSettings().GetContainer();
+  if (!namespacedSettings) {
+    return;
+  }
+
+  for (const TfToken &name : namespacedSettings->GetNames()) {
+    // Only settings in the cycles namespace, and only runtime-changeable
+    // ones: device, threads and interactive are baked into SessionParams
+    // at delegate creation and cannot be changed afterwards.
+    const std::string &nameString = name.GetString();
+    if (nameString.rfind("cycles:", 0) != 0 ||
+        name == HdCyclesRenderSettingsTokens->device ||
+        name == HdCyclesRenderSettingsTokens->threads ||
+        name == HdCyclesRenderSettingsTokens->interactive)
+    {
+      continue;
+    }
+
+    const HdSampledDataSourceHandle setting =
+        HdSampledDataSource::Cast(namespacedSettings->Get(name));
+    if (!setting) {
+      continue;
+    }
+
+    const VtValue value = setting->GetValue(0);
+    if (value.IsEmpty()) {
+      continue;
+    }
+
+    // Apply only actual changes: Update() runs on every flagged sync, and
+    // SetRenderSetting can restart the render (e.g. a new sample budget).
+    const auto it = _appliedRenderSettings.find(name);
+    if (it != _appliedRenderSettings.end() && it->second == value) {
+      continue;
+    }
+
+    _appliedRenderSettings[name] = value;
+    SetRenderSetting(name, value);
+  }
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

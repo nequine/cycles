@@ -7,8 +7,11 @@
 
 #include "hydra/config.h"
 
+#include <pxr/base/vt/dictionary.h>
 #include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hgi/hgi.h>
+
+#include <atomic>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -102,12 +105,32 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
 
   PXR_NS::VtValue GetRenderSetting(const PXR_NS::TfToken &key) const override;
 
+  // Hydra 2.0: renderer controls published as a renderSettings prim in the
+  // scene index (namespaced cycles:* settings; e.g. an interactive viewport
+  // prim that never lives on the USD stage). SetTerminalSceneIndex registers
+  // an observer on the terminal scene index; Update() (start of SyncAll)
+  // resolves the active render settings prim and applies changed settings
+  // through the existing SetRenderSetting path.
+  void SetTerminalSceneIndex(
+      const PXR_NS::HdSceneIndexBaseRefPtr &terminalSceneIndex) override;
+
+  void Update() override;
+
+  PXR_NS::TfTokenVector GetRenderSettingsNamespaces() const override;
+
  private:
+  class _RenderSettingsObserver;
+
   PXR_NS::Hgi *_hgi = nullptr;
   std::unique_ptr<HdCyclesSession> _renderParam;
   bool _paused = false;
   bool _stopped = false;
   bool _navigating = false;
+
+  PXR_NS::HdSceneIndexBaseRefPtr _terminalSceneIndex;
+  std::unique_ptr<_RenderSettingsObserver> _renderSettingsObserver;
+  PXR_NS::VtDictionary _appliedRenderSettings;
+  std::atomic<bool> _renderSettingsDirty{false};
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
