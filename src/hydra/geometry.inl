@@ -9,6 +9,7 @@
 #include "hydra/session.h"
 #include "hydra/util.h"
 #include "scene/geometry.h"
+#include "scene/light.h"
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
@@ -18,8 +19,10 @@
 #include "util/tbb.h"
 
 #include <pxr/base/tf/getenv.h>
+#include <pxr/base/vt/value.h>
 #include <type_traits>
 
+#include <pxr/imaging/hd/dataSource.h>
 #include <pxr/imaging/hd/materialBindingSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
@@ -253,6 +256,53 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     const int passId = HdCyclesPassIdFromPath(id);
     for (Object *instance : _instances) {
       instance->set_pass_id(passId);
+    }
+  }
+
+  /* Atelier patch: receiver/blocker set ids from cycles:lightLinking
+   * (UsdLux light/shadow linking, resolved by the Atelier viewport into
+   * Cycles set ids — receivers with identical linking share one). */
+  {
+    const HdContainerDataSourceHandle linkingDs =
+        HdContainerDataSource::Cast(
+            prim.dataSource->Get(TfToken("cycles:lightLinking")));
+    if (linkingDs) {
+      bool linking_changed = false;
+      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
+              linkingDs->Get(TfToken("receiverLightSet"))))
+      {
+        const VtValue value = ds->GetValue(0.0f);
+        if (value.IsHolding<int>()) {
+          const uint set = static_cast<uint>(value.UncheckedGet<int>());
+          for (Object *instance : _instances) {
+            if (instance->get_receiver_light_set() != set) {
+              instance->set_receiver_light_set(set);
+              linking_changed = true;
+            }
+          }
+        }
+      }
+      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
+              linkingDs->Get(TfToken("blockerShadowSet"))))
+      {
+        const VtValue value = ds->GetValue(0.0f);
+        if (value.IsHolding<int>()) {
+          const uint set = static_cast<uint>(value.UncheckedGet<int>());
+          for (Object *instance : _instances) {
+            if (instance->get_blocker_shadow_set() != set) {
+              instance->set_blocker_shadow_set(set);
+              linking_changed = true;
+            }
+          }
+        }
+      }
+      if (linking_changed) {
+        /* The light tree stores receiver/blocker set memberships, so
+         * linking changes are a light-manager update; the object tags
+         * below carry the kernel object data. */
+        lock.scene->light_manager->tag_update(lock.scene,
+                                               LightManager::UPDATE_ALL);
+      }
     }
   }
 

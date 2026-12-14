@@ -18,6 +18,7 @@
 #include "util/path.h"
 #include "util/transform.h"
 
+#include <pxr/imaging/hd/dataSource.h>
 #include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
@@ -122,6 +123,52 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
 
     if (auto ds = GetTypedDataSource<bool>(lightDs, HdLightTokens->shadowEnable)) {
       _light->set_cast_shadow(ds->GetTypedValue(0.0f));
+    }
+
+    /* Atelier patch: light/shadow linking, published by the Atelier
+     * viewport as cycles:lightLinking data (receiver/blocker set
+     * bitmasks; the bridge resolves the UsdLux link collections). A
+     * child is present only when the light is linked on that axis, so
+     * absence keeps the socket default (all bits). */
+    if (const HdDataSourceBaseHandle linkingDsBase =
+            primDs->Get(TfToken("cycles:lightLinking")))
+    {
+      const HdContainerDataSourceHandle linkingDs =
+          HdContainerDataSource::Cast(linkingDsBase);
+      bool linking_changed = false;
+      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
+              linkingDs->Get(TfToken("lightSetMembership"))))
+      {
+        const VtValue value = ds->GetValue(0.0f);
+        if (value.IsHolding<int64_t>()) {
+          const uint64_t mask = static_cast<uint64_t>(
+              value.UncheckedGet<int64_t>());
+          if (_object->get_light_set_membership() != mask) {
+            _object->set_light_set_membership(mask);
+            linking_changed = true;
+          }
+        }
+      }
+      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
+              linkingDs->Get(TfToken("shadowSetMembership"))))
+      {
+        const VtValue value = ds->GetValue(0.0f);
+        if (value.IsHolding<int64_t>()) {
+          const uint64_t mask = static_cast<uint64_t>(
+              value.UncheckedGet<int64_t>());
+          if (_object->get_shadow_set_membership() != mask) {
+            _object->set_shadow_set_membership(mask);
+            linking_changed = true;
+          }
+        }
+      }
+      if (linking_changed) {
+        /* The light tree carries per-node receiver-set memberships, so
+         * linking changes are a light-manager update — setting the
+         * object sockets alone does not rebuild it. */
+        lock.scene->light_manager->tag_update(lock.scene,
+                                               LightManager::UPDATE_ALL);
+      }
     }
 
     if (_lightType == HdPrimTypeTokens->distantLight) {
