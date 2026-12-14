@@ -12,6 +12,7 @@
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 
+#include <pxr/base/tf/getenv.h>
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hd/materialConnectionSchema.h>
 #include <pxr/imaging/hd/materialNetworkSchema.h>
@@ -19,10 +20,12 @@
 #include <pxr/imaging/hd/materialNodeSchema.h>
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
+#include <pxr/usd/sdf/assetPath.h>
 
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <unordered_set>
@@ -1300,6 +1303,162 @@ HdDirtyBits HdCyclesMaterial::GetInitialDirtyBitsMask() const
   return DirtyBits::DirtyResource | DirtyBits::DirtyParams;
 }
 
+/* Atelier patch 0053: env kill-switch HD_CYCLES_DEDUP_MATERIALS=0 restores
+ * per-prim shader creation for A/B comparison and parity testing. */
+static bool material_dedup_enabled()
+{
+  static const bool enabled = []() {
+    const std::string env = TfGetenv("HD_CYCLES_DEDUP_MATERIALS", "1");
+    return !(env == "0" || env == "false");
+  }();
+  return enabled;
+}
+
+/* Atelier patch 0053: canonical, path-independent content digest of an
+ * HdMaterialNetworkSchema. Walks reachable nodes from sorted terminals
+ * assigning deterministic local IDs (0, 1, ...) so identical material
+ * networks at different USD prim paths hash to the exact same digest.
+ * SdfAssetPath values use their resolved path when available so relative
+ * textures in different directories never collide. */
+static std::string MaterialNetworkDigest(HdMaterialNetworkSchema network)
+{
+  if (!network) {
+    return "<empty>";
+  }
+
+  HdMaterialNodeContainerSchema nodes = network.GetNodes();
+  HdMaterialConnectionContainerSchema terminals = network.GetTerminals();
+  if (!nodes || !terminals) {
+    return "<empty>";
+  }
+
+  /* Map normalized node SdfPath -> original TfToken key in `nodes`. */
+  std::unordered_map<SdfPath, TfToken, SdfPath::Hash> pathToToken;
+  for (const TfToken &nodeName : nodes.GetNames()) {
+    pathToToken.emplace(MaterialNodeNameToSdfPath(nodeName), nodeName);
+  }
+
+  std::string out;
+  out.reserve(512);
+
+  std::unordered_map<SdfPath, int, SdfPath::Hash> localIds;
+  int nextLocalId = 0;
+
+  std::function<int(const SdfPath &)> visit = [&](const SdfPath &nodePath) -> int {
+    auto it = localIds.find(nodePath);
+    if (it != localIds.end()) {
+      return it->second;
+    }
+    const int myId = nextLocalId++;
+    localIds.emplace(nodePath, myId);
+
+    out += "N";
+    out += std::to_string(myId);
+    out += '{';
+
+    auto tokIt = pathToToken.find(nodePath);
+    if (tokIt != pathToToken.end()) {
+      HdMaterialNodeSchema nodeSchema = nodes.Get(tokIt->second);
+      if (nodeSchema) {
+        if (auto idDs = nodeSchema.GetNodeIdentifier()) {
+          out += "id=";
+          out += idDs->GetTypedValue(0.0f).GetString();
+          out += ';';
+        }
+        if (const HdContainerDataSourceHandle nodeTypeInfo = nodeSchema.GetNodeTypeInfo()) {
+          if (const HdSampledDataSourceHandle sourceDs = HdSampledDataSource::Cast(
+                  nodeTypeInfo->Get(TfToken("sourceCode"))))
+          {
+            out += "src=";
+            out += TfStringify(sourceDs->GetValue(0.0f));
+            out += ';';
+          }
+        }
+        if (HdMaterialNodeParameterContainerSchema params = nodeSchema.GetParameters()) {
+          TfTokenVector paramNames = params.GetNames();
+          std::sort(paramNames.begin(), paramNames.end());
+          for (const TfToken &pName : paramNames) {
+            if (auto pSchema = params.Get(pName)) {
+              if (auto valDs = pSchema.GetValue()) {
+                const VtValue val = valDs->GetValue(0.0f);
+                out += "p:";
+                out += pName.GetString();
+                out += ':';
+                out += val.GetTypeName();
+                out += '=';
+                if (val.IsHolding<SdfAssetPath>()) {
+                  const SdfAssetPath &ap = val.UncheckedGet<SdfAssetPath>();
+                  out += !ap.GetResolvedPath().empty() ? ap.GetResolvedPath() : ap.GetAssetPath();
+                }
+                else {
+                  out += TfStringify(val);
+                }
+                out += '\x1f';
+              }
+            }
+          }
+        }
+        if (HdMaterialConnectionVectorContainerSchema conns = nodeSchema.GetInputConnections()) {
+          TfTokenVector dstNames = conns.GetNames();
+          std::sort(dstNames.begin(), dstNames.end());
+          for (const TfToken &dstName : dstNames) {
+            HdMaterialConnectionVectorSchema connVec = conns.Get(dstName);
+            if (!connVec || connVec.GetNumElements() == 0) {
+              continue;
+            }
+            HdMaterialConnectionSchema conn = connVec.GetElement(0);
+            const SdfPath upPath =
+                conn.GetUpstreamNodePath() ?
+                    MaterialNodeNameToSdfPath(conn.GetUpstreamNodePath()->GetTypedValue(0.0f)) :
+                    SdfPath();
+            const TfToken upOut = conn.GetUpstreamNodeOutputName() ?
+                                      conn.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
+                                      TfToken();
+            const int upId = visit(upPath);
+            out += "c:";
+            out += dstName.GetString();
+            out += "<-";
+            out += std::to_string(upId);
+            out += '.';
+            out += upOut.GetString();
+            out += '\x1f';
+          }
+        }
+      }
+    }
+    out += '}';
+    return myId;
+  };
+
+  TfTokenVector termNames = terminals.GetNames();
+  std::sort(termNames.begin(), termNames.end());
+  if (termNames.empty()) {
+    return "<empty>";
+  }
+  for (const TfToken &termName : termNames) {
+    HdMaterialConnectionSchema conn = terminals.Get(termName);
+    if (!conn) {
+      continue;
+    }
+    const SdfPath upPath =
+        conn.GetUpstreamNodePath() ?
+            MaterialNodeNameToSdfPath(conn.GetUpstreamNodePath()->GetTypedValue(0.0f)) :
+            SdfPath();
+    const TfToken upOut = conn.GetUpstreamNodeOutputName() ?
+                              conn.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
+                              TfToken();
+    const int upId = visit(upPath);
+    out += "T:";
+    out += termName.GetString();
+    out += '=';
+    out += std::to_string(upId);
+    out += '.';
+    out += upOut.GetString();
+    out += '\x1e';
+  }
+  return out;
+}
+
 void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
                             HdRenderParam *renderParam,
                             HdDirtyBits *dirtyBits)
@@ -1334,12 +1493,63 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       network = matSchema.GetMaterialNetwork(TfToken("glslfx"));
     }
 
+    const bool dedup = material_dedup_enabled();
+    /* Compute the canonical digest unlocked so parallel Hydra material syncs
+     * serialize only on the O(1) cache lookup under SceneLock. */
+    const std::string digest = dedup ? MaterialNetworkDigest(network) : std::string();
+
+    auto *const session = static_cast<HdCyclesSession *>(renderParam);
     const SceneLock lock(renderParam);
 
+    if (dedup && _shaderShared && _shader && digest == _shaderDigest) {
+      *dirtyBits = DirtyBits::Clean;
+      return;
+    }
+
+    auto releaseOldShader = [&](Shader *oldShader,
+                                const std::string &oldDigest,
+                                const bool wasShared) {
+      if (!oldShader) {
+        return;
+      }
+      if (wasShared) {
+        if (session->ReleaseSharedShader(oldDigest, oldShader) && !session->keep_nodes) {
+          lock.scene->delete_node(oldShader);
+        }
+      }
+      else if (!session->keep_nodes) {
+        lock.scene->delete_node(oldShader);
+      }
+    };
+
+    const bool soleOwner = !_shaderShared ||
+                           session->SharedShaderRefCount(_shaderDigest) <= 1;
+
     bool needRebuild = true;
-    if (network && !_nodes.empty() && !dirtyResource) {
+    if (network && !_nodes.empty() && !dirtyResource && soleOwner) {
       if (UpdateParameters(network)) {
-        _shader->tag_update(lock.scene);
+        if (dedup && _shaderShared && digest != _shaderDigest) {
+          if (Shader *existing = session->AcquireSharedShader(digest)) {
+            Shader *oldShader = _shader;
+            std::string oldDigest = std::move(_shaderDigest);
+            _nodes.clear();
+            _untranslatedNodes.clear();
+            _shader = existing;
+            _shaderDigest = digest;
+            _shaderShared = true;
+            session->RebindMaterialGeometries(id, oldShader, existing);
+            releaseOldShader(oldShader, oldDigest, true);
+          }
+          else {
+            session->ReleaseSharedShader(_shaderDigest, _shader);
+            session->RegisterSharedShader(digest, _shader);
+            _shaderDigest = digest;
+            _shader->tag_update(lock.scene);
+          }
+        }
+        else {
+          _shader->tag_update(lock.scene);
+        }
         needRebuild = false;
       }
       /* else: a sourceCode node's inputs (or its sourceCode) changed;
@@ -1347,6 +1557,25 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
        * to the rebuild, which retranslates. */
     }
     if (needRebuild) {
+      if (dedup) {
+        if (Shader *existing = session->AcquireSharedShader(digest)) {
+          Shader *oldShader = _shader;
+          std::string oldDigest = std::move(_shaderDigest);
+          const bool wasShared = _shaderShared;
+          _nodes.clear();
+          _untranslatedNodes.clear();
+          _shader = existing;
+          _shaderDigest = digest;
+          _shaderShared = true;
+          if (oldShader && oldShader != existing) {
+            session->RebindMaterialGeometries(id, oldShader, existing);
+            releaseOldShader(oldShader, oldDigest, wasShared);
+          }
+          *dirtyBits = DirtyBits::Clean;
+          return;
+        }
+      }
+
       unique_ptr<ShaderGraph> graph;
       if (!network) {
         /* Atelier patch: production scenes carry thousands of per-prim
@@ -1382,12 +1611,41 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
 
       AddInstanceIdAOV(graph.get());
 
-      if (!_shader) {
-        _shader = lock.scene->create_node<Shader>();
+      if (dedup) {
+        if (_shader && soleOwner) {
+          if (_shaderShared) {
+            session->ReleaseSharedShader(_shaderDigest, _shader);
+          }
+          _shader->set_graph(std::move(graph));
+          _shader->tag_update(lock.scene);
+          session->RegisterSharedShader(digest, _shader);
+          _shaderDigest = digest;
+          _shaderShared = true;
+        }
+        else {
+          Shader *oldShader = _shader;
+          std::string oldDigest = std::move(_shaderDigest);
+          const bool wasShared = _shaderShared;
+          Shader *newShader = lock.scene->create_node<Shader>();
+          newShader->set_graph(std::move(graph));
+          newShader->tag_update(lock.scene);
+          session->RegisterSharedShader(digest, newShader);
+          _shader = newShader;
+          _shaderDigest = digest;
+          _shaderShared = true;
+          if (oldShader) {
+            session->RebindMaterialGeometries(id, oldShader, newShader);
+            releaseOldShader(oldShader, oldDigest, wasShared);
+          }
+        }
       }
-
-      _shader->set_graph(std::move(graph));
-      _shader->tag_update(lock.scene);
+      else {
+        if (!_shader) {
+          _shader = lock.scene->create_node<Shader>();
+        }
+        _shader->set_graph(std::move(graph));
+        _shader->tag_update(lock.scene);
+      }
     }
   }
 
@@ -2019,15 +2277,24 @@ void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
     return;
   }
 
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
   const SceneLock lock(renderParam);
-  const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
+  const bool keep_nodes = session->keep_nodes;
 
   _nodes.clear();
+  _untranslatedNodes.clear();
 
-  if (!keep_nodes) {
-    static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_shader);
+  if (_shaderShared) {
+    if (session->ReleaseSharedShader(_shaderDigest, _shader) && !keep_nodes) {
+      session->DeleteNode(_shader);
+    }
+  }
+  else if (!keep_nodes) {
+    session->DeleteNode(_shader);
   }
   _shader = nullptr;
+  _shaderDigest.clear();
+  _shaderShared = false;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

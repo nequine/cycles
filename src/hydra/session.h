@@ -14,6 +14,9 @@
 #include <atomic>
 #include <mutex>
 #include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -55,6 +58,22 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
                    std::set<CCL_NS::Geometry *> &&geometry);
   void FlushRemovedNodes();
   bool HasPendingRemovedNodes() const;
+
+  /* Atelier patch 0053: content-hashed shader deduplication across
+   * HdCyclesMaterial prims, plus material-to-geometry binding tracking so
+   * live edits on a shared material detach and rebind only its own
+   * geometries. SharedShader* and RebindMaterialGeometries require
+   * SceneLock to be held by the caller. */
+  CCL_NS::Shader *AcquireSharedShader(const std::string &digest);
+  void RegisterSharedShader(const std::string &digest, CCL_NS::Shader *shader);
+  bool ReleaseSharedShader(const std::string &digest, CCL_NS::Shader *shader);
+  size_t SharedShaderRefCount(const std::string &digest) const;
+
+  void TrackMaterialBinding(CCL_NS::Geometry *geom, const PXR_NS::SdfPath &materialId);
+  void UntrackMaterialBinding(CCL_NS::Geometry *geom);
+  void RebindMaterialGeometries(const PXR_NS::SdfPath &materialId,
+                                CCL_NS::Shader *oldShader,
+                                CCL_NS::Shader *newShader);
 
   void MarkLightsDirty()
   {
@@ -140,6 +159,17 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   mutable std::mutex _removedMutex;
   std::set<CCL_NS::Object *> _removedObjects;
   std::set<CCL_NS::Geometry *> _removedGeometry;
+
+  struct SharedShaderEntry {
+    CCL_NS::Shader *shader = nullptr;
+    size_t refCount = 0;
+  };
+  std::unordered_map<std::string, SharedShaderEntry> _sharedShaders;
+
+  mutable std::mutex _materialBindingsMutex;
+  std::unordered_map<PXR_NS::SdfPath, std::unordered_set<CCL_NS::Geometry *>, PXR_NS::SdfPath::Hash>
+      _materialGeometries;
+  std::unordered_map<CCL_NS::Geometry *, PXR_NS::SdfPath> _geometryMaterial;
   std::atomic<bool> _lightsDirty{true};
   std::atomic<int> _tileWriteSerial{0};
 

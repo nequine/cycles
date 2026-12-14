@@ -289,6 +289,8 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
 
     _geom->set_used_shaders(usedShaders);
+    static_cast<HdCyclesSession *>(renderParam)
+        ->TrackMaterialBinding(_geom, Base::GetMaterialId());
   }
 
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
@@ -546,6 +548,10 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
    * immediate path needed no longer applies. */
   auto *const session = static_cast<HdCyclesSession *>(renderParam);
   const bool keep_nodes = session->keep_nodes;
+
+  if (_geom) {
+    session->UntrackMaterialBinding(_geom);
+  }
 
   if (!keep_nodes) {
     set<Geometry *> geometry;

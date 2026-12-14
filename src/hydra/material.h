@@ -97,6 +97,11 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   unique_ptr<CCL_NS::ShaderGraph> BuildShaderGraph(PXR_NS::HdMaterialNetworkSchema network);
 
   CCL_NS::Shader *_shader = nullptr;
+  /* Atelier patch 0053: content digest of the currently-bound shader in
+   * HdCyclesSession's shared shader cache, and whether _shader is tracked
+   * in that cache. */
+  std::string _shaderDigest;
+  bool _shaderShared = false;
   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
   /* Node paths skipped because their shader could not be translated (no
    * identifier, unsupported type, failed sourceCode translation). Used to
