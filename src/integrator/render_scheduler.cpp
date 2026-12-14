@@ -345,8 +345,22 @@ RenderWork RenderScheduler::get_render_work()
 
   if (state_.resolution_divider != pixel_size_) {
     if (state_.user_is_navigating) {
-      /* Don't progress the resolution divider as the user is currently navigating in the scene. */
+      /* Don't progress the resolution divider on the first work after a reset. */
       state_.user_is_navigating = false;
+      state_.num_rendered_samples = 0;
+      state_.total_rendered_samples = 0;
+      state_.last_display_update_sample = -1;
+    }
+    else if (is_navigating_.load(std::memory_order_acquire)) {
+      /* Atelier patch (0043): user is still actively navigating — hold the coarse
+       * resolution divider instead of escalating mid-drag. Once the coarse preview
+       * reaches its navigation sample cap, idle until the camera moves or
+       * Session::set_navigating(false) wakes the render loop to refine. */
+      const int nav_cap = min(
+          num_samples_, max(1, get_num_samples_during_navigation(state_.resolution_divider)));
+      if (state_.num_rendered_samples >= nav_cap) {
+        return RenderWork();
+      }
     }
     else if (default_start_resolution_divider_ != 0) {
       /* Step the resolution divider down progressively (e.g. >4 -> 4 -> 2 -> 1)
@@ -361,12 +375,17 @@ RenderWork RenderScheduler::get_render_work()
       else {
         state_.resolution_divider = pixel_size_;
       }
+      state_.resolution_divider = max(state_.resolution_divider, pixel_size_);
+      state_.num_rendered_samples = 0;
+      state_.total_rendered_samples = 0;
+      state_.last_display_update_sample = -1;
     }
-
-    state_.resolution_divider = max(state_.resolution_divider, pixel_size_);
-    state_.num_rendered_samples = 0;
-    state_.total_rendered_samples = 0;
-    state_.last_display_update_sample = -1;
+    else {
+      state_.resolution_divider = max(state_.resolution_divider, pixel_size_);
+      state_.num_rendered_samples = 0;
+      state_.total_rendered_samples = 0;
+      state_.last_display_update_sample = -1;
+    }
   }
 
   render_work.resolution_divider = state_.resolution_divider;
@@ -908,7 +927,8 @@ int RenderScheduler::get_num_samples_to_path_trace() const
     if (state_.num_rendered_samples == 0) {
       return 1;
     }
-    return get_num_samples_during_navigation(state_.resolution_divider);
+    const int nav_samples = get_num_samples_during_navigation(state_.resolution_divider);
+    return min(nav_samples, max(1, num_samples_ - state_.num_rendered_samples));
   }
 
   /* Always start full resolution render  with a single sample. Gives more instant feedback to
@@ -1208,9 +1228,11 @@ void RenderScheduler::update_start_resolution_divider()
   }
 
   /* Calculate the maximum resolution divider possible while keeping the long axis of the viewport
-   * above our preferred minimum axis size (128). */
+   * above our preferred minimum axis size (64 while actively navigating on heavy scenes, 128
+   * otherwise). */
   const int long_viewport_axis = max(buffer_params_.width, buffer_params_.height);
-  const int max_res_divider_for_desired_size = long_viewport_axis / 128;
+  const int min_axis = is_navigating_.load(std::memory_order_acquire) ? 64 : 128;
+  const int max_res_divider_for_desired_size = max(1, long_viewport_axis / min_axis);
 
   if (start_resolution_divider_ == 0) {
     /* Resolution divider has never been calculated before: start with a high resolution divider so

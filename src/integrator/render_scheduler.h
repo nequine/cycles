@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "integrator/adaptive_sampling.h"
 #include "integrator/denoiser.h"
 
@@ -225,6 +227,14 @@ class RenderScheduler {
   string full_report() const;
 
   void set_limit_samples_per_update(const int limit_samples);
+
+  /* Atelier patch (0043): live viewport navigation state from Session::set_navigating.
+   * While true, the scheduler holds its coarse start resolution divider instead of
+   * escalating resolution mid-drag, and allows a coarser minimum axis on heavy scenes. */
+  void set_navigating(const bool navigating)
+  {
+    is_navigating_.store(navigating, std::memory_order_release);
+  }
 
  protected:
   /* Check whether all work has been scheduled and time limit was not exceeded.
@@ -507,6 +517,10 @@ class RenderScheduler {
   /* If the number of samples per rendering progression should be limited because of path guiding
    * being activated or is still inside its training phase */
   int limit_samples_per_update_ = 0;
+
+  /* Live viewport navigation state written from the Hydra thread via Session::set_navigating
+   * and read on the Cycles session thread. */
+  std::atomic<bool> is_navigating_{false};
 };
 
 int calculate_resolution_divider_for_resolution(const int width,

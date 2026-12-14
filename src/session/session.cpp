@@ -690,6 +690,17 @@ void Session::set_pause(bool pause)
 void Session::set_navigating(bool navigating)
 {
   eviction_manager_.set_navigating(navigating);
+  render_scheduler_.set_navigating(navigating);
+  if (!navigating) {
+    /* Wake the render loop if it finished the coarse navigating preview and
+     * is waiting in run_wait_for_work(), so progressive step-down starts
+     * immediately on release. */
+    {
+      const thread_scoped_lock pause_lock(pause_mutex_);
+      new_work_added_ = true;
+    }
+    pause_cond_.notify_all();
+  }
 }
 
 void Session::set_output_driver(unique_ptr<OutputDriver> driver)
