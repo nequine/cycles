@@ -501,12 +501,14 @@ bool Scene::need_reset(const bool check_camera)
 
 bool Scene::need_camera_only_reset()
 {
-  /* The light manager is excluded: the viewport light rides the camera
-   * (Atelier's shading scene index re-authors it on every camera
-   * publish), so a navigation dirties it by design. Its own tag_update
-   * schedules the device update; Scene::reset()'s UPDATE_ALL over every
-   * other manager is what the cheap path exists to skip. */
-  return !need_data_update(false) && camera->is_modified();
+  /* The light manager is excluded from need_data_update(false): the viewport
+   * light rides the camera (Atelier's shading scene index re-authors it on
+   * every camera publish), and a light-only move/edit (no object/geometry/
+   * shader/background/film change) needs only LightManager::device_update()
+   * on the session thread — not Scene::reset()'s UPDATE_ALL storm over every
+   * manager (shaders, objects, meshes, background, Embree). */
+  return !need_data_update(false) &&
+         (camera->is_modified() || light_manager->need_update());
 }
 
 void Scene::reset()
