@@ -305,23 +305,42 @@ void HdCyclesSession::UpdateScene()
 
   // Update background depending on presence of a background light
   if (scene->light_manager->need_update()) {
-    Light *background_light = nullptr;
+    /* Atelier patch: skip disabled/invisible lights (e.g. ALab's invisible
+     * lgt_LightDome must not shadow the active lgt_env_dome), and support
+     * the production dual-dome pattern (e.g. Moana's sky_dome_env_llc +
+     * sky_dome_cam_llc where the camera dome excludes the scene via
+     * collection:lightLink:excludes and therefore has light_set_membership==0).
+     * When both an env dome and a camera-only dome are enabled, mix them
+     * via LightPath::Is Camera Ray so env lights the scene while cam fills
+     * the visible sky. */
+    Light *env_dome = nullptr;
+    Light *cam_dome = nullptr;
     bool have_lights = false;
     for (Object *object : scene->objects) {
       if (!object->get_geometry()->is_light()) {
         continue;
       }
 
+      Light *light = static_cast<Light *>(object->get_geometry());
+      if (!light->get_is_enabled()) {
+        continue;
+      }
+
       have_lights = true;
 
-      Light *light = static_cast<Light *>(object->get_geometry());
       if (light->is_background_light()) {
-        background_light = light;
-        break;
+        if (object->get_light_set_membership() == 0) {
+          if (!cam_dome) {
+            cam_dome = light;
+          }
+        }
+        else if (!env_dome) {
+          env_dome = light;
+        }
       }
     }
 
-    if (!background_light) {
+    if (!env_dome && !cam_dome) {
       scene->background->set_shader(scene->default_background);
       scene->background->set_transparent(true);
 
@@ -334,7 +353,65 @@ void HdCyclesSession::UpdateScene()
         }
       }
     }
+    else if (env_dome && cam_dome && env_dome->get_shader() && cam_dome->get_shader() &&
+             env_dome->get_shader()->graph && cam_dome->get_shader()->graph)
+    {
+      unique_ptr<ShaderGraph> combined = make_unique<ShaderGraph>();
+      auto copy_surface = [&](ShaderGraph *src) -> ShaderOutput * {
+        ShaderInput *surf_in = src->output()->input("Surface");
+        if (!surf_in || !surf_in->link) {
+          return nullptr;
+        }
+        ShaderNodeMap nmap;
+        for (ShaderNode *n : src->nodes) {
+          if (n != src->output()) {
+            ShaderNode *cloned = n->clone(combined.get());
+            nmap[n] = cloned;
+          }
+        }
+        for (const auto &[orig, cloned] : nmap) {
+          for (ShaderInput *in : orig->inputs) {
+            if (in->link) {
+              auto it = nmap.find(in->link->parent);
+              if (it != nmap.end()) {
+                ShaderOutput *from = it->second->output(in->link->name());
+                ShaderInput *to = cloned->input(in->name());
+                if (from && to) {
+                  combined->connect(from, to);
+                }
+              }
+            }
+          }
+        }
+        auto it = nmap.find(surf_in->link->parent);
+        return (it != nmap.end()) ? it->second->output(surf_in->link->name()) : nullptr;
+      };
+
+      ShaderOutput *env_out = copy_surface(env_dome->get_shader()->graph.get());
+      ShaderOutput *cam_out = copy_surface(cam_dome->get_shader()->graph.get());
+      if (env_out && cam_out) {
+        if (!_combinedBackgroundShader) {
+          _combinedBackgroundShader = scene->create_node<Shader>();
+          _combinedBackgroundShader->name = "hdcycles_combined_background";
+        }
+        LightPathNode *lp = combined->create_node<LightPathNode>();
+        MixClosureNode *mix = combined->create_node<MixClosureNode>();
+        combined->connect(lp->output("Is Camera Ray"), mix->input("Fac"));
+        combined->connect(env_out, mix->input("Closure1"));
+        combined->connect(cam_out, mix->input("Closure2"));
+        combined->connect(mix->output("Closure"), combined->output()->input("Surface"));
+        _combinedBackgroundShader->set_graph(std::move(combined));
+        _combinedBackgroundShader->tag_update(scene);
+        scene->background->set_shader(_combinedBackgroundShader);
+        scene->background->set_transparent(false);
+      }
+      else {
+        scene->background->set_shader(env_dome->get_shader());
+        scene->background->set_transparent(false);
+      }
+    }
     else {
+      Light *background_light = env_dome ? env_dome : cam_dome;
       scene->background->set_shader(background_light->get_shader());
       scene->background->set_transparent(false);
     }

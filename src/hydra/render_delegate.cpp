@@ -56,6 +56,7 @@ const TfTokenVector kSupportedRPrimTypes = {
 const TfTokenVector kSupportedSPrimTypes = {
     HdPrimTypeTokens->camera,
     HdPrimTypeTokens->material,
+    HdPrimTypeTokens->cylinderLight,
     HdPrimTypeTokens->diskLight,
     HdPrimTypeTokens->distantLight,
     HdPrimTypeTokens->domeLight,
@@ -412,9 +413,9 @@ HdSprim *HdCyclesDelegate::CreateSprim(const TfToken &typeId, const SdfPath &spr
   if (typeId == HdPrimTypeTokens->material) {
     return new HdCyclesMaterial(sprimId);
   }
-  if (typeId == HdPrimTypeTokens->diskLight || typeId == HdPrimTypeTokens->distantLight ||
-      typeId == HdPrimTypeTokens->domeLight || typeId == HdPrimTypeTokens->rectLight ||
-      typeId == HdPrimTypeTokens->sphereLight)
+  if (typeId == HdPrimTypeTokens->cylinderLight || typeId == HdPrimTypeTokens->diskLight ||
+      typeId == HdPrimTypeTokens->distantLight || typeId == HdPrimTypeTokens->domeLight ||
+      typeId == HdPrimTypeTokens->rectLight || typeId == HdPrimTypeTokens->sphereLight)
   {
     return new HdCyclesLight(sprimId, typeId);
   }

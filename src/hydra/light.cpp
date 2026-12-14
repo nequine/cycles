@@ -112,15 +112,14 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
 
     _light->set_normalize(false);
 
-    if (_lightType == HdPrimTypeTokens->distantLight) {
-      /* Cycles interprets the strength of a sun light as the radiance of the
-       * sun disc, so the contribution gets scaled by the disc's solid angle
-       * (~6e-5 for the default 0.5 degree USD angle). Normalize so strength
-       * is treated as irradiance, matching USD's DistantLight intensity
-       * semantics. Blender's Cycles integration enables normalization for
-       * sun lights by default for the same reason. */
-      _light->set_normalize(true);
-    }
+    /* Atelier patch: honor UsdLuxDistantLight's inputs:normalize (default
+     * false). Per the UsdLux spec, when normalize is false, intensity is
+     * radiance and received irradiance is intensity * pi * sin^2(angle/2);
+     * when normalize is true, intensity is irradiance. Cycles' SunLight
+     * already implements that exact formula (eval_fac = normalize ? 1/area : 1,
+     * with area = pi * sin^2(angle/2)). Forcing normalize=true here inflated
+     * every unnormalized DistantLight (e.g. ALab's lgt_sun_distant by 10.56x,
+     * and default 0.53-deg UsdLuxDistantLight by 14,880x). */
 
     if (auto ds = GetTypedDataSource<bool>(lightDs, _tokens->visibleInPrimaryRay)) {
       if (ds->GetTypedValue(0.0f)) {
@@ -242,6 +241,25 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
       }
 
       spot_light->set_smooth(0.0f);
+      _light->set_light_type(LIGHT_POINT);
+    }
+    else if (_lightType == HdPrimTypeTokens->cylinderLight) {
+      /* Cycles has no native cylinder light; approximate with an
+       * omnidirectional PointLight whose sphere area 4*pi*R^2 equals the
+       * cylinder's lateral area 2*pi*r*L (R = sqrt(r*L/2)). */
+      PointLight *point_light = static_cast<PointLight *>(_light);
+      const float radius = GetTypedValue<float>(lightDs, HdLightTokens->radius, 0.5f);
+      const float length = GetTypedValue<float>(lightDs, HdLightTokens->length, 1.0f);
+      const Transform &tfm = _object->get_tfm();
+      const float scale_x = len(transform_get_column(&tfm, 0));
+      const float scale_y = len(transform_get_column(&tfm, 1));
+      const float scale_z = len(transform_get_column(&tfm, 2));
+      const float avg_scale = (scale_x + scale_y + scale_z) / 3.0f;
+      const float equiv_radius = (radius > 0.0f && length > 0.0f) ?
+                                     sqrtf(0.5f * radius * length) * avg_scale :
+                                     0.0f;
+      point_light->set_radius(equiv_radius);
+      area = (equiv_radius > 0.0f) ? (4.0f * M_PI_F * equiv_radius * equiv_radius) : 1.0f;
       _light->set_light_type(LIGHT_POINT);
     }
 
@@ -892,6 +910,9 @@ void HdCyclesLight::Initialize(HdRenderParam *renderParam)
     /* We can't know in advance if this is spot light or point light, so we set to derived class
      * SpotLight and change the type later. */
     _light = lock.scene->create_node<SpotLight>();
+  }
+  else if (_lightType == HdPrimTypeTokens->cylinderLight) {
+    _light = lock.scene->create_node<PointLight>();
   }
 
   _light->set_use_mis(true);

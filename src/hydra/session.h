@@ -172,6 +172,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::unordered_map<CCL_NS::Geometry *, PXR_NS::SdfPath> _geometryMaterial;
   std::atomic<bool> _lightsDirty{true};
   std::atomic<int> _tileWriteSerial{0};
+  CCL_NS::Shader *_combinedBackgroundShader = nullptr;
 
   /* Guards _aovBindings and _displayAovBinding, which the render thread
    * reads (output driver tile writes, display driver) and the main
