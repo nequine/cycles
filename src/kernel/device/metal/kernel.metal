@@ -276,7 +276,7 @@ __intersection__tri_shadow_all(constant KernelParamsMetal &launch_params_metal [
   uint object = tlas_instance_id;
   int instance = OBJECT_NONE;
   uint prim_offset = user_instance_id;
-  const uint packed_offset = kernel_data.packed_tlas_offset;
+  const uint packed_offset = launch_params_metal.data.packed_tlas_offset;
   if (packed_offset != 0 && tlas_instance_id >= packed_offset) {
     object = user_instance_id;
     instance = (int)((tlas_instance_id - packed_offset) -
@@ -464,7 +464,7 @@ __intersection__tri(constant KernelParamsMetal &launch_params_metal [[buffer(1)]
 
   uint object = tlas_instance_id;
   uint prim_offset = user_instance_id;
-  const uint packed_offset = kernel_data.packed_tlas_offset;
+  const uint packed_offset = launch_params_metal.data.packed_tlas_offset;
   if (packed_offset != 0 && tlas_instance_id >= packed_offset) {
     object = user_instance_id;
     prim_offset = kernel_data_fetch(object_prim_offset, object);
@@ -493,7 +493,7 @@ __intersection__tri_shadow(constant KernelParamsMetal &launch_params_metal [[buf
 {
   uint object = tlas_instance_id;
   uint prim_offset = user_instance_id;
-  const uint packed_offset = kernel_data.packed_tlas_offset;
+  const uint packed_offset = launch_params_metal.data.packed_tlas_offset;
   if (packed_offset != 0 && tlas_instance_id >= packed_offset) {
     object = user_instance_id;
     prim_offset = kernel_data_fetch(object_prim_offset, object);
