@@ -9,6 +9,8 @@
 
 #include <pxr/imaging/hd/renderBuffer.h>
 
+#include <mutex>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
@@ -88,6 +90,19 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
 
  private:
   void _Deallocate() override;
+
+  /* The render buffer is written by the Cycles render thread (output
+   * driver tile updates, each bracketed by Map()/Unmap()) and resized
+   * or freed by the Hydra main thread (Allocate/_Deallocate on AOV
+   * resync - a viewport resolution change re-allocates every AOV).
+   * Without a lock the main thread can free _data while the render
+   * thread writes through the pointer Map() returned (EXC_BAD_ACCESS in
+   * WriteScaledPixels, see crash reports 2026-10-02-1758*). Recursive,
+   * because update_render_tile nests Map() (its own) around
+   * WriteScaledPixels'/WritePixels' internal Map() - every Map() locks
+   * and every Unmap() unlocks, so the outermost Unmap releases the
+   * storage only after the whole tile write has finished. */
+  mutable std::recursive_mutex _dataMutex;
 
   unsigned int _width = 0u;
   unsigned int _height = 0u;

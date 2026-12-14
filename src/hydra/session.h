@@ -75,16 +75,24 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   PXR_NS::HdRenderPassAovBinding GetDisplayAovBinding() const
   {
+    std::lock_guard<std::mutex> lock(_aovMutex);
     return _displayAovBinding;
   }
 
   void SetDisplayAovBinding(const PXR_NS::HdRenderPassAovBinding &aovBinding)
   {
+    std::lock_guard<std::mutex> lock(_aovMutex);
     _displayAovBinding = aovBinding;
   }
 
-  const PXR_NS::HdRenderPassAovBindingVector &GetAovBindings() const
+  /* Returns a copy: the output driver iterates the bindings on the
+   * Cycles render thread (tile writes) while the main thread assigns
+   * the vector in SyncAovBindings on AOV resync - a reference would let
+   * the render thread walk a reallocated vector. The copy is a handful
+   * of small structs, per tile update. */
+  PXR_NS::HdRenderPassAovBindingVector GetAovBindings() const
   {
+    std::lock_guard<std::mutex> lock(_aovMutex);
     return _aovBindings;
   }
 
@@ -110,6 +118,12 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::mutex _removedMutex;
   std::set<CCL_NS::Object *> _removedObjects;
   std::set<CCL_NS::Geometry *> _removedGeometry;
+
+  /* Guards _aovBindings and _displayAovBinding, which the render thread
+   * reads (output driver tile writes, display driver) and the main
+   * thread mutates (SyncAovBindings on AOV resync, RemoveAovBinding in
+   * HdCyclesRenderBuffer::Finalize). */
+  mutable std::mutex _aovMutex;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

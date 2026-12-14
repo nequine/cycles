@@ -29,6 +29,8 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
                                     HdFormat format,
                                     bool /*multiSampled*/)
 {
+  std::lock_guard<std::recursive_mutex> lock(_dataMutex);
+
   if (dimensions[2] != 1) {
     TF_RUNTIME_ERROR("HdCyclesRenderBuffer::Allocate called with dimensions that are not 2D.");
     return false;
@@ -56,6 +58,8 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
 
 void HdCyclesRenderBuffer::_Deallocate()
 {
+  std::lock_guard<std::recursive_mutex> lock(_dataMutex);
+
   _width = 0u;
   _height = 0u;
   _format = HdFormatInvalid;
@@ -74,6 +78,11 @@ void *HdCyclesRenderBuffer::Map()
     return nullptr;
   }
 
+  // Paired with Unmap()'s unlock: the storage stays locked (recursively
+  // for nested Map()s) until the outermost Unmap, so Allocate/_Deallocate
+  // on the main thread cannot free or resize _data mid-write.
+  _dataMutex.lock();
+
   if (_data.size() != _dataSize) {
     _data.resize(_dataSize);
   }
@@ -86,6 +95,8 @@ void *HdCyclesRenderBuffer::Map()
 void HdCyclesRenderBuffer::Unmap()
 {
   --_mapped;
+
+  _dataMutex.unlock();
 }
 
 bool HdCyclesRenderBuffer::IsMapped() const
@@ -353,12 +364,20 @@ void HdCyclesRenderBuffer::WriteScaledPixels(const float *srcPixels,
       const int x0 = std::max(0, static_cast<int>(std::floor(u)));
       const int x1 = std::min(srcDims[0] - 1, x0 + 1);
       const float tx = std::min(1.0f, std::max(0.0f, u - static_cast<float>(x0)));
+      // At the source's right edge x1 clamps to x0 and the "next" sample is
+      // the same pixel: advancing unconditionally (patch 0010) read one row
+      // past the end of the source buffer at (srcW-1, srcH-1) - a SIGSEGV
+      // whenever the caller's pixels allocation ends page-exact (large
+      // allocations, mmap'd), and a garbage sample otherwise. The advance
+      // follows the clamp instead; when x1 == x0 the interpolation
+      // collapses to the base sample regardless of tx.
+      const int xAdvance = (x1 - x0) * srcChannels;
       const float *srcRow0 =
           srcPixels + (size_t(y0) * srcDims[0] + x0) * srcChannels;
       const float *srcRow1 =
           srcPixels + (size_t(y1) * srcDims[0] + x0) * srcChannels;
-      const float *srcNext0 = srcRow0 + srcChannels;
-      const float *srcNext1 = srcRow1 + srcChannels;
+      const float *srcNext0 = srcRow0 + xAdvance;
+      const float *srcNext1 = srcRow1 + xAdvance;
       float *const dst = dstPixels + (size_t(y) * _width + x) * dstChannels;
       for (int c = 0; c < channels; ++c) {
         const float a = srcRow0[c] + (srcNext0[c] - srcRow0[c]) * tx;
