@@ -23,7 +23,11 @@ RenderScheduler::RenderScheduler(TileManager &tile_manager, const SessionParams 
       background_(params.background),
       pixel_size_(params.pixel_size),
       tile_manager_(tile_manager),
-      default_start_resolution_divider_(params.use_resolution_divider ? pixel_size_ * 8 : 0)
+      // Atelier patch 0009: the divider's usability depends on the
+      // upscaled frame staying legible. 1/8 (upstream's start) reads as
+      // a corrupted viewport on heavy scenes; 1/2 is a 4x pixel
+      // reduction during navigation with a barely visible upscale.
+      default_start_resolution_divider_(params.use_resolution_divider ? pixel_size_ * 2 : 0)
 {
   use_progressive_noise_floor_ = !background_;
 }
@@ -1218,8 +1222,11 @@ void RenderScheduler::update_start_resolution_divider()
    * render time is somewhere on a boundary between two resolutions. */
 
   /* Don't let resolution drop below the desired one. It's better to be slow than provide an
-   * unreadable viewport render. */
-  start_resolution_divider_ = min(resolution_divider_for_update, max_res_divider_for_desired_size);
+   * unreadable viewport render. Atelier patch 0009: additionally hard-cap the divider at
+   * pixel_size * 2 — the legibility bound from the constructor comment applies to the
+   * timing-driven recalculation as well. */
+  start_resolution_divider_ = min(resolution_divider_for_update,
+                                  min(max_res_divider_for_desired_size, pixel_size_ * 2));
 
   LOG_DEBUG << "Calculated resolution divider is " << start_resolution_divider_;
 }
