@@ -204,13 +204,31 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   const ustring geomName(Base::GetId().GetString());
   const uint geomRandomId = hash_string(geomName.c_str());
 
-  /* ---- Commit: every Cycles-state write, under the scene mutex. ---- */
+  /* ---- Commit, three phases (W6 follow-up, docs/performance-plan.md).
+   * USD syncs prims in parallel, but the whole commit used to sit under
+   * the scene mutex, so the writes themselves serialized: on the island
+   * ~80% of a sync worker's samples were blocked on the mutex while the
+   * lock holder walked Populate* — per-mesh data writes. The writes
+   * split by what they touch: scene-graph structure and manager
+   * notifications are shared scene state (phases 1 and 3, locked); the
+   * per-geometry data writes (topology, points, normals, primvars) and
+   * the per-object writes (transforms, visibility, pass ids, linking
+   * sets) touch only this prim's nodes, which no other worker can
+   * reach (phase 2, unlocked, parallel across workers). The device
+   * update reads the result only at CommitResources, which runs after
+   * the whole sync phase under its own scene lock. ---- */
 
-  const SceneLock lock(renderParam);
+  bool pack = false;
+  bool instances_dirty = false;
+  bool linking_changed = false;
 
-  // Create the geometry + default instance on first sync (inside the one
-  // lock acquisition this prim takes).
-  InitializeLocked(renderParam, geomName, geomRandomId);
+  // Phase 1: scene-graph structure under the scene mutex.
+  {
+    const SceneLock lock(renderParam);
+
+    // Create the geometry + default instance on first sync (inside the one
+    // lock acquisition this prim takes).
+    InitializeLocked(renderParam, geomName, geomRandomId);
 
   if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
     array<Node *> usedShaders(1);
@@ -247,7 +265,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     // back to per-object instances: non-mesh geometry, motion blur, emissive
     // shaders (lights would collapse to one prototype light), and the env
     // kill-switch HD_CYCLES_PACK_INSTANCES=0.
-    bool pack = (transforms.size() > 1) && instance_packing_enabled();
+    pack = (transforms.size() > 1) && instance_packing_enabled();
 #if defined(WITH_EMBREE)
     // Only the Embree CPU backend understands packed instances; other
     // devices and BVH2 keep the per-object path (docs/cycles-instancing.md).
@@ -274,13 +292,37 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       pack = false;
     }
     if (pack) {
-      Object *prototype = _instances[0];
       // Shrink back to the prototype object and drop any per-object
       // instances from the unpacked path.
       for (size_t i = 1; i < _instances.size(); ++i) {
         static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
       }
       _instances.resize(1);
+    }
+    else {
+      const size_t oldSize = _instances.size();
+      const size_t newSize = transforms.size();
+
+      // Resize instance list
+      for (size_t i = newSize; i < oldSize; ++i) {
+        static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
+      }
+      _instances.resize(newSize);
+      for (size_t i = oldSize; i < newSize; ++i) {
+        _instances[i] = lock.scene->create_node<Object>();
+        InitializeInstance(static_cast<int>(i), geomRandomId);
+      }
+    }
+    instances_dirty = true;
+  }
+  }  // Phase 1: scene mutex released here.
+
+  // Phase 2: per-prim data writes, unlocked — parallel across USD's sync
+  // workers. Everything below touches only this prim's geometry and
+  // instance objects.
+  if (instances_dirty) {
+    if (pack) {
+      Object *prototype = _instances[0];
 
       prototype->instance_tfm.resize(transforms.size());
       const GfMatrix4d &geomTransform = _geomTransform;
@@ -304,19 +346,6 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       prototype->tag_modified();
     }
     else {
-      const size_t oldSize = _instances.size();
-      const size_t newSize = transforms.size();
-
-      // Resize instance list
-      for (size_t i = newSize; i < oldSize; ++i) {
-        static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
-      }
-      _instances.resize(newSize);
-      for (size_t i = oldSize; i < newSize; ++i) {
-        _instances[i] = lock.scene->create_node<Object>();
-        InitializeInstance(static_cast<int>(i), geomRandomId);
-      }
-
       // Update transforms and instance IDs of all instances
       for (size_t i = 0; i < transforms.size(); ++i) {
         Object *const instance = _instances[i];
@@ -326,7 +355,6 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
                                                   instancer ? static_cast<float>(i) : -1.0f);
       }
-
     }
   }
 
@@ -356,10 +384,10 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   }
 
   /* Atelier patch: receiver/blocker set ids from cycles:lightLinking —
-   * the values were gathered above; the writes and the light-manager
-   * update belong under the lock. */
+   * the values were gathered above. The per-object writes are phase-2
+   * data (this prim's instances only); the light-manager update they
+   * imply is a phase-3 notification below. */
   if (have_light_linking) {
-    bool linking_changed = false;
     {
       const uint set = static_cast<uint>(receiver_light_set);
       for (Object *instance : _instances) {
@@ -377,13 +405,6 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
           linking_changed = true;
         }
       }
-    }
-    if (linking_changed) {
-      /* The light tree stores receiver/blocker set memberships, so
-       * linking changes are a light-manager update; the object tags
-       * below carry the kernel object data. */
-      lock.scene->light_manager->tag_update(lock.scene,
-                                             LightManager::UPDATE_ALL);
     }
   }
 
@@ -407,12 +428,27 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   bool rebuild = false;
   Populate(sceneDelegate, *dirtyBits, rebuild);
 
-  if (_geom->is_modified() || rebuild) {
-    _geom->tag_update(lock.scene, rebuild);
-  }
+  // Phase 3: manager notifications under the scene mutex — the light
+  // tree update a linking change implies, and the geometry/object
+  // modified tags the device update reads at CommitResources.
+  {
+    const SceneLock lock(renderParam);
 
-  for (Object *instance : _instances) {
-    instance->tag_update(lock.scene);
+    if (linking_changed) {
+      /* The light tree stores receiver/blocker set memberships, so
+       * linking changes are a light-manager update; the object tags
+       * below carry the kernel object data. */
+      lock.scene->light_manager->tag_update(lock.scene,
+                                             LightManager::UPDATE_ALL);
+    }
+
+    if (_geom->is_modified() || rebuild) {
+      _geom->tag_update(lock.scene, rebuild);
+    }
+
+    for (Object *instance : _instances) {
+      instance->tag_update(lock.scene);
+    }
   }
 
   *dirtyBits = HdChangeTracker::Clean;
