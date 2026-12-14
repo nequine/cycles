@@ -198,6 +198,203 @@ HdDirtyBits HdCyclesMesh::_PropagateDirtyBits(HdDirtyBits bits) const
   return bits;
 }
 
+
+/* W6 gather/commit split (docs/performance-plan.md): USD runs per-prim
+ * Sync in parallel across its worker pool, but the scene mutex serializes
+ * everything that used to happen inside it — including the scene-index
+ * reads. Gather does those reads here (no lock): topology and subdiv
+ * tags, the implicit-to-mesh resolution they trigger, points, normals,
+ * primvar values, and the triangulation of the topology. The commit
+ * (Populate* below) writes the Cycles mesh under the mutex the Sync
+ * caller holds, reading only what Gather stashed in _gathered. */
+
+void HdCyclesMesh::Gather(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits)
+{
+  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+
+  if (HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
+    _gathered.topology = true;
+
+    const HdLegacyDisplayStyleSchema displayStyleSchema =
+        HdLegacyDisplayStyleSchema::GetFromParent(prim.dataSource);
+
+    _gathered.refineLevel = 0;
+    if (auto ds = displayStyleSchema.GetRefineLevel()) {
+      _gathered.refineLevel = ds->GetTypedValue(0.0f);
+    }
+    _gathered.flatShading = false;
+    if (auto ds = displayStyleSchema.GetFlatShadingEnabled()) {
+      _gathered.flatShading = ds->GetTypedValue(0.0f);
+    }
+
+    const HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim.dataSource);
+    const HdMeshTopologySchema topoSchema = meshSchema.GetTopology();
+
+    TfToken scheme = PxOsdOpenSubdivTokens->none;
+    if (auto ds = meshSchema.GetSubdivisionScheme()) {
+      scheme = ds->GetTypedValue(0.0f);
+    }
+    TfToken orientation = HdTokens->rightHanded;
+    if (auto ds = topoSchema.GetOrientation()) {
+      orientation = ds->GetTypedValue(0.0f);
+    }
+    VtIntArray faceVertexCounts;
+    if (auto ds = topoSchema.GetFaceVertexCounts()) {
+      faceVertexCounts = ds->GetTypedValue(0.0f);
+    }
+    VtIntArray faceVertexIndices;
+    if (auto ds = topoSchema.GetFaceVertexIndices()) {
+      faceVertexIndices = ds->GetTypedValue(0.0f);
+    }
+    VtIntArray holeIndices;
+    if (auto ds = topoSchema.GetHoleIndices()) {
+      holeIndices = ds->GetTypedValue(0.0f);
+    }
+
+    _topology = HdMeshTopology(scheme, orientation, faceVertexCounts,
+                              faceVertexIndices, holeIndices, _gathered.refineLevel);
+
+    /* Geom subsets are published as child prims of the mesh in the scene index. */
+    HdGeomSubsets geomSubsetsList;
+    if (HdSceneIndexBaseRefPtr si = sceneDelegate->GetRenderIndex().GetTerminalSceneIndex()) {
+      for (const SdfPath &childPath : si->GetChildPrimPaths(GetId())) {
+        const HdSceneIndexPrim childPrim = si->GetPrim(childPath);
+        if (childPrim.primType != HdPrimTypeTokens->geomSubset) {
+          continue;
+        }
+        const HdGeomSubsetSchema subsetSchema = HdGeomSubsetSchema::GetFromParent(
+            childPrim.dataSource);
+        /* Only face subsets supported here, not point or curve subsets. */
+        if (auto typeDs = subsetSchema.GetType()) {
+          if (typeDs->GetTypedValue(0.0f) != HdGeomSubsetSchemaTokens->typeFaceSet) {
+            continue;
+          }
+        }
+        HdGeomSubset subset;
+        subset.type = HdGeomSubset::TypeFaceSet;
+        if (auto ds = subsetSchema.GetIndices()) {
+          subset.indices = ds->GetTypedValue(0.0f);
+        }
+        if (auto pathDs = HdMaterialBindingsSchema::GetFromParent(childPrim.dataSource)
+                              .GetMaterialBinding()
+                              .GetPath())
+        {
+          subset.materialId = pathDs->GetTypedValue(0.0f);
+        }
+        geomSubsetsList.push_back(subset);
+      }
+    }
+    _topology.SetGeomSubsets(geomSubsetsList);
+
+    /* The same predicate the commit uses to pick the subdivision type —
+     * it decides whether subdiv tags are gathered (and whether the
+     * commit will triangulate). */
+    const bool subdivision =
+        ((scheme == PxOsdOpenSubdivTokens->bilinear ||
+          scheme == PxOsdOpenSubdivTokens->catmullClark) &&
+         _gathered.refineLevel > 0);
+
+    if (subdivision) {
+      const HdSubdivisionTagsSchema subdivSchema = HdSubdivisionTagsSchema::GetFromParent(
+          prim.dataSource);
+      PxOsdSubdivTags subdivTags;
+      if (auto ds = subdivSchema.GetInterpolateBoundary()) {
+        subdivTags.SetVertexInterpolationRule(ds->GetTypedValue(0.0f));
+      }
+      if (auto ds = subdivSchema.GetFaceVaryingLinearInterpolation()) {
+        subdivTags.SetFaceVaryingInterpolationRule(ds->GetTypedValue(0.0f));
+      }
+      if (auto ds = subdivSchema.GetTriangleSubdivisionRule()) {
+        subdivTags.SetTriangleSubdivision(ds->GetTypedValue(0.0f));
+      }
+      if (auto ds = subdivSchema.GetCornerIndices()) {
+        subdivTags.SetCornerIndices(ds->GetTypedValue(0.0f));
+      }
+      if (auto ds = subdivSchema.GetCornerSharpnesses()) {
+        subdivTags.SetCornerWeights(ds->GetTypedValue(0.0f));
+      }
+      if (auto ds = subdivSchema.GetCreaseIndices()) {
+        subdivTags.SetCreaseIndices(ds->GetTypedValue(0.0f));
+      }
+      if (auto ds = subdivSchema.GetCreaseLengths()) {
+        subdivTags.SetCreaseLengths(ds->GetTypedValue(0.0f));
+      }
+      if (auto ds = subdivSchema.GetCreaseSharpnesses()) {
+        subdivTags.SetCreaseWeights(ds->GetTypedValue(0.0f));
+      }
+      _topology.SetSubdivTags(subdivTags);
+    }
+    else {
+      _util.ComputeTriangleIndices(&_gathered.triangles, &_primitiveParams);
+    }
+  }
+
+  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+
+  if (dirtyBits & HdChangeTracker::DirtyPoints) {
+    const VtValue value = ReadPrimvar(primvars, HdTokens->points);
+    if (value.IsHolding<VtVec3fArray>()) {
+      _gathered.pointsData = value.UncheckedGet<VtVec3fArray>();
+      _gathered.points = true;
+    }
+    else {
+      TF_WARN("Invalid points data for %s", GetId().GetText());
+      _gathered.points = false;
+    }
+  }
+
+  // Must be gathered after topology, so that normals attribute size can be calculated
+  if (dirtyBits & HdChangeTracker::DirtyNormals) {
+    _gathered.normals = false;
+    const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->normals);
+    if (interpolation != HdInterpolationCount) {
+      const VtValue value = ReadPrimvar(primvars, HdTokens->normals);
+      if (value.IsHolding<VtVec3fArray>()) {
+        _gathered.normalsData = value.UncheckedGet<VtVec3fArray>();
+        _gathered.normalsInterpolation = interpolation;
+        _gathered.normals = true;
+      }
+      else {
+        TF_WARN("Invalid normals data for %s", GetId().GetText());
+      }
+    }
+  }
+
+  // Must be gathered after topology, so that appropriate attribute set can be selected
+  if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
+    _gathered.primvars.clear();
+
+    static const HdInterpolation interpolations[] = {
+        HdInterpolationFaceVarying,
+        HdInterpolationUniform,
+        HdInterpolationVertex,
+        HdInterpolationVarying,
+        HdInterpolationConstant,
+    };
+
+    for (const HdInterpolation interpolation : interpolations) {
+      for (const TfToken &primvarName : PrimvarNamesAtInterpolation(primvars, interpolation)) {
+        // Skip special primvars that are handled separately
+        if (primvarName == HdTokens->points || primvarName == HdTokens->normals) {
+          continue;
+        }
+
+        VtValue value = ReadPrimvar(primvars, primvarName);
+        if (value.IsEmpty()) {
+          continue;
+        }
+
+        GatheredPrimvar gathered;
+        gathered.name = primvarName;
+        gathered.role = ReadPrimvarRole(primvars, primvarName);
+        gathered.value = std::move(value);
+        gathered.interpolation = interpolation;
+        _gathered.primvars.push_back(std::move(gathered));
+      }
+    }
+  }
+}
+
 void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
 {
   /* Rebuild subdivision and displacement from the authored geometry when primvars change.
@@ -214,17 +411,17 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
   }
 
   if (dirtyBits & HdChangeTracker::DirtyPoints) {
-    PopulatePoints(sceneDelegate);
+    PopulatePoints();
   }
 
   // Must happen after topology update, so that normals attribute size can be calculated
   if (dirtyBits & HdChangeTracker::DirtyNormals) {
-    PopulateNormals(sceneDelegate);
+    PopulateNormals();
   }
 
   // Must happen after topology update, so that appropriate attribute set can be selected
   if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
-    PopulatePrimvars(sceneDelegate);
+    PopulatePrimvars();
   }
 
   rebuild = (_geom->triangles_is_modified()) || (_geom->subd_start_corner_is_modified()) ||
@@ -233,32 +430,25 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
             (_geom->subd_face_corners_is_modified());
 }
 
-void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
+void HdCyclesMesh::PopulatePoints()
 {
-  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
-  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
-  const VtValue value = ReadPrimvar(primvars, HdTokens->points);
-
-  if (!value.IsHolding<VtVec3fArray>()) {
-    TF_WARN("Invalid points data for %s", GetId().GetText());
+  if (!_gathered.points) {
     return;
   }
 
-  const auto &points = value.UncheckedGet<VtVec3fArray>();
-
-  TF_VERIFY(points.size() >= static_cast<size_t>(_topology.GetNumPoints()));
+  TF_VERIFY(_gathered.pointsData.size() >= static_cast<size_t>(_topology.GetNumPoints()));
 
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
   AttributeSet &attributes = (subdivision) ? _geom->subd_attributes : _geom->attributes;
   Attribute *attr_P = attributes.add(ATTR_STD_POSITION);
   packed_float3 *verts = attr_P->data_for_write<packed_float3>();
 
-  std::copy_n(
-      reinterpret_cast<const packed_float3 *>(points.data()), _topology.GetNumPoints(), verts);
+  std::copy_n(reinterpret_cast<const packed_float3 *>(_gathered.pointsData.data()),
+              _topology.GetNumPoints(), verts);
   _geom->tag_position_modified();
 }
 
-void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+void HdCyclesMesh::PopulateNormals()
 {
   _geom->attributes.remove(ATTR_STD_VERTEX_NORMAL);
 
@@ -267,20 +457,12 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
     return;
   }
 
-  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
-  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
-  const HdInterpolation interpolation = ReadPrimvarInterpolation(primvars, HdTokens->normals);
-  if (interpolation == HdInterpolationCount) {
+  if (!_gathered.normals) {
     return;  // Ignore missing normals
   }
-  const VtValue value = ReadPrimvar(primvars, HdTokens->normals);
 
-  if (!value.IsHolding<VtVec3fArray>()) {
-    TF_WARN("Invalid normals data for %s", GetId().GetText());
-    return;
-  }
-
-  const auto &normals = value.UncheckedGet<VtVec3fArray>();
+  const auto &normals = _gathered.normalsData;
+  const HdInterpolation interpolation = _gathered.normalsInterpolation;
 
   if (interpolation == HdInterpolationConstant) {
     TF_VERIFY(normals.size() == 1);
@@ -311,19 +493,10 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
     TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaceVaryings()));
 
     // TODO: Cycles has no per-corner normals, so ignore until supported.
-#if 0
-    if (!_util.ComputeTriangulatedFaceVaryingPrimvar(
-            normals.data(), normals.size(), HdTypeFloatVec3, &value))
-    {
-      return;
-    }
-
-    const auto &normalsTriangulated = value.UncheckedGet<VtVec3fArray>();
-#endif
   }
 }
 
-void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
+void HdCyclesMesh::PopulatePrimvars()
 {
   Scene *const scene = (Scene *)_geom->get_owner();
 
@@ -336,120 +509,115 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
     attributes.remove(previous->name);
   }
 
-  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
-  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+  for (const GatheredPrimvar &primvar : _gathered.primvars) {
+    const TfToken &primvarName = primvar.name;
+    const HdInterpolation interpolation = primvar.interpolation;
+    const TfToken &role = primvar.role;
+    VtValue value = primvar.value;
+    const ustring name(primvarName.GetString());
+    const HdType valueType = HdGetValueTupleType(value).type;
 
-  const std::pair<HdInterpolation, AttributeElement> interpolations[] = {
-      std::make_pair(HdInterpolationFaceVarying, ATTR_ELEMENT_CORNER),
-      std::make_pair(HdInterpolationUniform, ATTR_ELEMENT_FACE),
-      std::make_pair(HdInterpolationVertex, ATTR_ELEMENT_VERTEX),
-      std::make_pair(HdInterpolationVarying, ATTR_ELEMENT_VERTEX),
-      std::make_pair(HdInterpolationConstant, ATTR_ELEMENT_OBJECT),
-  };
-
-  for (const auto &interpolation : interpolations) {
-    for (const TfToken &primvarName : PrimvarNamesAtInterpolation(primvars, interpolation.first)) {
-      // Skip special primvars that are handled separately
-      if (primvarName == HdTokens->points || primvarName == HdTokens->normals) {
-        continue;
-      }
-
-      VtValue value = ReadPrimvar(primvars, primvarName);
-      if (value.IsEmpty()) {
-        continue;
-      }
-
-      const TfToken role = ReadPrimvarRole(primvars, primvarName);
-      const ustring name(primvarName.GetString());
-      const HdType valueType = HdGetValueTupleType(value).type;
-
-      /* Remove previous attribute to recreate, in case type, role or interpolation changed. */
-      if (Attribute *previous = attributes.find(name)) {
-        if (previous->std == ATTR_STD_NONE || previous->std == ATTR_STD_UV ||
-            previous->std == ATTR_STD_VERTEX_COLOR)
-        {
-          RemoveUVTangents(_geom->attributes, name);
-          attributes.remove(name);
-        }
-      }
-
-      AttributeStandard std = ATTR_STD_NONE;
-      if (role == HdPrimvarRoleTokens->textureCoordinate && valueType == HdTypeFloatVec2) {
-        std = ATTR_STD_UV;
-      }
-      else if (interpolation.first == HdInterpolationVertex) {
-        if (primvarName == HdTokens->displayColor || role == HdPrimvarRoleTokens->color) {
-          std = ATTR_STD_VERTEX_COLOR;
-        }
-        else if (primvarName == HdTokens->normals) {
-          std = ATTR_STD_VERTEX_NORMAL;
-        }
-      }
-      else if (primvarName == HdTokens->displayColor &&
-               interpolation.first == HdInterpolationConstant)
+    /* Remove previous attribute to recreate, in case type, role or interpolation changed. */
+    if (Attribute *previous = attributes.find(name)) {
+      if (previous->std == ATTR_STD_NONE || previous->std == ATTR_STD_UV ||
+          previous->std == ATTR_STD_VERTEX_COLOR)
       {
-        if (value.IsHolding<VtVec3fArray>() && value.GetArraySize() == 1) {
-          SetDisplayColor(value.UncheckedGet<VtVec3fArray>()[0]);
+        RemoveUVTangents(_geom->attributes, name);
+        attributes.remove(name);
+      }
+    }
+
+    AttributeStandard std = ATTR_STD_NONE;
+    if (role == HdPrimvarRoleTokens->textureCoordinate && valueType == HdTypeFloatVec2) {
+      std = ATTR_STD_UV;
+    }
+    else if (interpolation == HdInterpolationVertex) {
+      if (primvarName == HdTokens->displayColor || role == HdPrimvarRoleTokens->color) {
+        std = ATTR_STD_VERTEX_COLOR;
+      }
+      else if (primvarName == HdTokens->normals) {
+        std = ATTR_STD_VERTEX_NORMAL;
+      }
+    }
+    else if (primvarName == HdTokens->displayColor &&
+             interpolation == HdInterpolationConstant)
+    {
+      if (value.IsHolding<VtVec3fArray>() && value.GetArraySize() == 1) {
+        SetDisplayColor(value.UncheckedGet<VtVec3fArray>()[0]);
+      }
+    }
+
+    // Skip attributes that are not needed
+    if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
+        _geom->need_attribute(scene, name))
+    {
+      /* Constant texture coordinates may be scalars; attribute storage uses arrays. */
+      if (role == HdPrimvarRoleTokens->textureCoordinate &&
+          interpolation == HdInterpolationConstant)
+      {
+        if (value.IsHolding<GfVec2f>()) {
+          value = VtVec2fArray{value.UncheckedGet<GfVec2f>()};
+        }
+        else if (value.IsHolding<GfVec3f>()) {
+          value = VtVec3fArray{value.UncheckedGet<GfVec3f>()};
+        }
+        else if (value.IsHolding<GfVec4f>()) {
+          value = VtVec4fArray{value.UncheckedGet<GfVec4f>()};
         }
       }
 
-      // Skip attributes that are not needed
-      if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
-          _geom->need_attribute(scene, name))
-      {
-        /* Constant texture coordinates may be scalars; attribute storage uses arrays. */
-        if (role == HdPrimvarRoleTokens->textureCoordinate &&
-            interpolation.first == HdInterpolationConstant)
-        {
-          if (value.IsHolding<GfVec2f>()) {
-            value = VtVec2fArray{value.UncheckedGet<GfVec2f>()};
-          }
-          else if (value.IsHolding<GfVec3f>()) {
-            value = VtVec3fArray{value.UncheckedGet<GfVec3f>()};
-          }
-          else if (value.IsHolding<GfVec4f>()) {
-            value = VtVec4fArray{value.UncheckedGet<GfVec4f>()};
-          }
+      HdInterpolation primvarInterpolation = interpolation;
+      AttributeElement element = ATTR_ELEMENT_OBJECT;
+      switch (interpolation) {
+        case HdInterpolationFaceVarying:
+          element = ATTR_ELEMENT_CORNER;
+          break;
+        case HdInterpolationUniform:
+          element = ATTR_ELEMENT_FACE;
+          break;
+        case HdInterpolationVertex:
+        case HdInterpolationVarying:
+          element = ATTR_ELEMENT_VERTEX;
+          break;
+        case HdInterpolationConstant:
+          element = ATTR_ELEMENT_OBJECT;
+          break;
+        default:
+          continue;
+      }
+
+      /* Expand UVs to corners for Cycles tangent generation. Do this before
+       * triangulation so the face-varying conversion handles polygons. */
+      if (std == ATTR_STD_UV) {
+        value = ComputeFaceVaryingUVPrimvar(value, primvarInterpolation, _topology);
+        if (value.IsEmpty()) {
+          TF_WARN("Invalid UV data for %s: %s", GetId().GetText(), primvarName.GetText());
+          continue;
         }
+        primvarInterpolation = HdInterpolationFaceVarying;
+        element = ATTR_ELEMENT_CORNER;
+      }
 
-        HdInterpolation primvarInterpolation = interpolation.first;
-        AttributeElement element = interpolation.second;
-
-        /* Expand UVs to corners for Cycles tangent generation. Do this before
-         * triangulation so the face-varying conversion handles polygons. */
-        if (std == ATTR_STD_UV) {
-          value = ComputeFaceVaryingUVPrimvar(value, primvarInterpolation, _topology);
+      if (!subdivision) {
+        // Adjust attributes for polygons that were triangulated
+        if (primvarInterpolation == HdInterpolationUniform) {
+          value = ComputeTriangulatedUniformPrimvar(value, valueType, _primitiveParams);
           if (value.IsEmpty()) {
-            TF_WARN("Invalid UV data for %s: %s", GetId().GetText(), primvarName.GetText());
             continue;
           }
-          primvarInterpolation = HdInterpolationFaceVarying;
-          element = ATTR_ELEMENT_CORNER;
         }
-
-        if (!subdivision) {
-          // Adjust attributes for polygons that were triangulated
-          if (primvarInterpolation == HdInterpolationUniform) {
-            value = ComputeTriangulatedUniformPrimvar(value, valueType, _primitiveParams);
-            if (value.IsEmpty()) {
-              continue;
-            }
-          }
-          else if (primvarInterpolation == HdInterpolationFaceVarying) {
-            value = ComputeTriangulatedFaceVaryingPrimvar(value, valueType, _util);
-            if (value.IsEmpty() || !TF_VERIFY(value.GetArraySize() == _geom->num_triangles() * 3))
-            {
-              continue;
-            }
+        else if (primvarInterpolation == HdInterpolationFaceVarying) {
+          value = ComputeTriangulatedFaceVaryingPrimvar(value, valueType, _util);
+          if (value.IsEmpty() || !TF_VERIFY(value.GetArraySize() == _geom->num_triangles() * 3)) {
+            continue;
           }
         }
+      }
 
-        ApplyPrimvars(attributes, name, value, element, std);
-        if (subdivision && std == ATTR_STD_UV && interpolation.first != HdInterpolationFaceVarying)
-        {
-          /* Other domains used linear subdivision before corner conversion. */
-          attributes.find(name)->flags |= ATTR_SUBDIVIDE_LINEAR_FVAR;
-        }
+      ApplyPrimvars(attributes, name, value, element, std);
+      if (subdivision && std == ATTR_STD_UV && interpolation != HdInterpolationFaceVarying) {
+        /* Other domains used linear subdivision before corner conversion. */
+        attributes.find(name)->flags |= ATTR_SUBDIVIDE_LINEAR_FVAR;
       }
     }
   }
@@ -479,86 +647,6 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
   // Clear geometry before populating it again with updated topology
   _geom->clear(true);
 
-  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
-  const HdLegacyDisplayStyleSchema displayStyleSchema = HdLegacyDisplayStyleSchema::GetFromParent(
-      prim.dataSource);
-
-  int refineLevel = 0;
-  if (auto ds = displayStyleSchema.GetRefineLevel()) {
-    refineLevel = ds->GetTypedValue(0.0f);
-  }
-  bool flatShadingEnabled = false;
-  if (auto ds = displayStyleSchema.GetFlatShadingEnabled()) {
-    flatShadingEnabled = ds->GetTypedValue(0.0f);
-  }
-
-  const HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim.dataSource);
-  const HdMeshTopologySchema topoSchema = meshSchema.GetTopology();
-
-  TfToken scheme = PxOsdOpenSubdivTokens->none;
-  if (auto ds = meshSchema.GetSubdivisionScheme()) {
-    scheme = ds->GetTypedValue(0.0f);
-  }
-  TfToken orientation = HdTokens->rightHanded;
-  if (auto ds = topoSchema.GetOrientation()) {
-    orientation = ds->GetTypedValue(0.0f);
-  }
-  VtIntArray faceVertexCounts;
-  if (auto ds = topoSchema.GetFaceVertexCounts()) {
-    faceVertexCounts = ds->GetTypedValue(0.0f);
-  }
-  VtIntArray faceVertexIndices;
-  if (auto ds = topoSchema.GetFaceVertexIndices()) {
-    faceVertexIndices = ds->GetTypedValue(0.0f);
-  }
-  VtIntArray holeIndices;
-  if (auto ds = topoSchema.GetHoleIndices()) {
-    holeIndices = ds->GetTypedValue(0.0f);
-  }
-
-  /* Use refinement only for supported subdivision meshes, so triangle indices
-   * and face-varying primvars agree about which holes to omit. */
-  const bool useSubdivision = refineLevel > 0 && (scheme == PxOsdOpenSubdivTokens->bilinear ||
-                                                  scheme == PxOsdOpenSubdivTokens->catmullClark);
-  _topology = HdMeshTopology(scheme,
-                             orientation,
-                             faceVertexCounts,
-                             faceVertexIndices,
-                             holeIndices,
-                             useSubdivision ? refineLevel : 0);
-
-  /* Geom subsets are published as child prims of the mesh in the scene index. */
-  HdGeomSubsets geomSubsetsList;
-  if (HdSceneIndexBaseRefPtr si = sceneDelegate->GetRenderIndex().GetTerminalSceneIndex()) {
-    for (const SdfPath &childPath : si->GetChildPrimPaths(GetId())) {
-      const HdSceneIndexPrim childPrim = si->GetPrim(childPath);
-      if (childPrim.primType != HdPrimTypeTokens->geomSubset) {
-        continue;
-      }
-      const HdGeomSubsetSchema subsetSchema = HdGeomSubsetSchema::GetFromParent(
-          childPrim.dataSource);
-      /* Only face subsets supported here, not point or curve subsets. */
-      if (auto typeDs = subsetSchema.GetType()) {
-        if (typeDs->GetTypedValue(0.0f) != HdGeomSubsetSchemaTokens->typeFaceSet) {
-          continue;
-        }
-      }
-      HdGeomSubset subset;
-      subset.type = HdGeomSubset::TypeFaceSet;
-      if (auto ds = subsetSchema.GetIndices()) {
-        subset.indices = ds->GetTypedValue(0.0f);
-      }
-      if (auto pathDs = HdMaterialBindingsSchema::GetFromParent(childPrim.dataSource)
-                            .GetMaterialBinding()
-                            .GetPath())
-      {
-        subset.materialId = pathDs->GetTypedValue(0.0f);
-      }
-      geomSubsetsList.push_back(subset);
-    }
-  }
-  _topology.SetGeomSubsets(geomSubsetsList);
-
   const TfToken subdivScheme = _topology.GetScheme();
   if (subdivScheme == PxOsdOpenSubdivTokens->bilinear && _topology.GetRefineLevel() > 0) {
     _geom->set_subdivision_type(Mesh::SUBDIVISION_LINEAR);
@@ -570,7 +658,7 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
     _geom->set_subdivision_type(Mesh::SUBDIVISION_NONE);
   }
 
-  const bool smooth = !flatShadingEnabled;
+  const bool smooth = !_gathered.flatShading;
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
 
   // Initialize lookup table from polygon face to material shader index
@@ -617,8 +705,7 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
   const VtIntArray vertCounts = _topology.GetFaceVertexCounts();
 
   if (!subdivision) {
-    VtVec3iArray triangles;
-    _util.ComputeTriangleIndices(&triangles, &_primitiveParams);
+    const VtVec3iArray &triangles = _gathered.triangles;
 
     _geom->resize_mesh(_topology.GetNumPoints(), triangles.size());
 
@@ -643,34 +730,7 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
     _geom->tag_smooth_modified();
   }
   else {
-    const HdSubdivisionTagsSchema subdivSchema = HdSubdivisionTagsSchema::GetFromParent(
-        prim.dataSource);
-    PxOsdSubdivTags subdivTags;
-    if (auto ds = subdivSchema.GetInterpolateBoundary()) {
-      subdivTags.SetVertexInterpolationRule(ds->GetTypedValue(0.0f));
-    }
-    if (auto ds = subdivSchema.GetFaceVaryingLinearInterpolation()) {
-      subdivTags.SetFaceVaryingInterpolationRule(ds->GetTypedValue(0.0f));
-    }
-    if (auto ds = subdivSchema.GetTriangleSubdivisionRule()) {
-      subdivTags.SetTriangleSubdivision(ds->GetTypedValue(0.0f));
-    }
-    if (auto ds = subdivSchema.GetCornerIndices()) {
-      subdivTags.SetCornerIndices(ds->GetTypedValue(0.0f));
-    }
-    if (auto ds = subdivSchema.GetCornerSharpnesses()) {
-      subdivTags.SetCornerWeights(ds->GetTypedValue(0.0f));
-    }
-    if (auto ds = subdivSchema.GetCreaseIndices()) {
-      subdivTags.SetCreaseIndices(ds->GetTypedValue(0.0f));
-    }
-    if (auto ds = subdivSchema.GetCreaseLengths()) {
-      subdivTags.SetCreaseLengths(ds->GetTypedValue(0.0f));
-    }
-    if (auto ds = subdivSchema.GetCreaseSharpnesses()) {
-      subdivTags.SetCreaseWeights(ds->GetTypedValue(0.0f));
-    }
-    _topology.SetSubdivTags(subdivTags);
+    const PxOsdSubdivTags subdivTags = _topology.GetSubdivTags();
 
     size_t numCorners = 0;
     for (const int vertCount : vertCounts) {
@@ -759,6 +819,7 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
     }
   }
 }
+
 
 void HdCyclesMesh::Finalize(PXR_NS::HdRenderParam *renderParam)
 {

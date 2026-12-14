@@ -11,6 +11,9 @@
 
 #include <pxr/imaging/hd/renderDelegate.h>
 
+#include <mutex>
+#include <set>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 struct SceneLock {
@@ -35,6 +38,21 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void DeleteNode(CCL_NS::Shader *node);
 
   void UpdateScene();
+
+  /* Deferred node removal (W6, docs/performance-plan.md): Hydra removes
+   * prims one at a time and each Finalize used to delete its nodes
+   * immediately under the scene mutex — but Scene::delete_nodes'
+   * erase_in_set is a linear scan, so a big removal is O(N^2) (86 s at
+   * 300k prims, measured 2026-10-01). Finalize parks the nodes here
+   * instead; FlushRemovedNodes() (CommitResources, scene lock already
+   * held) deletes the whole batch in one scan per vector. A session that
+   * is destroyed never flushes — the Cycles session frees the scene
+   * wholesale, so a viewport close pays nothing per prim. The flush runs
+   * at the same commit boundary the removal would have been rendered at,
+   * so no frame ever shows a prim the stage no longer has. */
+  void DeferRemove(std::set<CCL_NS::Object *> &&objects,
+                   std::set<CCL_NS::Geometry *> &&geometry);
+  void FlushRemovedNodes();
 
   double GetStageMetersPerUnit() const
   {
@@ -88,6 +106,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   CCL_NS::set<CCL_NS::Shader *> _deletedShaders;
 
   void FlushDeletedNodes();
+
+  std::mutex _removedMutex;
+  std::set<CCL_NS::Object *> _removedObjects;
+  std::set<CCL_NS::Geometry *> _removedGeometry;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

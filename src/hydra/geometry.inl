@@ -85,18 +85,23 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     return;
   }
 
-  Initialize(renderParam);
-
   Base::_UpdateInstancer(sceneDelegate, dirtyBits);
   HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), Base::GetInstancerId());
   Base::_UpdateVisibility(sceneDelegate, dirtyBits);
 
-  const SceneLock lock(renderParam);
+  /* ---- Gather (W6, docs/performance-plan.md): every scene-index read,
+   * unlocked. USD runs per-prim Sync across its worker pool; these reads
+   * used to sit under the scene mutex, serializing the whole sync —
+   * measured 16 workers with ~76-94% of each blocked on the mutex. Only
+   * the Cycles-state writes in the commit section below take the lock,
+   * so the reads (the implicit-to-mesh resolution included) parallelize.
+   * ---- */
 
   const SdfPath &id = Base::GetId();
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
 
+  const HdCyclesMaterial *material = nullptr;
   if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
     SdfPath materialId;
     /* Purpose here matches #HdCyclesDelegate::GetMaterialBindingPurpose. */
@@ -107,27 +112,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
     Base::SetMaterialId(materialId);
 
-    const auto *const material = static_cast<const HdCyclesMaterial *>(
+    material = static_cast<const HdCyclesMaterial *>(
         sceneDelegate->GetRenderIndex().GetSprim(HdPrimTypeTokens->material,
                                                  Base::GetMaterialId()));
-
-    array<Node *> usedShaders(1);
-    if (material && material->GetCyclesShader()) {
-      usedShaders[0] = material->GetCyclesShader();
-    }
-    else if constexpr (std::is_same_v<CyclesBase, Volume>) {
-      /* Volumes need a shader with a volume closure. */
-      usedShaders[0] = lock.scene->default_volume;
-    }
-    else {
-      usedShaders[0] = lock.scene->default_surface;
-    }
-
-    for (Node *shader : usedShaders) {
-      static_cast<Shader *>(shader)->tag_used(lock.scene);
-    }
-
-    _geom->set_used_shaders(usedShaders);
   }
 
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
@@ -141,13 +128,13 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
    * mask empty — every instance of the prototype hidden. */
   bool all_masked = false;
 
+  HdCyclesInstancer *instancer = nullptr;
+  VtMatrix4dArray transforms;
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
       HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
   {
-    auto *const instancer = static_cast<HdCyclesInstancer *>(
+    instancer = static_cast<HdCyclesInstancer *>(
         sceneDelegate->GetRenderIndex().GetInstancer(Base::GetInstancerId()));
-
-    VtMatrix4dArray transforms;
     if (instancer) {
       transforms = instancer->ComputeInstanceTransforms(id);
     }
@@ -169,7 +156,81 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     if (transforms.empty()) {
       transforms.push_back(GfMatrix4d(1.0));
     }
+  }
 
+  /* Per-type reads (mesh topology/points/normals/primvars, the
+   * implicit-to-mesh resolution included). */
+  Gather(sceneDelegate, *dirtyBits);
+
+  /* Atelier patch: receiver/blocker set ids from cycles:lightLinking
+   * (UsdLux light/shadow linking, resolved by the Atelier viewport into
+   * Cycles set ids — receivers with identical linking share one). The
+   * values are read here, applied under the lock below. */
+  bool have_light_linking = false;
+  int receiver_light_set = 0;
+  int blocker_shadow_set = 0;
+  {
+    const HdContainerDataSourceHandle linkingDs =
+        HdContainerDataSource::Cast(
+            prim.dataSource->Get(TfToken("cycles:lightLinking")));
+    if (linkingDs) {
+      have_light_linking = true;
+      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
+              linkingDs->Get(TfToken("receiverLightSet"))))
+      {
+        const VtValue value = ds->GetValue(0.0f);
+        if (value.IsHolding<int>()) {
+          receiver_light_set = value.UncheckedGet<int>();
+        }
+      }
+      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
+              linkingDs->Get(TfToken("blockerShadowSet"))))
+      {
+        const VtValue value = ds->GetValue(0.0f);
+        if (value.IsHolding<int>()) {
+          blocker_shadow_set = value.UncheckedGet<int>();
+        }
+      }
+    }
+  }
+
+  // Stable pass id for every instance object of this prim (see below).
+  const int passId = HdCyclesPassIdFromPath(id);
+
+  /* Node-creation inputs, precomputed unlocked: the SdfPath string build
+   * and ustring interning, plus the random-id hash, used to sit inside
+   * the scene lock (Initialize), which made node creation the sync's
+   * main serializer (W6, measured). */
+  const ustring geomName(Base::GetId().GetString());
+  const uint geomRandomId = hash_string(geomName.c_str());
+
+  /* ---- Commit: every Cycles-state write, under the scene mutex. ---- */
+
+  const SceneLock lock(renderParam);
+
+  // Create the geometry + default instance on first sync (inside the one
+  // lock acquisition this prim takes).
+  InitializeLocked(renderParam, geomName, geomRandomId);
+
+  if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
+    array<Node *> usedShaders(1);
+    if (material && material->GetCyclesShader()) {
+      usedShaders[0] = material->GetCyclesShader();
+    }
+    else {
+      usedShaders[0] = lock.scene->default_surface;
+    }
+
+    for (Node *shader : usedShaders) {
+      static_cast<Shader *>(shader)->tag_used(lock.scene);
+    }
+
+    _geom->set_used_shaders(usedShaders);
+  }
+
+  if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
+      HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
+  {
     // Make sure the first object attribute is the instanceId
     assert(_instances[0]->attributes.size() >= 1 &&
            _instances[0]->attributes.front().name() == HdAovTokens->instanceId.GetString());
@@ -253,7 +314,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       _instances.resize(newSize);
       for (size_t i = oldSize; i < newSize; ++i) {
         _instances[i] = lock.scene->create_node<Object>();
-        InitializeInstance(static_cast<int>(i));
+        InitializeInstance(static_cast<int>(i), geomRandomId);
       }
 
       // Update transforms and instance IDs of all instances
@@ -265,6 +326,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
                                                   instancer ? static_cast<float>(i) : -1.0f);
       }
+
     }
   }
 
@@ -288,56 +350,40 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   // later, each instance being its own Cycles Object with its own
   // pass_id.
   {
-    const int passId = HdCyclesPassIdFromPath(id);
     for (Object *instance : _instances) {
       instance->set_pass_id(passId);
     }
   }
 
-  /* Atelier patch: receiver/blocker set ids from cycles:lightLinking
-   * (UsdLux light/shadow linking, resolved by the Atelier viewport into
-   * Cycles set ids — receivers with identical linking share one). */
-  {
-    const HdContainerDataSourceHandle linkingDs =
-        HdContainerDataSource::Cast(
-            prim.dataSource->Get(TfToken("cycles:lightLinking")));
-    if (linkingDs) {
-      bool linking_changed = false;
-      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
-              linkingDs->Get(TfToken("receiverLightSet"))))
-      {
-        const VtValue value = ds->GetValue(0.0f);
-        if (value.IsHolding<int>()) {
-          const uint set = static_cast<uint>(value.UncheckedGet<int>());
-          for (Object *instance : _instances) {
-            if (instance->get_receiver_light_set() != set) {
-              instance->set_receiver_light_set(set);
-              linking_changed = true;
-            }
-          }
+  /* Atelier patch: receiver/blocker set ids from cycles:lightLinking —
+   * the values were gathered above; the writes and the light-manager
+   * update belong under the lock. */
+  if (have_light_linking) {
+    bool linking_changed = false;
+    {
+      const uint set = static_cast<uint>(receiver_light_set);
+      for (Object *instance : _instances) {
+        if (instance->get_receiver_light_set() != set) {
+          instance->set_receiver_light_set(set);
+          linking_changed = true;
         }
       }
-      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
-              linkingDs->Get(TfToken("blockerShadowSet"))))
-      {
-        const VtValue value = ds->GetValue(0.0f);
-        if (value.IsHolding<int>()) {
-          const uint set = static_cast<uint>(value.UncheckedGet<int>());
-          for (Object *instance : _instances) {
-            if (instance->get_blocker_shadow_set() != set) {
-              instance->set_blocker_shadow_set(set);
-              linking_changed = true;
-            }
-          }
+    }
+    {
+      const uint set = static_cast<uint>(blocker_shadow_set);
+      for (Object *instance : _instances) {
+        if (instance->get_blocker_shadow_set() != set) {
+          instance->set_blocker_shadow_set(set);
+          linking_changed = true;
         }
       }
-      if (linking_changed) {
-        /* The light tree stores receiver/blocker set memberships, so
-         * linking changes are a light-manager update; the object tags
-         * below carry the kernel object data. */
-        lock.scene->light_manager->tag_update(lock.scene,
-                                               LightManager::UPDATE_ALL);
-      }
+    }
+    if (linking_changed) {
+      /* The light tree stores receiver/blocker set memberships, so
+       * linking changes are a light-manager update; the object tags
+       * below carry the kernel object data. */
+      lock.scene->light_manager->tag_update(lock.scene,
+                                             LightManager::UPDATE_ALL);
     }
   }
 
@@ -372,6 +418,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   *dirtyBits = HdChangeTracker::Clean;
 }
 
+
 template<typename Base, typename CyclesBase>
 void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
 {
@@ -379,42 +426,54 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
     return;
   }
 
-  const SceneLock lock(renderParam);
-  const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
+  /* W6 (docs/performance-plan.md): park the nodes on the session instead
+   * of deleting them here. Hydra removes prims one at a time on one
+   * thread, and the immediate delete is a scene-lock plus a linear
+   * erase_in_set scan per prim — O(N^2) across a big removal (86 s at
+   * 300k prims). The deferred queue deletes the whole batch under one
+   * lock at the next CommitResources (the commit boundary the removal
+   * would have been rendered at), and a session being destroyed never
+   * flushes — its Cycles session frees the scene wholesale. Both sets
+   * land in the same flush, so the objects-before-geometry ordering the
+   * immediate path needed no longer applies. */
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
+  const bool keep_nodes = session->keep_nodes;
 
   if (!keep_nodes) {
-    HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
-    for (Object *instance : _instances) {
-      session->DeleteNode(instance);
+    set<Geometry *> geometry;
+    if (_geom) {
+      geometry.insert(_geom);
     }
-    session->DeleteNode(_geom);
+    session->DeferRemove(set<Object *>(_instances.begin(), _instances.end()),
+                         std::move(geometry));
   }
   _instances.clear();
   _instances.shrink_to_fit();
-
   _geom = nullptr;
 }
 
 template<typename Base, typename CyclesBase>
-void HdCyclesGeometry<Base, CyclesBase>::Initialize(HdRenderParam *renderParam)
+void HdCyclesGeometry<Base, CyclesBase>::InitializeLocked(HdRenderParam *renderParam,
+                                                           const ustring &name,
+                                                           uint randomId)
 {
   if (_geom) {
     return;
   }
 
-  const SceneLock lock(renderParam);
+  Scene *const scene = static_cast<const HdCyclesSession *>(renderParam)->session->scene.get();
 
   // Create geometry
-  _geom = lock.scene->create_node<CyclesBase>();
-  _geom->name = Base::GetId().GetString();
+  _geom = scene->create_node<CyclesBase>();
+  _geom->name = name;
 
   // Create default instance
-  _instances.push_back(lock.scene->create_node<Object>());
-  InitializeInstance(0);
+  _instances.push_back(scene->create_node<Object>());
+  InitializeInstance(0, randomId);
 }
 
 template<typename Base, typename CyclesBase>
-void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index)
+void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index, uint randomId)
 {
   Object *instance = _instances[index];
   instance->set_geometry(_geom);
@@ -423,7 +482,7 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index)
   instance->attributes.emplace_back(HdAovTokens->instanceId.GetString(), -1.0f);
 
   instance->set_color(make_float3(_displayColor[0], _displayColor[1], _displayColor[2]));
-  instance->set_random_id(hash_uint2(hash_string(_geom->name.c_str()), index));
+  instance->set_random_id(hash_uint2(randomId, index));
   instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_OBJECT_ALL : 0);
   instance->set_pass_id(Base::GetPrimId() + 1);
 }

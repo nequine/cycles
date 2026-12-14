@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "util/param.h"
 
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/imaging/hd/rprim.h>
@@ -50,6 +51,18 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
 
   PXR_NS::HdDirtyBits _PropagateDirtyBits(PXR_NS::HdDirtyBits bits) const override;
 
+  /* W6 gather/commit split (docs/performance-plan.md): USD runs per-prim
+   * Sync in parallel over its worker pool; the scene-index reads that
+   * used to run under the scene mutex run here instead (no lock), and
+   * Populate — the commit — keeps the Cycles-state writes under the
+   * mutex the Sync caller holds. Default: nothing to gather. */
+  virtual void Gather(PXR_NS::HdSceneDelegate *sceneDelegate,
+                      PXR_NS::HdDirtyBits dirtyBits)
+  {
+    (void) sceneDelegate;
+    (void) dirtyBits;
+  }
+
   virtual void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
                         PXR_NS::HdDirtyBits dirtyBits,
                         bool &rebuild) = 0;
@@ -60,9 +73,15 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
   std::vector<CCL_NS::Object *> _instances;
 
  private:
-  void Initialize(PXR_NS::HdRenderParam *renderParam);
+  /* W6: node creation runs inside the caller's scene lock (Sync's commit
+   * section) — the string interning and the id hash are gathered
+   * unlocked and passed in, so the critical section is only the node
+   * creation itself. */
+  void InitializeLocked(PXR_NS::HdRenderParam *renderParam,
+                        const ustring &name,
+                        uint randomId);
 
-  void InitializeInstance(const int index);
+  void InitializeInstance(const int index, const uint randomId);
 
   PXR_NS::GfMatrix4d _geomTransform;
   PXR_NS::GfVec3f _displayColor = PXR_NS::GfVec3f(0.8f);

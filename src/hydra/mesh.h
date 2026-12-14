@@ -25,16 +25,53 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
  private:
   PXR_NS::HdDirtyBits _PropagateDirtyBits(PXR_NS::HdDirtyBits bits) const override;
 
+  /* W6 gather/commit split (docs/performance-plan.md): USD calls per-prim
+   * Sync in parallel; the reads that used to run under the scene mutex now
+   * run in Gather (parallel), and only the Cycles-state writes run in
+   * Populate (the commit, scene mutex held by the caller). Everything
+   * Gather read is stashed in _gathered. */
+  void Gather(PXR_NS::HdSceneDelegate *sceneDelegate,
+              PXR_NS::HdDirtyBits dirtyBits);
+
   void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
                 PXR_NS::HdDirtyBits dirtyBits,
                 bool &rebuild) override;
 
-  void PopulatePoints(PXR_NS::HdSceneDelegate *sceneDelegate);
-  void PopulateNormals(PXR_NS::HdSceneDelegate *sceneDelegate);
+  void PopulatePoints();
+  void PopulateNormals();
 
-  void PopulatePrimvars(PXR_NS::HdSceneDelegate *sceneDelegate);
+  void PopulatePrimvars();
 
   void PopulateTopology(PXR_NS::HdSceneDelegate *sceneDelegate);
+
+  struct GatheredPrimvar {
+    PXR_NS::TfToken name;
+    PXR_NS::TfToken role;
+    PXR_NS::VtValue value;
+    PXR_NS::HdInterpolation interpolation;
+  };
+
+  /* Everything read from the scene index during Gather. */
+  struct Gathered {
+    bool topology = false;
+    int refineLevel = 0;
+    bool flatShading = false;
+    /* Triangulated indices for non-subdivision meshes (gather computes
+     * them from the topology; the commit writes them into the Cycles
+     * mesh). */
+    PXR_NS::VtVec3iArray triangles;
+
+    bool points = false;
+    PXR_NS::VtVec3fArray pointsData;
+
+    bool normals = false;
+    PXR_NS::HdInterpolation normalsInterpolation = PXR_NS::HdInterpolationCount;
+    PXR_NS::VtVec3fArray normalsData;
+
+    std::vector<GatheredPrimvar> primvars;
+  };
+
+  Gathered _gathered;
 
   PXR_NS::HdMeshUtil _util;
   PXR_NS::HdMeshTopology _topology;

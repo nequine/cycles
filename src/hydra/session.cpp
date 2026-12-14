@@ -95,6 +95,7 @@ HdCyclesSession::~HdCyclesSession()
   else {
     const SceneLock lock(this);
     FlushDeletedNodes();
+    FlushRemovedNodes();
   }
 }
 
@@ -130,6 +131,37 @@ void HdCyclesSession::FlushDeletedNodes()
   if (!_deletedShaders.empty()) {
     scene->delete_nodes(_deletedShaders);
     _deletedShaders.clear();
+  }
+}
+
+void HdCyclesSession::DeferRemove(std::set<Object *> &&objects,
+                                  std::set<Geometry *> &&geometry)
+{
+  std::lock_guard<std::mutex> lock(_removedMutex);
+  _removedObjects.merge(std::move(objects));
+  _removedGeometry.merge(std::move(geometry));
+}
+
+void HdCyclesSession::FlushRemovedNodes()
+{
+  std::set<Object *> objects;
+  std::set<Geometry *> geometry;
+  {
+    std::lock_guard<std::mutex> lock(_removedMutex);
+    if (_removedObjects.empty() && _removedGeometry.empty()) {
+      return;
+    }
+    objects = std::move(_removedObjects);
+    geometry = std::move(_removedGeometry);
+    _removedObjects.clear();
+    _removedGeometry.clear();
+  }
+  Scene *const scene = session->scene.get();
+  if (!objects.empty()) {
+    scene->delete_nodes(objects);
+  }
+  if (!geometry.empty()) {
+    scene->delete_nodes(geometry);
   }
 }
 

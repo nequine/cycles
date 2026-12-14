@@ -442,6 +442,11 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
 
   const SceneLock lock(_renderParam.get());
 
+  // W6: deferred node removal flushed here (session.h) — one batched
+  // delete under this lock, at the commit boundary the removal would
+  // have been rendered at anyway.
+  _renderParam->FlushRemovedNodes();
+
   _renderParam->UpdateScene();
 }
 
