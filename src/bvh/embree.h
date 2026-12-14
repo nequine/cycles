@@ -80,6 +80,9 @@ class BVHEmbree : public BVH {
   RTCDevice rtc_device;
   bool rtc_device_is_sycl;
   enum RTCBuildQuality build_quality;
+  Stats *stats_ = nullptr;
+  bool scene_is_dynamic_ = false;
+  bool blas_has_deformed_ = false;
 };
 
 CCL_NAMESPACE_END

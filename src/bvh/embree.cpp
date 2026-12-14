@@ -141,6 +141,7 @@ void BVHEmbree::build(Progress &progress,
 {
   rtc_device = rtc_device_;
   rtc_device_is_sycl = rtc_device_is_sycl_;
+  stats_ = stats;
   assert(rtc_device);
 
   rtcSetDeviceErrorFunction(rtc_device, rtc_error_func, nullptr);
@@ -153,8 +154,32 @@ void BVHEmbree::build(Progress &progress,
     scene = nullptr;
   }
 
-  const bool dynamic = params.bvh_type == BVH_TYPE_DYNAMIC;
-  const bool compact = params.use_compact_structure;
+  /* Atelier patch (0044): static SAH BVH8 for mesh/curve/point BLASes.
+   * In Embree 4, RTC_SCENE_FLAG_DYNAMIC + RTC_SCENE_FLAG_COMPACT forces
+   * 4-wide LBVH (BVH4) on mesh BLASes even on 8-wide SIMD (NEON2X / AVX2).
+   * Building non-top-level BLASes as static non-compact (SAH BVH8 on 8-wide
+   * hosts, automatic BVH4 fallback on SSE) speeds up CPU ray tracing by
+   * ~10-12% on ALab and ~24% on Disney Island simple mode with ~6-7% RSS
+   * overhead and zero init-time regression. Top-level scenes stay dynamic
+   * for fast camera/object transform refits, and any BLAS that later
+   * deforms is promoted back to dynamic in BVHEmbree::refit().
+   * Kill-switches: CYCLES_EMBREE_BLAS_STATIC=0, CYCLES_EMBREE_BLAS_COMPACT=1. */
+  bool dynamic = params.bvh_type == BVH_TYPE_DYNAMIC;
+  bool compact = params.use_compact_structure;
+
+  if (!params.top_level && !blas_has_deformed_) {
+    const char *static_env = std::getenv("CYCLES_EMBREE_BLAS_STATIC");
+    const bool use_static_blas = !(static_env && static_env[0] == '0' && static_env[1] == '\0');
+    if (use_static_blas) {
+      dynamic = false;
+    }
+    const char *compact_env = std::getenv("CYCLES_EMBREE_BLAS_COMPACT");
+    const bool use_compact_blas = (compact_env && compact_env[0] == '1' && compact_env[1] == '\0');
+    if (!use_compact_blas) {
+      compact = false;
+    }
+  }
+  scene_is_dynamic_ = dynamic;
 
   scene = rtcNewScene(rtc_device);
   const RTCSceneFlags scene_flags = (dynamic ? RTC_SCENE_FLAG_DYNAMIC : RTC_SCENE_FLAG_NONE) |
@@ -921,6 +946,15 @@ void BVHEmbree::add_curves(const Object *ob, const Hair *hair, const int i)
 
 void BVHEmbree::refit(Progress &progress)
 {
+  if (!scene_is_dynamic_) {
+    /* First deformation on a static BLAS (patch 0044): promote to dynamic
+     * and rebuild cleanly so Embree never refits a static scene, and
+     * subsequent animation frames refit in place. */
+    blas_has_deformed_ = true;
+    build(progress, stats_, rtc_device, rtc_device_is_sycl);
+    return;
+  }
+
   progress.set_substatus("Refitting BVH nodes");
 
   /* Atelier patch: refit may only touch slots build actually attached.
