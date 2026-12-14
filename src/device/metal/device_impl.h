@@ -28,6 +28,10 @@ class MetalDevice : public Device {
   id<MTLCommandQueue> mtlGeneralCommandQueue = nil;
   id<MTLCounterSampleBuffer> mtlCounterSampleBuffer = nil;
   string source[PSO_NUM];
+  /* Atelier patch 0054: cached MD5 of source[pso_type] computed in make_source
+   * so const_copy_to("data", ...) on camera moves does not re-hash ~4 MB of
+   * preprocessed MSL source twice per frame. */
+  string source_md5[PSO_NUM];
   string kernels_md5[PSO_NUM];
   string global_defines_md5[PSO_NUM];
 

@@ -6,9 +6,12 @@
 #include "hydra/render_buffer.h"
 #include "hydra/session.h"
 #include "util/half.h"
+#include "util/task.h"
 
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/gf/vec4f.h>
+
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -322,24 +325,37 @@ void HdCyclesRenderBuffer::WriteScaledPixels(const float *srcPixels,
   const float scaleY = static_cast<float>(srcDims[1])
       / static_cast<float>(dstDims[1]);
 
+  const int dstW = dstX1 - dstX0;
+
   if (_format == HdFormatInt32) {
     // ID AOVs (primId): nearest-neighbor — interpolating ids is
     // meaningless; each destination pixel takes its nearest source id.
     // The -1 matches IdConversion (the buffer stores pass_id - 1, the
     // Hydra primId convention the 1:1 path applies).
-    int *const dstPixels = static_cast<int *>(Map());
-    for (int y = dstY0; y < dstY1; ++y) {
-      const int sy = std::min(
-          srcDims[1] - 1, static_cast<int>(
-              static_cast<float>(y - dstOffset[1]) * scaleY));
-      for (int x = dstX0; x < dstX1; ++x) {
-        const int sx = std::min(
-            srcDims[0] - 1, static_cast<int>(
-                static_cast<float>(x - dstOffset[0]) * scaleX));
-        dstPixels[size_t(y) * _width + x] =
-            static_cast<int>(srcPixels[size_t(sy) * srcDims[0] + sx]) - 1;
-      }
+    std::vector<int> sxLut(dstW);
+    for (int i = 0; i < dstW; ++i) {
+      sxLut[i] = std::min(
+          srcDims[0] - 1,
+          static_cast<int>(static_cast<float>(dstX0 + i - dstOffset[0]) * scaleX));
     }
+    int *const dstPixels = static_cast<int *>(Map());
+    const size_t width = _width;
+    const int srcW = srcDims[0];
+    const int srcH = srcDims[1];
+    const int offY = dstOffset[1];
+    ccl::parallel_for(ccl::blocked_range<int>(dstY0, dstY1, 32),
+                      [&](const ccl::blocked_range<int> &r) {
+                        for (int y = r.begin(); y < r.end(); ++y) {
+                          const int sy = std::min(
+                              srcH - 1,
+                              static_cast<int>(static_cast<float>(y - offY) * scaleY));
+                          const float *const srcRow = srcPixels + size_t(sy) * srcW;
+                          int *const dstRow = dstPixels + size_t(y) * width + dstX0;
+                          for (int i = 0; i < dstW; ++i) {
+                            dstRow[i] = static_cast<int>(srcRow[sxLut[i]]) - 1;
+                          }
+                        }
+                      });
     Unmap();
     return;
   }
@@ -352,42 +368,61 @@ void HdCyclesRenderBuffer::WriteScaledPixels(const float *srcPixels,
 
   const int dstChannels = 1 + (_format - HdFormatFloat32);
   const int channels = std::min(srcChannels, dstChannels);
-  float *const dstPixels = static_cast<float *>(Map());
 
-  for (int y = dstY0; y < dstY1; ++y) {
-    const float v = (static_cast<float>(y - dstOffset[1]) + 0.5f) * scaleY
-        - 0.5f;
-    const int y0 = std::max(0, static_cast<int>(std::floor(v)));
-    const int y1 = std::min(srcDims[1] - 1, y0 + 1);
-    const float ty = std::min(1.0f, std::max(0.0f, v - static_cast<float>(y0)));
-    for (int x = dstX0; x < dstX1; ++x) {
-      const float u = (static_cast<float>(x - dstOffset[0]) + 0.5f) * scaleX
-          - 0.5f;
-      const int x0 = std::max(0, static_cast<int>(std::floor(u)));
-      const int x1 = std::min(srcDims[0] - 1, x0 + 1);
-      const float tx = std::min(1.0f, std::max(0.0f, u - static_cast<float>(x0)));
-      // At the source's right edge x1 clamps to x0 and the "next" sample is
-      // the same pixel: advancing unconditionally (patch 0010) read one row
-      // past the end of the source buffer at (srcW-1, srcH-1) - a SIGSEGV
-      // whenever the caller's pixels allocation ends page-exact (large
-      // allocations, mmap'd), and a garbage sample otherwise. The advance
-      // follows the clamp instead; when x1 == x0 the interpolation
-      // collapses to the base sample regardless of tx.
-      const int xAdvance = (x1 - x0) * srcChannels;
-      const float *srcRow0 =
-          srcPixels + (size_t(y0) * srcDims[0] + x0) * srcChannels;
-      const float *srcRow1 =
-          srcPixels + (size_t(y1) * srcDims[0] + x0) * srcChannels;
-      const float *srcNext0 = srcRow0 + xAdvance;
-      const float *srcNext1 = srcRow1 + xAdvance;
-      float *const dst = dstPixels + (size_t(y) * _width + x) * dstChannels;
-      for (int c = 0; c < channels; ++c) {
-        const float a = srcRow0[c] + (srcNext0[c] - srcRow0[c]) * tx;
-        const float b = srcRow1[c] + (srcNext1[c] - srcRow1[c]) * tx;
-        dst[c] = a + (b - a) * ty;
-      }
-    }
+  // Atelier patch 0054: precompute horizontal sample indices/weights once and
+  // parallelize row upscaling across cores (was ~8 ms single-threaded at 720p
+  // across 4 AOVs during interactive navigation).
+  struct XSample {
+    int x0Off;
+    int xAdvance;
+    float tx;
+  };
+  std::vector<XSample> xLut(dstW);
+  for (int i = 0; i < dstW; ++i) {
+    const float u = (static_cast<float>(dstX0 + i - dstOffset[0]) + 0.5f) * scaleX - 0.5f;
+    const int x0 = std::max(0, static_cast<int>(std::floor(u)));
+    const int x1 = std::min(srcDims[0] - 1, x0 + 1);
+    xLut[i] = {
+        x0 * srcChannels,
+        (x1 - x0) * srcChannels,
+        std::min(1.0f, std::max(0.0f, u - static_cast<float>(x0))),
+    };
   }
+
+  float *const dstPixels = static_cast<float *>(Map());
+  const size_t width = _width;
+  const int srcW = srcDims[0];
+  const int srcH = srcDims[1];
+  const int offY = dstOffset[1];
+  const size_t srcRowStride = size_t(srcW) * srcChannels;
+
+  ccl::parallel_for(ccl::blocked_range<int>(dstY0, dstY1, 32),
+                    [&](const ccl::blocked_range<int> &r) {
+                      for (int y = r.begin(); y < r.end(); ++y) {
+                        const float v = (static_cast<float>(y - offY) + 0.5f) * scaleY - 0.5f;
+                        const int y0 = std::max(0, static_cast<int>(std::floor(v)));
+                        const int y1 = std::min(srcH - 1, y0 + 1);
+                        const float ty = std::min(
+                            1.0f, std::max(0.0f, v - static_cast<float>(y0)));
+                        const float *const srcBase0 = srcPixels + size_t(y0) * srcRowStride;
+                        const float *const srcBase1 = srcPixels + size_t(y1) * srcRowStride;
+                        float *dst = dstPixels + (size_t(y) * width + dstX0) * dstChannels;
+                        for (int i = 0; i < dstW; ++i) {
+                          const XSample &xs = xLut[i];
+                          const float *const s0 = srcBase0 + xs.x0Off;
+                          const float *const s1 = srcBase1 + xs.x0Off;
+                          const float *const s0n = s0 + xs.xAdvance;
+                          const float *const s1n = s1 + xs.xAdvance;
+                          const float tx = xs.tx;
+                          for (int c = 0; c < channels; ++c) {
+                            const float a = s0[c] + (s0n[c] - s0[c]) * tx;
+                            const float b = s1[c] + (s1n[c] - s1[c]) * tx;
+                            dst[c] = a + (b - a) * ty;
+                          }
+                          dst += dstChannels;
+                        }
+                      }
+                    });
   Unmap();
 }
 

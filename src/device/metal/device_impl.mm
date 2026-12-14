@@ -438,6 +438,9 @@ void MetalDevice::make_source(MetalPipelineType pso_type, const uint64_t kernel_
    * be repeatedly respecialized.
    */
   global_defines_md5[pso_type] = preprocess_source(pso_type, kernel_features, &source);
+  MD5Hash source_hash;
+  source_hash.append(source);
+  source_md5[pso_type] = source_hash.get_hex();
 }
 
 bool MetalDevice::load_kernels(const uint64_t _kernel_features)
@@ -507,7 +510,7 @@ void MetalDevice::refresh_source_and_kernels_md5(MetalPipelineType pso_type)
 
   MD5Hash md5;
   md5.append(constant_values);
-  md5.append(source[pso_type]);
+  md5.append(source_md5[pso_type]);
   if (use_metalrt) {
     md5.append(string_printf("metalrt_features=%llu", kernel_features & METALRT_FEATURE_MASK));
   }
