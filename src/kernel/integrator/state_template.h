@@ -107,6 +107,9 @@ KERNEL_STRUCT_MEMBER_PACKED(isect, float, u, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(isect, float, v, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(isect, int, prim, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(isect, int, object, KERNEL_FEATURE_PATH_TRACING)
+/* Atelier packed instances (docs/cycles-instancing.md): must stay in the
+ * same position as Intersection::instance (state_util.h asserts the cast). */
+KERNEL_STRUCT_MEMBER_PACKED(isect, int, instance, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(isect, int, type, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_END(isect)
 

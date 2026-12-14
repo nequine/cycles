@@ -53,6 +53,7 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
   isect->v = 0.0f;
   isect->prim = PRIM_NONE;
   isect->object = OBJECT_NONE;
+  isect->instance = OBJECT_NONE;
 
   /* traversal loop */
   do {

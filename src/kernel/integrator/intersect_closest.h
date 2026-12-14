@@ -378,6 +378,7 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
   /* Scene Intersection. */
   Intersection isect ccl_optional_struct_init;
   isect.object = OBJECT_NONE;
+  isect.instance = OBJECT_NONE;
   isect.prim = PRIM_NONE;
   ray.self.object = last_isect_object;
   ray.self.prim = last_isect_prim;

@@ -62,6 +62,7 @@ ccl_device_inline bool motion_triangle_intersect(KernelGlobals kg,
       isect->v = v;
       isect->prim = prim;
       isect->object = object;
+      isect->instance = OBJECT_NONE;
       isect->type = PRIMITIVE_MOTION_TRIANGLE;
       return true;
     }
@@ -115,6 +116,7 @@ ccl_device_inline bool motion_triangle_intersect_local(KernelGlobals kg,
   isect->v = v;
   isect->prim = prim;
   isect->object = object;
+  isect->instance = OBJECT_NONE;
   isect->type = PRIMITIVE_MOTION_TRIANGLE;
 
   /* Record geometric normal. */

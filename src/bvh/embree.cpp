@@ -156,20 +156,28 @@ void BVHEmbree::build(Progress &progress,
   int i = 0;
   for (Object *ob : objects) {
     if (params.top_level) {
-      /* Atelier patch: an object fully hidden by per-object visibility
-       * (Object::visibility == 0, e.g. an hdCycles session-visibility
-       * toggle) must be culled at build time. rtcSetGeometryMask(0) does
-       * not cull the instance in Embree 4.4 when filter functions are
-       * enabled through the arguments (rtcSetGeometryEnableFilter-
-       * FunctionFromArguments), so rays keep hitting the object and the
-       * render silently ignores the visibility change. Skipping it here
-       * matches BVH2, which culls by object_flag at traversal time. */
+      /* Atelier patch (0011): an object fully hidden by per-object
+       * visibility (Object::visibility == 0, e.g. an hdCycles
+       * session-visibility toggle) must be culled at build time.
+       * rtcSetGeometryMask(0) does not cull the instance in Embree 4.4
+       * when filter functions are enabled through the arguments
+       * (rtcSetGeometryEnableFilterFunctionFromArguments), so rays keep
+       * hitting the object and the render silently ignores the visibility
+       * change. Skipping it here matches BVH2, which culls by object_flag
+       * at traversal time. */
       if (!ob->is_traceable() || ob->visibility_for_tracing() == 0) {
         ++i;
         continue;
       }
       if (!ob->get_geometry()->is_instanced()) {
         add_object(ob, i);
+      }
+      else if (ob->is_packed()) {
+#if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+        add_instance_array(ob, i);
+#else
+        add_instance(ob, i);
+#endif
       }
       else {
         add_instance(ob, i);
@@ -323,6 +331,62 @@ void BVHEmbree::add_instance(Object *ob, const int i)
   rtcAttachGeometryByID(scene, geom_id, i * 2);
   rtcReleaseGeometry(geom_id);
 }
+
+#if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+/* Atelier packed instances: one instance-array geometry carries all of a
+ * prototype object's N instances (docs/cycles-instancing.md). The transform
+ * buffer is allocated and owned by Embree (rtcSetNewGeometryBuffer) and
+ * filled from Object::instance_tfm: Embree keeps everything it reads alive
+ * under its deferred scene release, and the app crashing on a mid-render
+ * pipeline teardown (HdCyclesGeometry::Finalize deleting the prototype
+ * object while render workers were still inside the instance-array
+ * traversal) proved that a zero-copy shared buffer — freed with the Object
+ * — is the one thing outside that guarantee. The geometry id still
+ * occupies the prototype's i*2 slot, so kernel_embree_get_hit_object
+ * resolves the prototype object index exactly like a regular instance, and
+ * the kernel reads the hit's instPrimID for the per-instance identity. */
+void BVHEmbree::add_instance_array(Object *ob, const int i)
+{
+  BVHEmbree *instance_bvh = static_cast<BVHEmbree *>(ob->get_geometry()->bvh.get());
+  assert(instance_bvh != nullptr);
+  assert(ob->is_packed());
+
+  RTCGeometry geom_id = rtcNewGeometry(rtc_device, RTC_GEOMETRY_TYPE_INSTANCE_ARRAY);
+  rtcSetGeometryInstancedScene(geom_id, instance_bvh->scene);
+
+  /* ccl::Transform is float4 x/y/z/w with the 3x4 matrix in the first three
+   * rows — the first 48 bytes are exactly FLOAT3X4_ROW_MAJOR. */
+  const size_t num_instances = ob->instance_tfm.size();
+  void *const transforms = rtcSetNewGeometryBuffer(geom_id,
+                                                   RTC_BUFFER_TYPE_TRANSFORM,
+                                                   0,
+                                                   RTC_FORMAT_FLOAT3X4_ROW_MAJOR,
+                                                   3 * 4 * sizeof(float),
+                                                   num_instances);
+  if (transforms) {
+    char *dst = static_cast<char *>(transforms);
+    for (size_t inst = 0; inst < num_instances; inst++) {
+      memcpy(dst + inst * 3 * 4 * sizeof(float),
+             &ob->instance_tfm[inst],
+             3 * 4 * sizeof(float));
+    }
+  }
+
+#  if RTC_VERSION >= 40400
+  rtcSetGeometryUserData(geom_id,
+                         (void *)rtcGetSceneTraversable(instance_bvh->scene));
+#  else
+  rtcSetGeometryUserData(geom_id, (void *)instance_bvh->scene);
+#  endif
+
+  rtcSetGeometryMask(geom_id, ob->visibility_for_tracing());
+  rtcSetGeometryEnableFilterFunctionFromArguments(geom_id, true);
+
+  rtcCommitGeometry(geom_id);
+  rtcAttachGeometryByID(scene, geom_id, i * 2);
+  rtcReleaseGeometry(geom_id);
+}
+#endif
 
 void BVHEmbree::add_triangles(const Object *ob, const Mesh *mesh, const int i)
 {

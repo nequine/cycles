@@ -82,6 +82,21 @@ class Object : public Node {
    * in the device vectors. Gets set in device_update. */
   int index;
 
+  /* Atelier packed instances (docs/cycles-instancing.md). A non-empty
+   * instance_tfm marks a prototype object representing N instances of its
+   * geometry through a single Embree instance array: per-instance
+   * transforms live here instead of N child Objects. Prototype path:
+   * CPU/Embree, meshes, no motion blur, no emissive shaders — hdCycles
+   * gates those cases. instance_offset is assigned during device update;
+   * outside it the value is meaningless. */
+  array<Transform> instance_tfm;
+  size_t instance_offset = 0;
+
+  bool is_packed() const
+  {
+    return instance_tfm.size() != 0;
+  }
+
   Object();
   ~Object() override;
 

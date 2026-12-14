@@ -309,6 +309,7 @@ ccl_device bool integrator_init_from_bake(KernelGlobals kg,
     /* Setup and write intersection. */
     Intersection isect ccl_optional_struct_init;
     isect.object = kernel_data.bake.object_index;
+    isect.instance = OBJECT_NONE;
     isect.prim = prim;
     isect.u = u;
     isect.v = v;

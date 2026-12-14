@@ -50,6 +50,7 @@ ccl_device int shadow_linking_pick_mesh_intersection(KernelGlobals kg,
   for (int i = 0; i < SHADOW_LINK_MAX_INTERSECTION_COUNT; i++) {
     Intersection current_isect ccl_optional_struct_init;
     current_isect.object = OBJECT_NONE;
+    current_isect.instance = OBJECT_NONE;
     current_isect.prim = PRIM_NONE;
 
     const bool hit = scene_intersect(kg, ray, visibility, &current_isect);

@@ -55,7 +55,11 @@ using numhit_t = uint32_t;
                       RTC_FEATURE_FLAG_MOTION_BLUR | RTC_FEATURE_FLAG_ROUND_CATMULL_ROM_CURVE | \
                       RTC_FEATURE_FLAG_FLAT_CATMULL_ROM_CURVE | \
                       RTC_FEATURE_FLAG_ROUND_LINEAR_CURVE | \
+<<<<<<< HEAD
                       RTC_FEATURE_FLAG_USER_GEOMETRY_CALLBACK_IN_ARGUMENTS)
+=======
+                      RTC_FEATURE_FLAG_INSTANCE_ARRAY)
+>>>>>>> 29a5a45c7 (Atelier: 0012-cycles-packed-instance-arrays)
 #endif
 
 #define EMBREE_IS_HAIR(x) (x & 1)
@@ -130,6 +134,20 @@ ccl_device_inline int kernel_embree_get_hit_object(const RTCHit *hit)
   return (hit->instID[0] != RTC_INVALID_GEOMETRY_ID ? hit->instID[0] : hit->geomID) / 2;
 }
 
+/* Atelier packed instances: for a hit inside an Embree instance array,
+ * instPrimID holds the index of the hit instance within the prototype's
+ * packed array (docs/cycles-instancing.md). Regular instances carry
+ * RTC_INVALID_GEOMETRY_ID there. */
+ccl_device_inline int kernel_embree_get_hit_instance(const RTCHit *hit)
+{
+#if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+  return (hit->instPrimID[0] != RTC_INVALID_GEOMETRY_ID) ? (int)hit->instPrimID[0] :
+                                                           OBJECT_NONE;
+#else
+  return OBJECT_NONE;
+#endif
+}
+
 ccl_device_inline bool kernel_embree_is_self_intersection(const KernelGlobals kg,
                                                           const RTCHit *hit,
                                                           const Ray *ray)
@@ -164,6 +182,13 @@ ccl_device_inline void kernel_embree_convert_hit(KernelGlobals kg,
   isect->t = ray->tfar;
   isect->prim = hit->primID + prim_offset;
   isect->object = object;
+  /* Only packed prototypes (ingested as instance arrays) carry a
+   * meaningful instPrimID; regular instances and direct geometry leave it
+   * unspecified (docs/cycles-instancing.md). */
+  isect->instance = (kernel_data_fetch(object_flag, isect->object) &
+                     SD_OBJECT_PACKED_INSTANCES) ?
+                        kernel_embree_get_hit_instance(hit) :
+                        OBJECT_NONE;
 
   const bool is_hair = hit->geomID & 1;
   if (is_hair) {
@@ -190,6 +215,9 @@ ccl_device_inline void kernel_embree_convert_sss_hit(
   isect->t = ray->tfar;
   isect->prim = hit->primID + prim_offset;
   isect->object = object;
+  /* Local (subsurface) hits are resolved within one object's own geometry;
+   * packed-instance semantics do not apply. */
+  isect->instance = OBJECT_NONE;
   isect->type = kernel_data_fetch(objects, object).primitive_type;
 }
 

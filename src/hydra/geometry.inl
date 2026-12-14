@@ -11,9 +11,12 @@
 #include "scene/geometry.h"
 #include "scene/object.h"
 #include "scene/scene.h"
+#include "scene/shader.h"
 #include "scene/volume.h"
+#include "session/session.h"
 #include "util/hash.h"
 
+#include <pxr/base/tf/getenv.h>
 #include <type_traits>
 
 #include <pxr/imaging/hd/materialBindingSchema.h>
@@ -25,6 +28,18 @@
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 extern Transform convert_transform(const GfMatrix4d &matrix);
+
+/* Atelier packed instances (docs/cycles-instancing.md): the env kill-switch
+ * HD_CYCLES_PACK_INSTANCES=0 restores the per-object instance path for
+ * A/B comparison. */
+inline bool instance_packing_enabled()
+{
+  static const bool enabled = []() {
+    const std::string env = TfGetenv("HD_CYCLES_PACK_INSTANCES", "1");
+    return !(env == "0" || env == "false");
+  }();
+  return enabled;
+}
 
 template<typename Base, typename CyclesBase>
 HdCyclesGeometry<Base, CyclesBase>::HdCyclesGeometry(const SdfPath &rprimId)
@@ -133,27 +148,85 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       transforms.push_back(GfMatrix4d(1.0));
     }
 
-    const size_t oldSize = _instances.size();
-    const size_t newSize = transforms.size();
-
-    // Resize instance list
-    for (size_t i = newSize; i < oldSize; ++i) {
-      static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
+    // Atelier packed instances (docs/cycles-instancing.md): when enabled and
+    // the session runs CPU/Embree, the prim's instances live as a transform
+    // array on the prototype object and are ingested by Cycles as one Embree
+    // instance array — instead of one ccl::Object (scene-graph node, device
+    // record, attr map entry) per instance, which does not scale to the
+    // millions-of-instances scenes a PointInstancer carries. Gates fall
+    // back to per-object instances: non-mesh geometry, motion blur, emissive
+    // shaders (lights would collapse to one prototype light), and the env
+    // kill-switch HD_CYCLES_PACK_INSTANCES=0.
+    bool pack = (transforms.size() > 1) && instance_packing_enabled();
+#if defined(WITH_EMBREE)
+    // Only the Embree CPU backend understands packed instances; other
+    // devices and BVH2 keep the per-object path (docs/cycles-instancing.md).
+    if (pack) {
+      const HdCyclesSession *session =
+          static_cast<HdCyclesSession *>(renderParam);
+      pack = (session->session->device->info.type == DEVICE_CPU) &&
+             lock.scene->need_motion() == Scene::MOTION_NONE;
     }
-    _instances.resize(newSize);
-    for (size_t i = oldSize; i < newSize; ++i) {
-      _instances[i] = lock.scene->create_node<Object>();
-      InitializeInstance(static_cast<int>(i));
+#else
+    pack = false;
+#endif
+    if (pack) {
+      for (const Node *shaderNode : _geom->get_used_shaders()) {
+        if (static_cast<const Shader *>(shaderNode)->emission_sampling !=
+            EMISSION_SAMPLING_NONE)
+        {
+          pack = false;
+          break;
+        }
+      }
     }
+    if (pack && _geom->geometry_type != Geometry::MESH) {
+      pack = false;
+    }
+    if (pack) {
+      Object *prototype = _instances[0];
+      // Shrink back to the prototype object and drop any per-object
+      // instances from the unpacked path.
+      for (size_t i = 1; i < _instances.size(); ++i) {
+        static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
+      }
+      _instances.resize(1);
 
-    // Update transforms and instance IDs of all instances
-    for (size_t i = 0; i < transforms.size(); ++i) {
-      Object *const instance = _instances[i];
-      instance->set_tfm(convert_transform(_geomTransform * transforms[i]));
+      prototype->instance_tfm.resize(transforms.size());
+      for (size_t i = 0; i < transforms.size(); ++i) {
+        prototype->instance_tfm[i] = convert_transform(_geomTransform * transforms[i]);
+      }
+      // The prototype's own transform no longer places anything; per-hit
+      // transforms come from the packed array.
+      prototype->set_tfm(transform_identity());
+      // instance_tfm is a plain member, invisible to the socket-based
+      // modified tracking — tag explicitly so the object manager and the
+      // BVH rebuild see the change.
+      prototype->tag_modified();
+    }
+    else {
+      const size_t oldSize = _instances.size();
+      const size_t newSize = transforms.size();
 
-      // The first object attribute is the instanceId, see InitializeInstance()
-      instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
-                                                instancer ? static_cast<float>(i) : -1.0f);
+      // Resize instance list
+      for (size_t i = newSize; i < oldSize; ++i) {
+        static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
+      }
+      _instances.resize(newSize);
+      for (size_t i = oldSize; i < newSize; ++i) {
+        _instances[i] = lock.scene->create_node<Object>();
+        InitializeInstance(static_cast<int>(i));
+      }
+
+      // Update transforms and instance IDs of all instances
+      for (size_t i = 0; i < transforms.size(); ++i) {
+        Object *const instance = _instances[i];
+        instance->set_tfm(convert_transform(_geomTransform * transforms[i]));
+
+        // The first object attribute is the instanceId, see InitializeInstance()
+        instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
+                                                  instancer ? static_cast<float>(i) : -1.0f);
+      }
     }
   }
 

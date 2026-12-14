@@ -834,6 +834,7 @@ ccl_device_forceinline bool curve_intersect(KernelGlobals kg,
       if (ribbon_intersect(ray_P, ray_D, tmin, tmax, subdivisions, curve, isect)) {
         isect->prim = prim;
         isect->object = object;
+        isect->instance = OBJECT_NONE;
         isect->type = type;
         return true;
       }
@@ -843,6 +844,7 @@ ccl_device_forceinline bool curve_intersect(KernelGlobals kg,
       if (curve_intersect_recursive(ray_P, ray_D, tmin, tmax, curve, isect)) {
         isect->prim = prim;
         isect->object = object;
+        isect->instance = OBJECT_NONE;
         isect->type = type;
         return true;
       }
@@ -852,6 +854,7 @@ ccl_device_forceinline bool curve_intersect(KernelGlobals kg,
       if (linear_curve_intersect(ray_P, ray_D, tmin, tmax, curve, isect)) {
         isect->prim = prim;
         isect->object = object;
+        isect->instance = OBJECT_NONE;
         isect->type = type;
         return true;
       }

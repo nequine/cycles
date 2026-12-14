@@ -120,7 +120,6 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
   integrator_state_read_shadow_ray_self(state, &ray);
 
   Intersection isect = {};
-
 #ifdef __SHADOW_LINKING__
   const bool is_shadow_linking = INTEGRATOR_STATE(state, shadow_path, flag) &
                                  PATH_RAY_SHADOW_FOR_LIGHT_LINKING;
@@ -137,6 +136,7 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
      * have to recover the triangle UV from the ray, since the shadow state
      * isect is used by shadow ray intersection and we want to save memory. */
     isect.object = ray.self.light_object;
+    isect.instance = OBJECT_NONE;
     isect.prim = ray.self.light_prim;
     isect.type = kernel_data_fetch(objects, isect.object).primitive_type;
     isect.t = ray.tmax;

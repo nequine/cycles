@@ -50,6 +50,7 @@ ccl_device_inline bool triangle_intersect(KernelGlobals kg,
 #endif
     {
       isect->object = object;
+      isect->instance = OBJECT_NONE;
       isect->prim = prim;
       isect->type = PRIMITIVE_TRIANGLE;
       isect->u = u;
@@ -106,6 +107,7 @@ ccl_device_inline bool triangle_intersect_local(KernelGlobals kg,
   ccl_private Intersection *isect = &local_isect->hits[hit_index];
   isect->prim = prim;
   isect->object = object;
+  isect->instance = OBJECT_NONE;
   isect->type = PRIMITIVE_TRIANGLE;
   isect->u = u;
   isect->v = v;

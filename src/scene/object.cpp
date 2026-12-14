@@ -63,6 +63,10 @@ struct UpdateObjectTransformState {
   bool have_points;
   bool have_volumes;
 
+  /* Atelier packed instances: whether any object carried per-instance
+   * transforms this update (docs/cycles-instancing.md). */
+  bool have_packed_instances;
+
   /* ** Scheduling queue. ** */
   Scene *scene;
 
@@ -193,6 +197,17 @@ void Object::compute_bounds(bool motion_blur)
     }
     else {
       bounds = mbounds.transformed(&tfm);
+    }
+  }
+
+  /* Atelier packed instances: the prototype object stands for N instances;
+   * its bounds must cover all of them (the light tree and camera culling
+   * rely on object bounds). Embree derives its own per-instance bounds from
+   * the shared transform buffer, so this is only for the Cycles side. */
+  if (is_packed()) {
+    bounds = BoundBox::empty;
+    for (const Transform &itfm : instance_tfm) {
+      bounds.grow(mbounds.transformed(&itfm));
     }
   }
 }
@@ -406,6 +421,12 @@ bool Object::usable_as_light() const
   if (!geom->is_mesh() && !geom->is_volume()) {
     return false;
   }
+  /* Atelier packed instances: a packed prototype object stands for N
+   * instances; treating it as one light would be wrong, and hdCycles
+   * never packs emissive geometry (docs/cycles-instancing.md). */
+  if (is_packed()) {
+    return false;
+  }
   /* Skip non-traceable objects. */
   if (!is_traceable()) {
     return false;
@@ -585,6 +606,10 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
 
   kobject.tfm = tfm;
   kobject.itfm = itfm;
+  /* Atelier packed instances: per-instance transform arrays offset
+   * (docs/cycles-instancing.md). The object-level tfm above is the
+   * prototype's identity transform. */
+  kobject.instance_offset = (uint)ob->instance_offset;
   kobject.color[0] = color.x;
   kobject.color[1] = color.y;
   kobject.color[2] = color.z;
@@ -752,6 +777,10 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   if (ob->use_holdout) {
     flag |= SD_OBJECT_HOLDOUT_MASK;
   }
+  /* Atelier packed instances (docs/cycles-instancing.md). */
+  if (ob->is_packed()) {
+    flag |= SD_OBJECT_PACKED_INSTANCES;
+  }
   state->object_flag[ob->index] = flag;
 
   /* Have curves. */
@@ -863,6 +892,31 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
     numparticles += psys->particles.size();
   }
 
+  /* Atelier packed instances: assign per-object offsets into the flat
+   * per-instance transform arrays and fill them (docs/cycles-instancing.md).
+   * Prototype objects carry all of their instances' transforms in
+   * ob->instance_tfm; the device arrays are indexed by
+   * KernelObject::instance_offset + instance id. */
+  {
+    size_t num_instances = 0;
+    for (Object *ob : scene->objects) {
+      ob->instance_offset = num_instances;
+      num_instances += ob->instance_tfm.size();
+    }
+    if (num_instances > 0) {
+      Transform *instance_tfm_data = dscene->instance_tfm.alloc(num_instances);
+      Transform *instance_itfm_data = dscene->instance_itfm.alloc(num_instances);
+      for (Object *ob : scene->objects) {
+        for (size_t i = 0; i < ob->instance_tfm.size(); i++) {
+          instance_tfm_data[ob->instance_offset + i] = ob->instance_tfm[i];
+          instance_itfm_data[ob->instance_offset + i] =
+              transform_inverse(ob->instance_tfm[i]);
+        }
+      }
+    }
+    state.have_packed_instances = (num_instances > 0);
+  }
+
   /* as all the arrays are the same size, checking only dscene.objects is sufficient */
   const bool update_all = dscene->objects.need_realloc();
 
@@ -882,6 +936,10 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
   }
 
   dscene->objects.copy_to_device_if_modified();
+  if (state.have_packed_instances) {
+    dscene->instance_tfm.copy_to_device();
+    dscene->instance_itfm.copy_to_device();
+  }
   if (state.need_motion == Scene::MOTION_PASS ||
       state.need_motion == Scene::MOTION_PASS_INTERACTIVE)
   {
@@ -1260,6 +1318,8 @@ void ObjectManager::device_free(Device * /*unused*/, DeviceScene *dscene, bool f
   dscene->object_motion.free_if_need_realloc(force_free);
   dscene->object_flag.free_if_need_realloc(force_free);
   dscene->object_prim_offset.free_if_need_realloc(force_free);
+  dscene->instance_tfm.free_if_need_realloc(force_free);
+  dscene->instance_itfm.free_if_need_realloc(force_free);
 }
 
 void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, Progress &progress)
@@ -1302,6 +1362,12 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
     Geometry *geom = object->geometry;
     bool apply = (geometry_users[geom] == 1) && !geom->has_surface_bssrdf &&
                  !geom->has_true_displacement();
+
+    /* Atelier packed instances: the prototype object's per-instance
+     * transforms are applied at ray time by the Embree instance array, so
+     * the geometry must stay in local space (transform_applied stays
+     * false, keeping is_instanced() true — docs/cycles-instancing.md). */
+    apply = apply && !object->is_packed();
 
     if (geom->is_mesh()) {
       Mesh *mesh = static_cast<Mesh *>(geom);

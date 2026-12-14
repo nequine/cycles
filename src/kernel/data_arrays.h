@@ -27,6 +27,9 @@ KERNEL_DATA_ARRAY(Transform, object_motion_pass)
 KERNEL_DATA_ARRAY(DecomposedTransform, object_motion)
 KERNEL_DATA_ARRAY(uint, object_flag)
 KERNEL_DATA_ARRAY(uint, object_prim_offset)
+/* Atelier packed instances (docs/cycles-instancing.md). */
+KERNEL_DATA_ARRAY(Transform, instance_tfm)
+KERNEL_DATA_ARRAY(Transform, instance_itfm)
 
 /* cameras */
 KERNEL_DATA_ARRAY(DecomposedTransform, camera_motion)

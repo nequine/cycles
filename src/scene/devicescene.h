@@ -44,6 +44,11 @@ class DeviceScene {
   device_vector<DecomposedTransform> object_motion;
   device_vector<uint> object_flag;
   device_vector<uint> object_prim_offset;
+  /* Atelier packed instances: per-instance transforms of prototype objects
+   * (docs/cycles-instancing.md), indexed by KernelObject::instance_offset
+   * plus the hit's instance id. */
+  device_vector<Transform> instance_tfm;
+  device_vector<Transform> instance_itfm;
 
   /* cameras */
   device_vector<DecomposedTransform> camera_motion;

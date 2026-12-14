@@ -162,6 +162,8 @@ ccl_device_forceinline void integrator_state_write_isect(
                 "Generated packed_isect struct is misaligned with Intersection struct");
   static_assert(offsetof(packed_isect, object) == offsetof(Intersection, object),
                 "Generated packed_isect struct is misaligned with Intersection struct");
+  static_assert(offsetof(packed_isect, instance) == offsetof(Intersection, instance),
+                "Generated packed_isect struct is misaligned with Intersection struct");
   static_assert(offsetof(packed_isect, prim) == offsetof(Intersection, prim),
                 "Generated packed_isect struct is misaligned with Intersection struct");
   static_assert(offsetof(packed_isect, type) == offsetof(Intersection, type),
@@ -171,6 +173,7 @@ ccl_device_forceinline void integrator_state_write_isect(
   INTEGRATOR_STATE_WRITE(state, isect, u) = isect->u;
   INTEGRATOR_STATE_WRITE(state, isect, v) = isect->v;
   INTEGRATOR_STATE_WRITE(state, isect, object) = isect->object;
+  INTEGRATOR_STATE_WRITE(state, isect, instance) = isect->instance;
   INTEGRATOR_STATE_WRITE(state, isect, prim) = isect->prim;
   INTEGRATOR_STATE_WRITE(state, isect, type) = isect->type;
 #endif
@@ -184,6 +187,7 @@ ccl_device_forceinline void integrator_state_read_isect(
 #else
   isect->prim = INTEGRATOR_STATE(state, isect, prim);
   isect->object = INTEGRATOR_STATE(state, isect, object);
+  isect->instance = INTEGRATOR_STATE(state, isect, instance);
   isect->type = INTEGRATOR_STATE(state, isect, type);
   isect->u = INTEGRATOR_STATE(state, isect, u);
   isect->v = INTEGRATOR_STATE(state, isect, v);
@@ -290,6 +294,7 @@ ccl_device_forceinline void integrator_state_write_shadow_isect(
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, u) = isect->u;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, v) = isect->v;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, object) = isect->object;
+  INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, instance) = isect->instance;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, prim) = isect->prim;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, type) = isect->type;
 }
@@ -301,6 +306,7 @@ ccl_device_forceinline void integrator_state_read_shadow_isect(
 {
   isect->prim = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, prim);
   isect->object = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, object);
+  isect->instance = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, instance);
   isect->type = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, type);
   isect->u = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, u);
   isect->v = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, v);

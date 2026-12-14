@@ -40,6 +40,25 @@ ccl_device_inline Transform object_fetch_transform(KernelGlobals kg,
   return kernel_data_fetch(objects, object).tfm;
 }
 
+/* Atelier packed instances (docs/cycles-instancing.md): shading on a hit
+ * from a packed prototype object must use the hit instance's transform,
+ * fetched from the flat per-instance arrays. Non-packed hits carry
+ * OBJECT_NONE in sd->instance and take the regular per-object path. */
+ccl_device_inline Transform object_fetch_transform_sd(KernelGlobals kg,
+                                                     const ccl_private ShaderData *sd,
+                                                     enum ObjectTransform type)
+{
+  if (sd->instance != OBJECT_NONE) {
+    const uint offset = kernel_data_fetch(objects, sd->object).instance_offset +
+                        (uint)sd->instance;
+    if (type == OBJECT_INVERSE_TRANSFORM) {
+      return kernel_data_fetch(instance_itfm, offset);
+    }
+    return kernel_data_fetch(instance_tfm, offset);
+  }
+  return object_fetch_transform(kg, sd->object, type);
+}
+
 /* Object to world space transformation for motion vectors */
 
 ccl_device_inline Transform object_fetch_motion_pass_transform(KernelGlobals kg,
@@ -104,9 +123,9 @@ ccl_device_inline Transform object_get_transform(KernelGlobals kg,
 #ifdef __OBJECT_MOTION__
   return (sd->object_flag & SD_OBJECT_MOTION) ?
              sd->ob_tfm_motion :
-             object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+             object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
 #else
-  return object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+  return object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
 #endif
 }
 
@@ -116,9 +135,9 @@ ccl_device_inline Transform object_get_inverse_transform(KernelGlobals kg,
 #ifdef __OBJECT_MOTION__
   return (sd->object_flag & SD_OBJECT_MOTION) ?
              sd->ob_itfm_motion :
-             object_fetch_transform(kg, sd->object, OBJECT_INVERSE_TRANSFORM);
+             object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
 #else
-  return object_fetch_transform(kg, sd->object, OBJECT_INVERSE_TRANSFORM);
+  return object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
 #endif
 }
 
@@ -142,7 +161,7 @@ ccl_device_inline void object_position_transform(KernelGlobals kg,
   }
 #endif
 
-  const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+  const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
   *P = transform_point(&tfm, *P);
 }
 
@@ -160,7 +179,7 @@ ccl_device_inline void object_inverse_position_transform(KernelGlobals kg,
   }
 #endif
 
-  const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_INVERSE_TRANSFORM);
+  const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
   *P = transform_point(&tfm, *P);
 }
 
@@ -191,7 +210,7 @@ ccl_device_inline void object_inverse_normal_transform(KernelGlobals kg,
 #endif
 
   if (sd->object != OBJECT_NONE) {
-    const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+    const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
     *N = safe_normalize(transform_direction_transposed(&tfm, *N));
   }
 }
@@ -210,7 +229,7 @@ ccl_device_inline void object_normal_transform(KernelGlobals kg,
 #endif
 
   if (sd->object != OBJECT_NONE) {
-    const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_INVERSE_TRANSFORM);
+    const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
     *N = normalize(transform_direction_transposed(&tfm, *N));
   }
 }
@@ -233,7 +252,7 @@ ccl_device_inline void object_dir_transform(KernelGlobals kg,
   }
 #endif
 
-  const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+  const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
   *D = transform_direction(&tfm, *D);
 }
 
@@ -250,7 +269,7 @@ ccl_device_inline void object_inverse_dir_transform(KernelGlobals kg,
   }
 #endif
 
-  const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_INVERSE_TRANSFORM);
+  const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
   *D = transform_direction(&tfm, *D);
 }
 
@@ -268,7 +287,7 @@ ccl_device_inline float3 object_location(KernelGlobals kg, const ccl_private Sha
   }
 #endif
 
-  const Transform tfm = object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+  const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
   return make_float3(tfm.x.w, tfm.y.w, tfm.z.w);
 }
 

@@ -60,6 +60,7 @@ ccl_device_inline
   sd->ray_length = isect->t;
   sd->type = isect->type;
   sd->object = isect->object;
+  sd->instance = isect->instance;
   sd->object_flag = kernel_data_fetch(object_flag, sd->object);
   sd->prim = isect->prim;
   sd->runtime_flag = 0;
@@ -170,6 +171,7 @@ ccl_device_inline void shader_setup_from_sample(KernelGlobals kg,
 
   /* primitive */
   sd->object = object;
+  sd->instance = OBJECT_NONE;
   /* Currently no access to bvh prim index for strand sd->prim. */
   sd->prim = prim;
   sd->u = u;
@@ -328,6 +330,7 @@ ccl_device void shader_setup_from_curve(KernelGlobals kg,
 
   /* Object */
   sd->object = object;
+  sd->instance = OBJECT_NONE;
   sd->object_flag = kernel_data_fetch(object_flag, sd->object);
 #  ifdef __OBJECT_MOTION__
   shader_setup_object_transforms(kg, sd, sd->time);
@@ -410,6 +413,7 @@ ccl_device_inline void shader_setup_from_background(KernelGlobals kg,
   sd->ray_length = FLT_MAX;
 
   sd->object = OBJECT_NONE;
+  sd->instance = OBJECT_NONE;
   sd->prim = PRIM_NONE;
   sd->type = PRIMITIVE_NONE;
   sd->u = 0.0f;
@@ -453,6 +457,7 @@ ccl_device_inline void shader_setup_from_volume(ccl_private ShaderData *ccl_rest
 
   /* TODO: fill relevant fields for texture coordinates. */
   sd->object = object;
+  sd->instance = OBJECT_NONE;
   sd->prim = PRIM_NONE;
   sd->type = PRIMITIVE_VOLUME;
 

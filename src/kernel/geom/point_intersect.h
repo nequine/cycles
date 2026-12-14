@@ -86,6 +86,7 @@ ccl_device_forceinline bool point_intersect(KernelGlobals kg,
 
   isect->prim = prim;
   isect->object = object;
+  isect->instance = OBJECT_NONE;
   isect->type = type;
   isect->u = 0.0f;
   isect->v = 0.0f;

@@ -640,6 +640,10 @@ struct Intersection {
   float t, u, v;
   int prim;
   int object;
+  /* Atelier packed instances: index of the hit instance within a packed
+   * prototype object (docs/cycles-instancing.md); OBJECT_NONE for regular
+   * hits. Produced by the Embree instance-array path. */
+  int instance;
   int type;
 };
 
@@ -1047,6 +1051,11 @@ enum ShaderDataObjectFlag : uint {
   SD_OBJECT_HAS_VOLUME_MOTION = (1u << 11),
   /* Geometry has per-corner normals instead of per-vertex. */
   SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12),
+  /* Atelier packed instances: the object is a prototype whose instances
+   * ride the per-instance transform arrays (docs/cycles-instancing.md).
+   * Only hits against such objects honor the Embree instance-array
+   * instPrimID as a per-instance identity. */
+  SD_OBJECT_PACKED_INSTANCES = (1u << 13),
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1093,6 +1102,9 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
   float v;
   /* object id if there is one, ~0 otherwise */
   int object;
+  /* Atelier packed instances: index of the hit instance within a packed
+   * prototype object (docs/cycles-instancing.md); OBJECT_NONE otherwise. */
+  int instance;
 
   /* motion blur sample time */
   float time;
@@ -1476,6 +1488,13 @@ struct KernelObject {
 
   uint attribute_map_offset;
   uint motion_offset;
+
+  /* Atelier packed instances: offset of this prototype object's per-instance
+   * transforms in the instance_tfm / instance_itfm arrays
+   * (docs/cycles-instancing.md). Only read when the shading hit carries an
+   * instance id (sd->instance >= 0), which only the Embree instance-array
+   * path produces. */
+  uint instance_offset;
 
   /* Cached offset into attribute arrays, as these are accessed often. */
   int position_offset;

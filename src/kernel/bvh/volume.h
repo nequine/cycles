@@ -56,6 +56,7 @@ ccl_device_inline
   isect->v = 0.0f;
   isect->prim = PRIM_NONE;
   isect->object = OBJECT_NONE;
+  isect->instance = OBJECT_NONE;
 
   /* traversal loop */
   do {
