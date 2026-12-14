@@ -469,6 +469,15 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
             (_geom->subd_num_corners_is_modified()) || (_geom->subd_shader_is_modified()) ||
             (_geom->subd_smooth_is_modified()) || (_geom->subd_ptex_offset_is_modified()) ||
             (_geom->subd_face_corners_is_modified());
+
+  /* Release transient gather buffers once committed to Cycles' Mesh so
+   * large stages do not retain duplicate triangulated index arrays and
+   * primvar VtValues across all HdCyclesMesh instances. */
+  _gathered.triangles = VtVec3iArray();
+  _gathered.pointsData = VtVec3fArray();
+  _gathered.normalsData = VtVec3fArray();
+  _gathered.primvars.clear();
+  _gathered.primvars.shrink_to_fit();
 }
 
 void HdCyclesMesh::PopulatePoints()

@@ -113,6 +113,7 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
     }
   }
 
+  _renderParam->IncrementTileWriteSerial();
   return true;
 }
 

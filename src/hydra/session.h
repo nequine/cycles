@@ -11,6 +11,7 @@
 
 #include <pxr/imaging/hd/renderDelegate.h>
 
+#include <atomic>
 #include <mutex>
 #include <set>
 
@@ -53,6 +54,27 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void DeferRemove(std::set<CCL_NS::Object *> &&objects,
                    std::set<CCL_NS::Geometry *> &&geometry);
   void FlushRemovedNodes();
+  bool HasPendingRemovedNodes() const;
+
+  void MarkLightsDirty()
+  {
+    _lightsDirty.store(true, std::memory_order_release);
+  }
+
+  bool AreLightsDirty() const
+  {
+    return _lightsDirty.load(std::memory_order_acquire);
+  }
+
+  void IncrementTileWriteSerial()
+  {
+    _tileWriteSerial.fetch_add(1, std::memory_order_release);
+  }
+
+  int GetTileWriteSerial() const
+  {
+    return _tileWriteSerial.load(std::memory_order_acquire);
+  }
 
   double GetStageMetersPerUnit() const
   {
@@ -115,9 +137,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   void FlushDeletedNodes();
 
-  std::mutex _removedMutex;
+  mutable std::mutex _removedMutex;
   std::set<CCL_NS::Object *> _removedObjects;
   std::set<CCL_NS::Geometry *> _removedGeometry;
+  std::atomic<bool> _lightsDirty{true};
+  std::atomic<int> _tileWriteSerial{0};
 
   /* Guards _aovBindings and _displayAovBinding, which the render thread
    * reads (output driver tile writes, display driver) and the main

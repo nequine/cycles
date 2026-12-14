@@ -462,6 +462,10 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
 {
   TF_UNUSED(tracker);
 
+  if (!_renderParam->HasPendingRemovedNodes() && !_renderParam->AreLightsDirty()) {
+    return;
+  }
+
   const SceneLock lock(_renderParam.get());
 
   // W6: deferred node removal flushed here (session.h) — one batched
@@ -517,6 +521,7 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"totalMemory", VtValue(stats.mem_used)},
           {"atelierCameraOnlyResets", VtValue(static_cast<int>(cameraOnlyResets))},
           {"atelierFullResets", VtValue(static_cast<int>(fullResets))},
+          {"atelierTileWrites", VtValue(_renderParam->GetTileWriteSerial())},
           {"renderProgressAnnotation", VtValue(status)}};
 }
 

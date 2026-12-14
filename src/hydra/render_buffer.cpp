@@ -36,9 +36,10 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
     return false;
   }
 
-  const size_t oldSize = _dataSize;
-  const size_t newSize = dimensions[0] * dimensions[1] * HdDataSizeOfFormat(format);
-  if (oldSize == newSize) {
+  const unsigned int newWidth = dimensions[0];
+  const unsigned int newHeight = dimensions[1];
+  const size_t newSize = size_t(newWidth) * newHeight * HdDataSizeOfFormat(format);
+  if (_width == newWidth && _height == newHeight && _format == format && _dataSize == newSize) {
     return true;
   }
 
@@ -47,10 +48,11 @@ bool HdCyclesRenderBuffer::Allocate(const GfVec3i &dimensions,
     return false;
   }
 
-  _width = dimensions[0];
-  _height = dimensions[1];
+  _width = newWidth;
+  _height = newHeight;
   _format = format;
   _dataSize = newSize;
+  _data.assign(_dataSize, 0);
   _resourceUsed = false;
 
   return true;

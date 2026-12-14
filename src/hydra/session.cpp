@@ -165,8 +165,15 @@ void HdCyclesSession::FlushRemovedNodes()
   }
 }
 
+bool HdCyclesSession::HasPendingRemovedNodes() const
+{
+  std::lock_guard<std::mutex> lock(_removedMutex);
+  return !_removedObjects.empty() || !_removedGeometry.empty();
+}
+
 void HdCyclesSession::UpdateScene()
 {
+  _lightsDirty.store(false, std::memory_order_release);
   Scene *const scene = session->scene.get();
 
   FlushDeletedNodes();

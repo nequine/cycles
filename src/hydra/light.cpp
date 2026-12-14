@@ -269,6 +269,7 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
   if (_light->is_modified()) {
     _light->tag_update(lock.scene);
   }
+  static_cast<HdCyclesSession *>(renderParam)->MarkLightsDirty();
 
   *dirtyBits = DirtyBits::Clean;
 }
@@ -832,6 +833,7 @@ void HdCyclesLight::Finalize(HdRenderParam *renderParam)
     session->DeleteNode(_object);
     session->DeleteNode(_light);
   }
+  static_cast<HdCyclesSession *>(renderParam)->MarkLightsDirty();
 
   _light = nullptr;
   _object = nullptr;

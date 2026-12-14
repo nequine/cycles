@@ -133,6 +133,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       framing = CameraUtilFraming(GfRect2i(GfVec2i(0), int(vp[2]), int(vp[3])));
     }
 
+    const bool size_changed =
+        scene->camera->get_full_width() != framing.dataWindow.GetWidth() ||
+        scene->camera->get_full_height() != framing.dataWindow.GetHeight();
     scene->camera->set_full_width(framing.dataWindow.GetWidth());
     scene->camera->set_full_height(framing.dataWindow.GetHeight());
 
@@ -181,7 +184,8 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     // the Scene::update_camera_resolution route (the in-tree precedent
     // for a camera-only device push), the render-pass thread never
     // touches dscene.
-    const bool camera_only = scene->need_camera_only_reset() &&
+    const bool camera_only = !size_changed &&
+                             scene->need_camera_only_reset() &&
                              settingsVersion == _lastSettingsVersion;
     if (camera_only) {
       g_camera_only_resets.fetch_add(1, std::memory_order_relaxed);
@@ -199,12 +203,15 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       scene->camera->tag_modified();
       session->reset_camera();
     }
-    else if (scene->need_reset() || settingsVersion != _lastSettingsVersion) {
+    else if (scene->need_reset() || settingsVersion != _lastSettingsVersion || size_changed) {
       g_full_resets.fetch_add(1, std::memory_order_relaxed);
       _lastSettingsVersion = settingsVersion;
 
       // Reset convergence state of all render buffers
       ResetConverged();
+      if (scene->camera->is_modified()) {
+        scene->camera->tag_modified();
+      }
 
       BufferParams buffer_params;
       buffer_params.full_x = static_cast<int>(framing.displayWindow.GetMin()[0]);

@@ -139,7 +139,15 @@ int RenderScheduler::get_total_rendered_samples() const
 
 void RenderScheduler::reset(const BufferParams &buffer_params)
 {
+  const bool resolution_changed = buffer_params_.width != buffer_params.width ||
+                                  buffer_params_.height != buffer_params.height;
   buffer_params_ = buffer_params;
+
+  if (resolution_changed) {
+    first_render_time_.path_trace_per_sample = 0.0;
+    first_render_time_.denoise_time = 0.0;
+    first_render_time_.display_update_time = 0.0;
+  }
 
   update_start_resolution_divider();
 
@@ -182,10 +190,6 @@ void RenderScheduler::reset(const BufferParams &buffer_params)
 
   state_.occupancy_num_samples = 0;
   state_.occupancy = 1.0f;
-
-  first_render_time_.path_trace_per_sample = 0.0;
-  first_render_time_.denoise_time = 0.0;
-  first_render_time_.display_update_time = 0.0;
 
   path_trace_time_.reset();
   denoise_time_.reset();
@@ -345,13 +349,18 @@ RenderWork RenderScheduler::get_render_work()
       state_.user_is_navigating = false;
     }
     else if (default_start_resolution_divider_ != 0) {
-      /* If the resolution divider is greater than or equal to default_start_resolution_divider_,
-       * drop the resolution divider down to 4. This is so users with slow hardware and thus high
-       * resolution dividers (E.G. 16), get an update to let them know something is happening
-       * rather than having to wait for the full 1:1 render to show up. */
-      state_.resolution_divider = state_.resolution_divider > default_start_resolution_divider_ ?
-                                      (4 * pixel_size_) :
-                                      1;
+      /* Step the resolution divider down progressively (e.g. >4 -> 4 -> 2 -> 1)
+       * so heavy scenes display an intermediate half-resolution frame before
+       * committing to full 1:1 resolution. */
+      if (state_.resolution_divider > default_start_resolution_divider_) {
+        state_.resolution_divider = default_start_resolution_divider_;
+      }
+      else if (state_.resolution_divider > 2 * pixel_size_) {
+        state_.resolution_divider = 2 * pixel_size_;
+      }
+      else {
+        state_.resolution_divider = pixel_size_;
+      }
     }
 
     state_.resolution_divider = max(state_.resolution_divider, pixel_size_);
@@ -1287,8 +1296,9 @@ bool RenderScheduler::is_denoiser_interactive() const
 
 bool RenderScheduler::work_is_usable_for_first_render_estimation(const RenderWork &render_work)
 {
-  return render_work.resolution_divider == pixel_size_ &&
-         render_work.path_trace.start_sample == sample_offset_;
+  return render_work.path_trace.start_sample == sample_offset_ &&
+         (render_work.resolution_divider == pixel_size_ ||
+          first_render_time_.path_trace_per_sample == 0.0);
 }
 
 bool RenderScheduler::work_report_reset_average(const RenderWork &render_work)
