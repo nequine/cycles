@@ -21,11 +21,144 @@
 #include <pxr/imaging/hd/sceneDelegate.h>
 
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <unordered_set>
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+/* Atelier patch 0050: expand <UDIM> asset paths into ImageTextureNode::tiles.
+ * Cycles' ImageManager::add_image(filename, params, tiles) natively replaces
+ * "<UDIM>" with "%04d" for each tile id in `tiles`, but only when `tiles` is
+ * non-empty; otherwise it passes the literal "<UDIM>" path to OIIO and fails.
+ * Scan the parent directory for matching 4-digit tile files (>= 1001) and
+ * populate `tiles` in sorted order. */
+static void PopulateUdimTiles(ImageTextureNode *imageNode)
+{
+  if (!imageNode) {
+    return;
+  }
+  const std::string path = imageNode->get_filename().string();
+  const size_t udimPos = path.find("<UDIM>");
+  if (udimPos == std::string::npos) {
+    if (!imageNode->get_tiles().empty()) {
+      array<int> empty;
+      imageNode->set_tiles(empty);
+    }
+    return;
+  }
+
+  const std::filesystem::path fsPath(path);
+  const std::filesystem::path parent = fsPath.parent_path();
+  const std::string base = fsPath.filename().string();
+  const size_t basePos = base.find("<UDIM>");
+  if (basePos == std::string::npos) {
+    return;
+  }
+
+  const std::string prefix = base.substr(0, basePos);
+  const std::string suffix = base.substr(basePos + 6);
+  const size_t expectedLen = prefix.size() + 4 + suffix.size();
+
+  std::vector<int> found;
+  std::error_code ec;
+  const std::filesystem::path scanDir = parent.empty() ? std::filesystem::path(".") : parent;
+  for (std::filesystem::directory_iterator it(scanDir, ec);
+       !ec && it != std::filesystem::directory_iterator();
+       it.increment(ec))
+  {
+    const std::string name = it->path().filename().string();
+    if (name.size() != expectedLen) {
+      continue;
+    }
+    if (name.compare(0, prefix.size(), prefix) != 0 ||
+        name.compare(prefix.size() + 4, suffix.size(), suffix) != 0)
+    {
+      continue;
+    }
+    const unsigned char d0 = static_cast<unsigned char>(name[prefix.size()]);
+    const unsigned char d1 = static_cast<unsigned char>(name[prefix.size() + 1]);
+    const unsigned char d2 = static_cast<unsigned char>(name[prefix.size() + 2]);
+    const unsigned char d3 = static_cast<unsigned char>(name[prefix.size() + 3]);
+    if (!std::isdigit(d0) || !std::isdigit(d1) || !std::isdigit(d2) || !std::isdigit(d3)) {
+      continue;
+    }
+    const int tile = (d0 - '0') * 1000 + (d1 - '0') * 100 + (d2 - '0') * 10 + (d3 - '0');
+    if (tile >= 1001) {
+      found.push_back(tile);
+    }
+  }
+
+  std::sort(found.begin(), found.end());
+  found.erase(std::unique(found.begin(), found.end()), found.end());
+
+  array<int> tiles;
+  tiles.resize(found.size());
+  for (size_t i = 0; i < found.size(); ++i) {
+    tiles[i] = found[i];
+  }
+  imageNode->set_tiles(tiles);
+}
+
+static bool ExtractVec4f(const VtValue &value, GfVec4f &out)
+{
+  if (value.IsHolding<GfVec4f>()) {
+    out = value.UncheckedGet<GfVec4f>();
+    return true;
+  }
+  if (value.IsHolding<GfVec4d>()) {
+    const GfVec4d v = value.UncheckedGet<GfVec4d>();
+    out = GfVec4f(static_cast<float>(v[0]),
+                  static_cast<float>(v[1]),
+                  static_cast<float>(v[2]),
+                  static_cast<float>(v[3]));
+    return true;
+  }
+  if (value.IsHolding<GfVec3f>()) {
+    const GfVec3f v = value.UncheckedGet<GfVec3f>();
+    out = GfVec4f(v[0], v[1], v[2], 1.0f);
+    return true;
+  }
+  if (value.IsHolding<GfVec3d>()) {
+    const GfVec3d v = value.UncheckedGet<GfVec3d>();
+    out = GfVec4f(static_cast<float>(v[0]),
+                  static_cast<float>(v[1]),
+                  static_cast<float>(v[2]),
+                  1.0f);
+    return true;
+  }
+  if (value.IsHolding<float>()) {
+    const float s = value.UncheckedGet<float>();
+    out = GfVec4f(s, s, s, s);
+    return true;
+  }
+  if (value.IsHolding<double>()) {
+    const float s = static_cast<float>(value.UncheckedGet<double>());
+    out = GfVec4f(s, s, s, s);
+    return true;
+  }
+  return false;
+}
+
+static bool ExtractFloat(const VtValue &value, float &out)
+{
+  if (value.IsHolding<float>()) {
+    out = value.UncheckedGet<float>();
+    return true;
+  }
+  if (value.IsHolding<double>()) {
+    out = static_cast<float>(value.UncheckedGet<double>());
+    return true;
+  }
+  if (value.IsHolding<int>()) {
+    out = static_cast<float>(value.UncheckedGet<int>());
+    return true;
+  }
+  return false;
+}
 
 /* Normalize a material network node name to a full SdfPath. The schema may
  * provide a full path, a bare identifier, or a path relative to the material
@@ -65,7 +198,13 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
     (in)
     (rotation)
     (scale)
+    (bias)
     (translation)
+    (displacement)
+    (occlusion)
+    (fallback)
+    (opacityThreshold)
+    (useSpecularWorkflow)
     (rgb)
     (r)
     (g)
@@ -284,12 +423,12 @@ class UsdToCycles {
       {
           {TfToken("diffuseColor"), ustring("base_color")},
           {TfToken("emissiveColor"), ustring("emission_color")},
-          {TfToken("specularColor"), ustring("specular")},
+          {TfToken("specularColor"), ustring("specular_tint")},
+          {TfToken("clearcoat"), ustring("coat_weight")},
           {TfToken("clearcoatRoughness"), ustring("coat_roughness")},
           {TfToken("opacity"), ustring("alpha")},
-          /* opacityThreshold */
-          /* occlusion */
-          /* displacement */
+          /* opacityThreshold, useSpecularWorkflow, occlusion: handled in UpdateParameters/UpdateConnections */
+          /* displacement: synthesized as DisplacementNode in UpdateParameters/UpdateConnections/BuildShaderGraph */
       }};
   const UsdToCyclesTexture UsdUVTexture = {
       "image_texture",
@@ -376,6 +515,21 @@ class UsdToCycles {
   const UsdToCyclesMapping *findCycles(const ustring & /*cyclesNodeType*/)
   {
     return nullptr;
+  }
+
+  bool isUsdPreviewSurface(const UsdToCyclesMapping *mapping) const
+  {
+    return mapping == &UsdPreviewSurface;
+  }
+
+  bool isUsdUVTexture(const UsdToCyclesMapping *mapping) const
+  {
+    return mapping == &UsdUVTexture;
+  }
+
+  bool isUsdPrimvarReader(const UsdToCyclesMapping *mapping) const
+  {
+    return mapping == &UsdPrimvarReader;
   }
 };
 TfStaticData<UsdToCycles> sUsdToCyles;
@@ -1037,6 +1191,9 @@ class VexCodegenInterpreter {
     for (const SocketType &socket : node->type->inputs) {
       if (string_iequals(socket.name.string(), "filename")) {
         SetNodeValue(node, socket, VtValue(file->second.value.str));
+        if (node->type == ImageTextureNode::get_node_type()) {
+          PopulateUdimTiles(static_cast<ImageTextureNode *>(node));
+        }
         break;
       }
     }
@@ -1237,10 +1394,21 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
   *dirtyBits = DirtyBits::Clean;
 }
 
-void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
                                         HdMaterialNodeParameterContainerSchema params,
-                                        const SdfPath &nodePath)
+                                        const SdfPath &nodePath,
+                                        ShaderGraph *shaderGraph)
 {
+  const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
+  const bool isPreviewSurface = sUsdToCyles->isUsdPreviewSurface(inputMapping);
+  const bool isUvTexture = sUsdToCyles->isUsdUVTexture(inputMapping);
+  const bool isPrimvarReader = sUsdToCyles->isUsdPrimvarReader(inputMapping);
+
+  bool hasScale = false;
+  bool hasBias = false;
+  GfVec4f texScale(1.0f, 1.0f, 1.0f, 1.0f);
+  GfVec4f texBias(0.0f, 0.0f, 0.0f, 0.0f);
+
   for (const TfToken &paramName : params.GetNames()) {
     auto valueDs = params.Get(paramName).GetValue();
     if (!valueDs) {
@@ -1248,8 +1416,64 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     }
     VtValue value = valueDs->GetValue(0.0f);
 
+    /* Atelier patch 0050: handle UsdUVTexture scale/bias via multiply-add
+     * nodes rather than dropping them as unsupported image_texture inputs. */
+    if (isUvTexture) {
+      if (paramName == CyclesMaterialTokens->scale) {
+        if (ExtractVec4f(value, texScale)) {
+          hasScale = true;
+        }
+        continue;
+      }
+      if (paramName == CyclesMaterialTokens->bias) {
+        if (ExtractVec4f(value, texBias)) {
+          hasBias = true;
+        }
+        continue;
+      }
+      if (paramName == CyclesMaterialTokens->fallback) {
+        continue;
+      }
+    }
+
+    /* Atelier patch 0050: UsdPreviewSurface scalar displacement synthesizes
+     * a Cycles DisplacementNode (midlevel=0, scale=1, object space). Known
+     * USD-only inputs with no Cycles Principled BSDF equivalent (occlusion,
+     * opacityThreshold, useSpecularWorkflow) are skipped quietly. */
+    if (isPreviewSurface) {
+      if (paramName == CyclesMaterialTokens->displacement) {
+        float height = 0.0f;
+        if (ExtractFloat(value, height)) {
+          if (nodeDesc.displacementNode) {
+            nodeDesc.displacementNode->set_height(height);
+          }
+          else if (height != 0.0f) {
+            if (!shaderGraph) {
+              return false;
+            }
+            DisplacementNode *disp = shaderGraph->create_node<DisplacementNode>();
+            disp->set_space(NODE_NORMAL_MAP_OBJECT);
+            disp->set_midlevel(0.0f);
+            disp->set_scale(1.0f);
+            disp->set_height(height);
+            nodeDesc.displacementNode = disp;
+          }
+        }
+        continue;
+      }
+      if (paramName == CyclesMaterialTokens->occlusion ||
+          paramName == CyclesMaterialTokens->opacityThreshold ||
+          paramName == CyclesMaterialTokens->useSpecularWorkflow)
+      {
+        continue;
+      }
+    }
+
+    if (isPrimvarReader && paramName == CyclesMaterialTokens->fallback) {
+      continue;
+    }
+
     /* See if the parameter name is in USDPreviewSurface terms, and needs to be converted .*/
-    const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
     const std::string inputName = inputMapping ?
                                       inputMapping->parameterName(paramName, nullptr, &value) :
                                       paramName.GetString();
@@ -1292,7 +1516,55 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     }
 
     SetNodeValue(nodeDesc.node, *input, value);
+
+    /* Atelier patch 0050: expand <UDIM> tile sequences on ImageTextureNode. */
+    if (nodeDesc.node->type == ImageTextureNode::get_node_type() &&
+        string_iequals(input->name.string(), "filename"))
+    {
+      PopulateUdimTiles(static_cast<ImageTextureNode *>(nodeDesc.node));
+    }
   }
+
+  /* Apply UsdUVTexture scale/bias multiply-add nodes when non-identity. */
+  if (isUvTexture && (hasScale || hasBias)) {
+    const bool rgbNonIdentity = (texScale[0] != 1.0f || texScale[1] != 1.0f ||
+                                 texScale[2] != 1.0f || texBias[0] != 0.0f ||
+                                 texBias[1] != 0.0f || texBias[2] != 0.0f);
+    if (nodeDesc.scaleBiasColorNode) {
+      nodeDesc.scaleBiasColorNode->set_vector2(make_float3(texScale[0], texScale[1], texScale[2]));
+      nodeDesc.scaleBiasColorNode->set_vector3(make_float3(texBias[0], texBias[1], texBias[2]));
+    }
+    else if (rgbNonIdentity) {
+      if (!shaderGraph) {
+        return false;
+      }
+      VectorMathNode *vmath = shaderGraph->create_node<VectorMathNode>();
+      vmath->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
+      vmath->set_vector2(make_float3(texScale[0], texScale[1], texScale[2]));
+      vmath->set_vector3(make_float3(texBias[0], texBias[1], texBias[2]));
+      shaderGraph->connect(nodeDesc.node->output("Color"), vmath->input("Vector1"));
+      nodeDesc.scaleBiasColorNode = vmath;
+    }
+
+    const bool alphaNonIdentity = (texScale[3] != 1.0f || texBias[3] != 0.0f);
+    if (nodeDesc.scaleBiasAlphaNode) {
+      nodeDesc.scaleBiasAlphaNode->set_value2(texScale[3]);
+      nodeDesc.scaleBiasAlphaNode->set_value3(texBias[3]);
+    }
+    else if (alphaNonIdentity) {
+      if (!shaderGraph) {
+        return false;
+      }
+      MathNode *math = shaderGraph->create_node<MathNode>();
+      math->set_math_type(NODE_MATH_MULTIPLY_ADD);
+      math->set_value2(texScale[3]);
+      math->set_value3(texBias[3]);
+      shaderGraph->connect(nodeDesc.node->output("Alpha"), math->input("Value1"));
+      nodeDesc.scaleBiasAlphaNode = math;
+    }
+  }
+
+  return true;
 }
 
 bool HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
@@ -1322,7 +1594,10 @@ bool HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
       continue;
     }
 
-    UpdateParameters(nodeIt->second, nodes.Get(nodeName).GetParameters(), nodePath);
+    if (!UpdateParameters(nodeIt->second, nodes.Get(nodeName).GetParameters(), nodePath, nullptr))
+    {
+      return false;
+    }
   }
   return true;
 }
@@ -1390,16 +1665,40 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
     }
 
     const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
-    const std::string inputName = inputMapping ?
-                                      inputMapping->parameterName(dstSocketName, nullptr) :
-                                      dstSocketName.GetString();
-
-    /* Find the input to connect to on the passed in node. */
     ShaderInput *input = nullptr;
-    for (ShaderInput *in : nodeDesc.node->inputs) {
-      if (string_iequals(in->socket_type.name.string(), inputName)) {
-        input = in;
-        break;
+
+    /* Atelier patch 0050: UsdPreviewSurface displacement connects into the
+     * synthesized DisplacementNode's Height socket; occlusion has no Cycles
+     * Principled BSDF equivalent (path tracing computes GI occlusion directly)
+     * and is skipped quietly. */
+    if (sUsdToCyles->isUsdPreviewSurface(inputMapping)) {
+      if (dstSocketName == CyclesMaterialTokens->displacement) {
+        if (!nodeDesc.displacementNode) {
+          DisplacementNode *disp = shaderGraph->create_node<DisplacementNode>();
+          disp->set_space(NODE_NORMAL_MAP_OBJECT);
+          disp->set_midlevel(0.0f);
+          disp->set_scale(1.0f);
+          disp->set_height(0.0f);
+          nodeDesc.displacementNode = disp;
+        }
+        input = nodeDesc.displacementNode->input("Height");
+      }
+      else if (dstSocketName == CyclesMaterialTokens->occlusion) {
+        continue;
+      }
+    }
+
+    if (!input) {
+      const std::string inputName = inputMapping ?
+                                        inputMapping->parameterName(dstSocketName, nullptr) :
+                                        dstSocketName.GetString();
+
+      /* Find the input to connect to on the passed in node. */
+      for (ShaderInput *in : nodeDesc.node->inputs) {
+        if (string_iequals(in->socket_type.name.string(), inputName)) {
+          input = in;
+          break;
+        }
       }
     }
 
@@ -1479,6 +1778,12 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
                 upstreamOutputName.GetText());
         continue;
       }
+    }
+    else if (srcNodeIt->second.scaleBiasColorNode && string_iequals(outputName, "color")) {
+      output = srcNodeIt->second.scaleBiasColorNode->output("Vector");
+    }
+    else if (srcNodeIt->second.scaleBiasAlphaNode && string_iequals(outputName, "alpha")) {
+      output = srcNodeIt->second.scaleBiasAlphaNode->output("Value");
     }
     else {
       output = FindOutput(srcNodeIt->second.node, outputName);
@@ -1570,7 +1875,7 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
     /* SourceCode-translated nodes consume their parameters during
      * translation; they have no single node to apply them to. */
     if (nodeDesc.node) {
-      UpdateParameters(nodeDesc, nodeSchema.GetParameters(), nodePath);
+      UpdateParameters(_nodes[nodePath], nodeSchema.GetParameters(), nodePath, graph.get());
     }
   }
 
@@ -1642,6 +1947,19 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
     else if (terminalName == HdMaterialTerminalTokens->displacement ||
              terminalName == CyclesMaterialTokens->cyclesDisplacement)
     {
+      /* Atelier patch 0050: UsdPreviewSurface exposes outputs:displacement on
+       * the same shader prim as outputs:surface. Connect the synthesized
+       * DisplacementNode when inputs:displacement was authored or connected,
+       * and skip quietly when the material connects outputs:displacement with
+       * no displacement input (standard USD export boilerplate). */
+      if (sUsdToCyles->isUsdPreviewSurface(nodeIt->second.mapping)) {
+        if (nodeIt->second.displacementNode) {
+          if (ShaderInput *dispInput = graph->output()->input("Displacement")) {
+            graph->connect(nodeIt->second.displacementNode->output("Displacement"), dispInput);
+          }
+        }
+        continue;
+      }
       if (nodeIt->second.mapping) {
         /* Unsupported mapped USD inputs and connections are reported while
          * processing the node. */

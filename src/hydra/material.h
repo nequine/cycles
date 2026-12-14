@@ -20,7 +20,10 @@
 
 /* Cycles shader types are only used as pointers here. */
 CCL_NAMESPACE_BEGIN
+class DisplacementNode;
+class MathNode;
 class ShaderOutput;
+class VectorMathNode;
 CCL_NAMESPACE_END
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -56,6 +59,14 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
      * translation time; a params-only sync compares against it to detect
      * that the translation is stale and needs a rebuild. */
     std::string paramDigest;
+    /* Atelier patch 0050: optional companion nodes owned by the shader graph:
+     * - scaleBiasColorNode / scaleBiasAlphaNode: multiply-add nodes for
+     *   non-identity UsdUVTexture inputs:scale / inputs:bias.
+     * - displacementNode: DisplacementNode synthesized for UsdPreviewSurface
+     *   inputs:displacement / outputs:displacement. */
+    CCL_NS::VectorMathNode *scaleBiasColorNode = nullptr;
+    CCL_NS::MathNode *scaleBiasAlphaNode = nullptr;
+    CCL_NS::DisplacementNode *displacementNode = nullptr;
   };
 
   /* Atelier patch 0027: translate a shader prim with info:sourceCode
@@ -65,9 +76,13 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
                                CCL_NS::ShaderGraph *shaderGraph,
                                NodeDesc &nodeDesc);
 
-  void UpdateParameters(NodeDesc &nodeDesc,
+  /* Returns false when a parameter update requires synthesizing a new helper
+   * node (e.g. scale/bias or displacement) on a params-only sync where
+   * shaderGraph is null, telling the caller to rebuild the graph. */
+  bool UpdateParameters(NodeDesc &nodeDesc,
                         PXR_NS::HdMaterialNodeParameterContainerSchema params,
-                        const PXR_NS::SdfPath &nodePath);
+                        const PXR_NS::SdfPath &nodePath,
+                        CCL_NS::ShaderGraph *shaderGraph = nullptr);
 
   /* Returns false when a sourceCode-translated node's inputs changed and
    * the caller must rebuild the graph (retranslate) instead of applying
