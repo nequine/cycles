@@ -1334,6 +1334,18 @@ void MetalDevice::free_bvh()
 {
   /* metal_mem_free defers the actual release via delayed_free_list,
    * since the old BVH may still be referenced by an in-flight command buffer. */
+  for (id<MTLAccelerationStructure> &tlas : sss_group_tlas_array) {
+    if (tlas) {
+      metal_mem_free(tlas);
+    }
+  }
+  sss_group_tlas_array.clear();
+
+  if (sss_group_tlas_buffer) {
+    metal_mem_free(sss_group_tlas_buffer);
+    sss_group_tlas_buffer = nil;
+  }
+
   for (id<MTLAccelerationStructure> &blas : unique_blas_array) {
     metal_mem_free(blas);
   }
@@ -1362,6 +1374,7 @@ void MetalDevice::update_bvh(BVHMetal *bvh_metal)
   accel_struct = bvh_metal->accel_struct;
   unique_blas_array = bvh_metal->unique_blas_array;
   blas_array = bvh_metal->blas_array;
+  sss_group_tlas_array = bvh_metal->sss_group_tlas_array;
 
   /* Memory tracking and residency are managed here (not in BVHMetal::set_accel_struct)
    * to pair with free_bvh and reflect actual device ownership. */
@@ -1373,10 +1386,24 @@ void MetalDevice::update_bvh(BVHMetal *bvh_metal)
     metal_mem_alloc(blas);
   }
 
+  for (id<MTLAccelerationStructure> &tlas : sss_group_tlas_array) {
+    if (tlas) {
+      [tlas retain];
+      metal_mem_alloc(tlas);
+    }
+  }
+
   // Allocate required buffers for BLAS array.
   uint64_t buffer_size = blas_array.size() * sizeof(uint64_t);
   blas_buffer = [mtlDevice newBufferWithLength:buffer_size options:MTLResourceStorageModeShared];
   metal_mem_alloc(blas_buffer);
+
+  if (!sss_group_tlas_array.empty()) {
+    uint64_t sss_buf_size = sss_group_tlas_array.size() * sizeof(uint64_t);
+    sss_group_tlas_buffer = [mtlDevice newBufferWithLength:sss_buf_size
+                                                   options:MTLResourceStorageModeShared];
+    metal_mem_alloc(sss_group_tlas_buffer);
+  }
 }
 
 CCL_NAMESPACE_END

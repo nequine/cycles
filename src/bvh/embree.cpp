@@ -102,9 +102,21 @@ BVHEmbree::BVHEmbree(const BVHParams &params_,
 
 BVHEmbree::~BVHEmbree()
 {
+  free_sss_group_scenes();
   if (scene) {
     rtcReleaseScene(scene);
   }
+}
+
+void BVHEmbree::free_sss_group_scenes()
+{
+  for (RTCScene gscene : sss_group_scenes) {
+    if (gscene) {
+      rtcReleaseScene(gscene);
+    }
+  }
+  sss_group_scenes.clear();
+  sss_group_traversables.clear();
 }
 
 /* Atelier patch: the single cull predicate. build skips an object it returns
@@ -123,11 +135,14 @@ bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
   if (!params.top_level) {
     return true;
   }
-  if (attachable_.size() != objects.size()) {
+  if (attachable_.size() != objects.size() || sss_group_indices_.size() != objects.size()) {
     return false;
   }
   for (size_t i = 0; i < objects.size(); i++) {
     if (attachable_[i] != (object_is_attachable(objects[i], true) ? 1 : 0)) {
+      return false;
+    }
+    if (sss_group_indices_[i] != objects[i]->sss_group_index) {
       return false;
     }
   }
@@ -149,6 +164,7 @@ void BVHEmbree::build(Progress &progress,
 
   progress.set_substatus("Building BVH");
 
+  free_sss_group_scenes();
   if (scene) {
     rtcReleaseScene(scene);
     scene = nullptr;
@@ -240,6 +256,7 @@ void BVHEmbree::build(Progress &progress,
    * the set has changed since. */
   attachable_.assign(objects.size(), 0);
   attached_.assign(objects.size(), 0);
+  sss_group_indices_.assign(objects.size(), 0);
 
   int i = 0;
   for (Object *ob : objects) {
@@ -287,6 +304,71 @@ void BVHEmbree::build(Progress &progress,
 
   rtcSetSceneProgressMonitorFunction(scene, rtc_progress_func, &progress);
   rtcCommitScene(scene);
+
+  if (params.top_level) {
+    for (size_t idx = 0; idx < objects.size(); ++idx) {
+      sss_group_indices_[idx] = objects[idx]->sss_group_index;
+    }
+    build_sss_group_scenes(dynamic, compact);
+  }
+}
+
+void BVHEmbree::build_sss_group_scenes(const bool dynamic, const bool compact)
+{
+  free_sss_group_scenes();
+
+  uint16_t max_group_index = 0;
+  for (size_t idx = 0; idx < objects.size(); ++idx) {
+    if (attachable_[idx] && objects[idx]->sss_group_index > max_group_index) {
+      max_group_index = objects[idx]->sss_group_index;
+    }
+  }
+  if (max_group_index == 0) {
+    return;
+  }
+
+  const RTCSceneFlags group_flags = (dynamic ? RTC_SCENE_FLAG_DYNAMIC : RTC_SCENE_FLAG_NONE) |
+                                    (compact ? RTC_SCENE_FLAG_COMPACT : RTC_SCENE_FLAG_NONE) |
+                                    RTC_SCENE_FLAG_ROBUST |
+                                    RTC_SCENE_FLAG_FILTER_FUNCTION_IN_ARGUMENTS;
+  const RTCBuildQuality group_quality = dynamic ? RTC_BUILD_QUALITY_LOW : RTC_BUILD_QUALITY_MEDIUM;
+
+  sss_group_scenes.resize(max_group_index, nullptr);
+  sss_group_traversables.resize(max_group_index, nullptr);
+
+  for (uint16_t g = 1; g <= max_group_index; ++g) {
+    RTCScene gscene = rtcNewScene(rtc_device);
+    rtcSetSceneFlags(gscene, group_flags);
+    rtcSetSceneBuildQuality(gscene, group_quality);
+
+    for (size_t idx = 0; idx < objects.size(); ++idx) {
+      Object *ob = objects[idx];
+      if (!attachable_[idx] || ob->sss_group_index != g || ob->is_packed()) {
+        continue;
+      }
+      Geometry *geom = ob->get_geometry();
+      if (!geom || !geom->is_mesh()) {
+        continue;
+      }
+      if (!geom->is_instanced()) {
+        Mesh *mesh = static_cast<Mesh *>(geom);
+        if (mesh->num_triangles() > 0) {
+          add_triangles(ob, mesh, (int)idx, gscene);
+        }
+      }
+      else if (geom->bvh) {
+        add_instance(ob, (int)idx, gscene);
+      }
+    }
+
+    rtcCommitScene(gscene);
+    sss_group_scenes[g - 1] = gscene;
+#  if RTC_VERSION >= 40400
+    sss_group_traversables[g - 1] = rtcGetSceneTraversable(gscene);
+#  else
+    sss_group_traversables[g - 1] = gscene;
+#  endif
+  }
 }
 
 const char *BVHEmbree::get_error_string(RTCError error_code)
@@ -370,7 +452,7 @@ void BVHEmbree::add_object(Object *ob, const int i)
   }
 }
 
-void BVHEmbree::add_instance(Object *ob, const int i)
+void BVHEmbree::add_instance(Object *ob, const int i, RTCScene target_scene)
 {
   BVHEmbree *instance_bvh = static_cast<BVHEmbree *>(ob->get_geometry()->bvh.get());
   assert(instance_bvh != nullptr);
@@ -417,8 +499,11 @@ void BVHEmbree::add_instance(Object *ob, const int i)
   rtcSetGeometryEnableFilterFunctionFromArguments(geom_id, true);
 
   rtcCommitGeometry(geom_id);
-  rtcAttachGeometryByID(scene, geom_id, i * 2);
-  attached_[i] = 1;
+  RTCScene dst_scene = target_scene ? target_scene : scene;
+  rtcAttachGeometryByID(dst_scene, geom_id, i * 2);
+  if (!target_scene) {
+    attached_[i] = 1;
+  }
   rtcReleaseGeometry(geom_id);
 }
 
@@ -485,7 +570,10 @@ void BVHEmbree::add_instance_array(Object *ob, const int i)
 }
 #endif
 
-void BVHEmbree::add_triangles(const Object *ob, const Mesh *mesh, const int i)
+void BVHEmbree::add_triangles(const Object *ob,
+                              const Mesh *mesh,
+                              const int i,
+                              RTCScene target_scene)
 {
   const Attribute *attr_P = nullptr;
   size_t num_motion_steps = 1;
@@ -551,8 +639,11 @@ void BVHEmbree::add_triangles(const Object *ob, const Mesh *mesh, const int i)
   rtcSetGeometryEnableFilterFunctionFromArguments(geom_id, true);
 
   rtcCommitGeometry(geom_id);
-  rtcAttachGeometryByID(scene, geom_id, i * 2);
-  attached_[i] = 1;
+  RTCScene dst_scene = target_scene ? target_scene : scene;
+  rtcAttachGeometryByID(dst_scene, geom_id, i * 2);
+  if (!target_scene) {
+    attached_[i] = 1;
+  }
   rtcReleaseGeometry(geom_id);
 }
 
@@ -1046,6 +1137,40 @@ void BVHEmbree::refit(Progress &progress)
   }
 
   rtcCommitScene(scene);
+
+  if (params.top_level && !sss_group_scenes.empty()) {
+    for (size_t g = 0; g < sss_group_scenes.size(); ++g) {
+      RTCScene gscene = sss_group_scenes[g];
+      if (!gscene) {
+        continue;
+      }
+      for (size_t i = 0; i < objects.size(); ++i) {
+        Object *ob = objects[i];
+        if (!attached_[i] || ob->sss_group_index != uint16_t(g + 1) || ob->is_packed()) {
+          continue;
+        }
+        RTCGeometry geom = rtcGetGeometry(gscene, (unsigned)(i * 2));
+        if (!geom) {
+          continue;
+        }
+        if (ob->get_geometry()->is_instanced() && !ob->use_motion()) {
+          rtcSetGeometryTransform(
+              geom, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, (const float *)&ob->get_tfm());
+          rtcCommitGeometry(geom);
+        }
+        else if (!ob->get_geometry()->is_instanced() && ob->get_geometry()->is_mesh()) {
+          set_tri_vertex_buffer(geom, static_cast<const Mesh *>(ob->get_geometry()), true);
+          rtcCommitGeometry(geom);
+        }
+      }
+      rtcCommitScene(gscene);
+#  if RTC_VERSION >= 40400
+      sss_group_traversables[g] = rtcGetSceneTraversable(gscene);
+#  else
+      sss_group_traversables[g] = gscene;
+#  endif
+    }
+  }
 }
 
 CCL_NAMESPACE_END

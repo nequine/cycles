@@ -75,8 +75,18 @@ class Object : public Node {
   NODE_SOCKET_API(uint, blocker_shadow_set)
   NODE_SOCKET_API(uint64_t, shadow_set_membership)
 
+  /* Nested SSS group membership and priority (P2.4).
+   * sss_group_id <= 0 uses the isolated single-BLAS fast path.
+   * Objects sharing the same sss_group_id > 0 share a compact Mini-TLAS;
+   * higher sss_priority overrides lower priority inside nested media. */
+  NODE_SOCKET_API(int, sss_group_id)
+  NODE_SOCKET_API(int, sss_priority)
+
   /* Set during device update. */
   bool intersects_volume;
+  /* Compact 1-based SSS group index assigned during ObjectManager::device_update
+   * (0 = ungrouped or singleton group -> single-BLAS fast path). */
+  uint16_t sss_group_index = 0;
 
   /* Specifies the position of the object in scene->objects and
    * in the device vectors. Gets set in device_update. */
@@ -186,6 +196,7 @@ class ObjectManager {
 
   void device_update(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
   void device_update_transforms(DeviceScene *dscene, Scene *scene, Progress &progress);
+  void device_update_subsurface_proxies(DeviceScene *dscene, Scene *scene);
   void device_update_prim_offsets(Device *device, DeviceScene *dscene, Scene *scene);
 
   void device_update_flags(Device *device,

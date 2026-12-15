@@ -633,6 +633,8 @@ void MetalKernelPipeline::compile()
                                "__intersection__local_tri_single_hit");
     add_intersection_functions(METALRT_TABLE_LOCAL_SINGLE_HIT_MBLUR,
                                "__intersection__local_tri_single_hit_mblur");
+    add_intersection_functions(METALRT_TABLE_LOCAL_GROUP_SINGLE_HIT,
+                               "__intersection__local_group_tri_single_hit");
 
     linked_functions = [[NSArray arrayWithArray:[unique_functions allObjects]]
         sortedArrayUsingComparator:^NSComparisonResult(id<MTLFunction> f1, id<MTLFunction> f2) {

@@ -16,8 +16,12 @@
 #include "scene/pointcloud.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
+#include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
 #include "scene/stats.h"
 #include "scene/volume.h"
+
+#include "util/half.h"
 
 #include "util/hash.h"
 #include "util/log.h"
@@ -114,6 +118,9 @@ NODE_DEFINE(Object)
   SOCKET_UINT(blocker_shadow_set, "Shadow Set Index", 0);
   SOCKET_UINT64(shadow_set_membership, "Shadow Set Membership", LIGHT_LINK_MASK_ALL);
 
+  SOCKET_INT(sss_group_id, "SSS Group ID", 0);
+  SOCKET_INT(sss_priority, "SSS Priority", 0);
+
   return type;
 }
 
@@ -124,6 +131,7 @@ Object::Object() : Node(get_node_type())
   attr_map_offset = 0;
   bounds = BoundBox::empty;
   intersects_volume = false;
+  sss_group_index = 0;
 }
 
 Object::~Object() = default;
@@ -260,7 +268,7 @@ void Object::tag_update(Scene *scene)
       }
     }
 
-    if (visibility_is_modified()) {
+    if (visibility_is_modified() || sss_group_id_is_modified()) {
       flag |= ObjectManager::VISIBILITY_MODIFIED;
     }
 
@@ -985,6 +993,9 @@ void ObjectManager::device_update(Device *device,
     dscene->object_motion_pass.tag_realloc();
     dscene->object_motion.tag_realloc();
     dscene->object_flag.tag_realloc();
+    dscene->object_sss_proxy.tag_realloc();
+    dscene->sss_group_geom_offset.tag_realloc();
+    dscene->sss_group_geom_object.tag_realloc();
     dscene->volume_step_size.tag_realloc();
 
     /* If objects are added to the scene or deleted, the object indices might change, so we need to
@@ -1053,11 +1064,354 @@ void ObjectManager::device_update(Device *device,
 
     progress.set_status("Updating Objects", "Copying Transformations to device");
     device_update_transforms(dscene, scene, progress);
+    device_update_subsurface_proxies(dscene, scene);
   }
 
   for (Object *object : scene->objects) {
     object->clear_modified();
   }
+}
+
+namespace {
+
+struct BakedSubsurfaceProxyInfo {
+  bool is_translucent = false;
+  bool is_opaque = false;
+  bool van_de_hulst = true;
+  float3 albedo = make_float3(0.5f, 0.5f, 0.5f);
+  float3 radius = make_float3(1e-3f, 1e-3f, 1e-3f);
+  float anisotropy = 0.0f;
+};
+
+static bool extract_sss_proxy_from_node(ShaderNode *node,
+                                        BakedSubsurfaceProxyInfo &info,
+                                        int depth = 0)
+{
+  if (!node || depth > 16) {
+    return false;
+  }
+
+  if (node->type == PrincipledBsdfNode::get_node_type()) {
+    PrincipledBsdfNode *p = static_cast<PrincipledBsdfNode *>(node);
+    const ShaderInput *sss_w_in = p->input("Subsurface Weight");
+    const bool has_sss = (p->get_subsurface_weight() > 0.0f) || (sss_w_in && sss_w_in->link);
+    if (has_sss) {
+      info.is_translucent = true;
+      info.is_opaque = false;
+      info.van_de_hulst = (p->get_subsurface_method() == CLOSURE_BSSRDF_RANDOM_WALK_ID);
+      info.albedo = saturate(p->get_base_color());
+      info.radius = max(p->get_subsurface_radius() * p->get_subsurface_scale(),
+                        make_float3(1e-5f, 1e-5f, 1e-5f));
+      info.anisotropy = clamp(p->get_subsurface_anisotropy(), -0.99f, 0.99f);
+      return true;
+    }
+    info.is_translucent = false;
+    info.is_opaque = true;
+    info.albedo = saturate(p->get_base_color());
+    return true;
+  }
+
+  if (node->type == SubsurfaceScatteringNode::get_node_type()) {
+    SubsurfaceScatteringNode *s = static_cast<SubsurfaceScatteringNode *>(node);
+    info.is_translucent = true;
+    info.is_opaque = false;
+    info.van_de_hulst = (s->get_method() == CLOSURE_BSSRDF_RANDOM_WALK_ID);
+    info.albedo = saturate(s->get_color());
+    info.radius = max(s->get_radius() * s->get_scale(), make_float3(1e-5f, 1e-5f, 1e-5f));
+    info.anisotropy = clamp(s->get_subsurface_anisotropy(), -0.99f, 0.99f);
+    return true;
+  }
+
+  if (node->type == HoldoutNode::get_node_type()) {
+    info.is_translucent = false;
+    info.is_opaque = true;
+    info.albedo = zero_float3();
+    return true;
+  }
+
+  if (node->type == DiffuseBsdfNode::get_node_type() ||
+      node->type == GlossyBsdfNode::get_node_type())
+  {
+    BsdfNode *b = static_cast<BsdfNode *>(node);
+    info.is_translucent = false;
+    info.is_opaque = true;
+    info.albedo = saturate(b->get_color());
+    return true;
+  }
+
+  if (node->type == MixClosureNode::get_node_type()) {
+    MixClosureNode *m = static_cast<MixClosureNode *>(node);
+    ShaderInput *c1 = m->input("Closure1");
+    ShaderInput *c2 = m->input("Closure2");
+    BakedSubsurfaceProxyInfo i1, i2;
+    const bool ok1 = c1 && c1->link && extract_sss_proxy_from_node(c1->link->parent, i1, depth + 1);
+    const bool ok2 = c2 && c2->link && extract_sss_proxy_from_node(c2->link->parent, i2, depth + 1);
+    if (ok1 && i1.is_translucent) {
+      info = i1;
+      return true;
+    }
+    if (ok2 && i2.is_translucent) {
+      info = i2;
+      return true;
+    }
+    if (ok1 && ok2) {
+      const float fac = clamp(m->get_fac(), 0.0f, 1.0f);
+      info.is_opaque = true;
+      info.albedo = mix(i1.albedo, i2.albedo, fac);
+      return true;
+    }
+    if (ok1) {
+      info = i1;
+      return true;
+    }
+    if (ok2) {
+      info = i2;
+      return true;
+    }
+    return false;
+  }
+
+  if (node->type == AddClosureNode::get_node_type()) {
+    AddClosureNode *a = static_cast<AddClosureNode *>(node);
+    ShaderInput *c1 = a->input("Closure1");
+    ShaderInput *c2 = a->input("Closure2");
+    BakedSubsurfaceProxyInfo i1, i2;
+    const bool ok1 = c1 && c1->link && extract_sss_proxy_from_node(c1->link->parent, i1, depth + 1);
+    const bool ok2 = c2 && c2->link && extract_sss_proxy_from_node(c2->link->parent, i2, depth + 1);
+    if (ok1 && i1.is_translucent) {
+      info = i1;
+      return true;
+    }
+    if (ok2 && i2.is_translucent) {
+      info = i2;
+      return true;
+    }
+    if (ok1) {
+      info = i1;
+      return true;
+    }
+    if (ok2) {
+      info = i2;
+      return true;
+    }
+    return false;
+  }
+
+  /* Generic BSDF fallback: try reading Color socket if present. */
+  if (ShaderInput *color_in = node->input("Color")) {
+    info.is_translucent = false;
+    info.is_opaque = true;
+    info.albedo = saturate(node->get_float3(color_in->socket_type));
+    return true;
+  }
+
+  return false;
+}
+
+static void bake_sss_remap_chiang(
+    const float albedo, const float d, const float g, float &sigma_t, float &alpha)
+{
+  const float g2 = g * g;
+  const float g3 = g2 * g;
+  const float g4 = g3 * g;
+  const float g5 = g4 * g;
+  const float g6 = g5 * g;
+  const float g7 = g6 * g;
+
+  const float A = 1.8260523782f + -1.28451056436f * g + -1.79904629312f * g2 +
+                  9.19393289202f * g3 + -22.8215585862f * g4 + 32.0234874259f * g5 +
+                  -23.6264803333f * g6 + 7.21067002658f * g7;
+  const float B = 4.98511194385f +
+                  0.127355959438f *
+                      expf(31.1491581433f * g + -201.847017512f * g2 + 841.576016723f * g3 +
+                           -2018.09288505f * g4 + 2731.71560286f * g5 + -1935.41424244f * g6 +
+                           559.009054474f * g7);
+  const float C = 1.09686102424f + -0.394704063468f * g + 1.05258115941f * g2 +
+                  -8.83963712726f * g3 + 28.8643230661f * g4 + -46.8802913581f * g5 +
+                  38.5402837518f * g6 + -12.7181042538f * g7;
+  const float D = 0.496310210422f + 0.360146581622f * g + -2.15139309747f * g2 +
+                  17.8896899217f * g3 + -55.2984010333f * g4 + 82.065982243f * g5 +
+                  -58.5106008578f * g6 + 15.8478295021f * g7;
+  const float E = 4.23190299701f +
+                  0.00310603949088f *
+                      expf(76.7316253952f * g + -594.356773233f * g2 + 2448.8834203f * g3 +
+                           -5576.68528998f * g4 + 7116.60171912f * g5 + -4763.54467887f * g6 +
+                           1303.5318055f * g7);
+  const float F = 2.40602999408f + -2.51814844609f * g + 9.18494908356f * g2 +
+                  -79.2191708682f * g3 + 259.082868209f * g4 + -403.613804597f * g5 +
+                  302.85712436f * g6 + -87.4370473567f * g7;
+
+  const float blend = powf(albedo, 0.25f);
+  alpha = (1.0f - blend) * A * powf(atanf(B * albedo), C) +
+          blend * D * powf(atanf(E * albedo), F);
+  alpha = clamp(alpha, 0.0f, 0.999999f);
+  const float sigma_t_prime = 1.0f / fmaxf(d, 1e-16f);
+  sigma_t = sigma_t_prime / (1.0f - g);
+}
+
+static void bake_sss_remap_vdh(
+    const float3 color, const float3 radius, const float g, float3 &sigma_t, float3 &alpha)
+{
+  auto remap_c = [g](const float c) -> float {
+    const float s = 4.20863f * c - sqrtf(9.59217f + 41.6808f * c + 17.7126f * c * c) + 4.09712f;
+    const float s_sq = s * s;
+    const float denom = 1.0f - g * s_sq;
+    return clamp((denom != 0.0f) ? ((1.0f - s_sq) / denom) : 0.0f, 0.0f, 0.999999f);
+  };
+  alpha = make_float3(remap_c(color.x), remap_c(color.y), remap_c(color.z));
+  sigma_t = make_float3(1.0f / fmaxf(radius.x, 1e-16f),
+                        1.0f / fmaxf(radius.y, 1e-16f),
+                        1.0f / fmaxf(radius.z, 1e-16f));
+}
+
+static KernelSubsurfaceProxy bake_object_subsurface_proxy(const Object *ob)
+{
+  KernelSubsurfaceProxy proxy{};
+  proxy.group_index = ob->sss_group_index;
+  proxy.priority = int16_t(clamp(ob->get_sss_priority(), -32768, 32767));
+  proxy.sigma_t = float3_to_packed_half3(make_float3(10.0f, 10.0f, 10.0f));
+  proxy.c0 = 128;
+  proxy.c1 = 128;
+  proxy.c2 = 128;
+  proxy.anisotropy = 0;
+  proxy.flags = SUBSURFACE_PROXY_OPAQUE;
+
+  Geometry *geom = ob->get_geometry();
+  if (ob->sss_group_index == 0 || !geom) {
+    return proxy;
+  }
+
+  Shader *shader = nullptr;
+  for (Node *node : geom->get_used_shaders()) {
+    if (node) {
+      shader = static_cast<Shader *>(node);
+      break;
+    }
+  }
+  if (!shader || !shader->graph || !shader->graph->output()) {
+    return proxy;
+  }
+
+  ShaderInput *surf = shader->graph->output()->input("Surface");
+  BakedSubsurfaceProxyInfo info;
+  if (surf && surf->link && extract_sss_proxy_from_node(surf->link->parent, info)) {
+    if (info.is_translucent) {
+      proxy.flags = SUBSURFACE_PROXY_TRANSLUCENT |
+                    (info.van_de_hulst ? SUBSURFACE_PROXY_VAN_DE_HULST : 0);
+      float3 sigma_t, alpha;
+      const bool use_vdh = info.van_de_hulst || (info.anisotropy < 0.0f);
+      if (use_vdh) {
+        bake_sss_remap_vdh(info.albedo, info.radius, info.anisotropy, sigma_t, alpha);
+      }
+      else {
+        bake_sss_remap_chiang(info.albedo.x, info.radius.x, info.anisotropy, sigma_t.x, alpha.x);
+        bake_sss_remap_chiang(info.albedo.y, info.radius.y, info.anisotropy, sigma_t.y, alpha.y);
+        bake_sss_remap_chiang(info.albedo.z, info.radius.z, info.anisotropy, sigma_t.z, alpha.z);
+      }
+      sigma_t = clamp(
+          sigma_t, make_float3(1e-4f, 1e-4f, 1e-4f), make_float3(65504.0f, 65504.0f, 65504.0f));
+      alpha = clamp(
+          alpha, make_float3(1e-4f, 1e-4f, 1e-4f), make_float3(0.999999f, 0.999999f, 0.999999f));
+      proxy.sigma_t = float3_to_packed_half3(sigma_t);
+      /* Nonlinear sqrt(1 - alpha) quantization preserves ~1.5e-5 precision near alpha -> 1. */
+      proxy.c0 = uint8_t(clamp(int(std::lround(sqrtf(1.0f - alpha.x) * 255.0f)), 0, 255));
+      proxy.c1 = uint8_t(clamp(int(std::lround(sqrtf(1.0f - alpha.y) * 255.0f)), 0, 255));
+      proxy.c2 = uint8_t(clamp(int(std::lround(sqrtf(1.0f - alpha.z) * 255.0f)), 0, 255));
+      proxy.anisotropy = int8_t(clamp(int(std::lround(info.anisotropy * 127.0f)), -127, 127));
+    }
+    else {
+      proxy.flags = SUBSURFACE_PROXY_OPAQUE;
+      proxy.c0 = uint8_t(clamp(int(std::lround(info.albedo.x * 255.0f)), 0, 255));
+      proxy.c1 = uint8_t(clamp(int(std::lround(info.albedo.y * 255.0f)), 0, 255));
+      proxy.c2 = uint8_t(clamp(int(std::lround(info.albedo.z * 255.0f)), 0, 255));
+    }
+  }
+  return proxy;
+}
+
+}  // namespace
+
+void ObjectManager::device_update_subsurface_proxies(DeviceScene *dscene, Scene *scene)
+{
+  /* Count traceable non-packed mesh members per positive sss_group_id. */
+  auto object_is_sss_group_mesh = [](const Object *ob) -> bool {
+    if (ob->sss_group_id <= 0 || ob->is_packed() || !ob->geometry || !ob->geometry->is_mesh() ||
+        ob->visibility_for_tracing() == 0)
+    {
+      return false;
+    }
+    const Mesh *mesh = static_cast<const Mesh *>(ob->geometry);
+    /* Accept both triangle meshes and subdivision meshes (tessellated later in
+     * GeometryManager::device_update before BVH / group-BLAS builds run). */
+    return (mesh->num_triangles() > 0) || (mesh->get_num_subd_faces() > 0);
+  };
+
+  map<int, int> group_member_counts;
+  for (Object *ob : scene->objects) {
+    ob->sss_group_index = 0;
+    if (object_is_sss_group_mesh(ob)) {
+      group_member_counts[ob->sss_group_id]++;
+    }
+  }
+
+  /* Assign contiguous 1-based group indices only for groups with >= 2 members.
+   * Singleton groups keep group_index == 0 (zero-overhead single-BLAS fast path). */
+  map<int, uint16_t> group_id_to_index;
+  uint16_t next_group_index = 1;
+  for (const auto &kv : group_member_counts) {
+    if (kv.second >= 2 && next_group_index < 65535) {
+      group_id_to_index[kv.first] = next_group_index++;
+    }
+  }
+
+  const int num_groups = int(next_group_index) - 1;
+  dscene->data.bvh.have_sss_groups = (num_groups > 0) ? 1 : 0;
+
+  if (num_groups == 0) {
+    dscene->object_sss_proxy.free();
+    dscene->sss_group_geom_offset.free();
+    dscene->sss_group_geom_object.free();
+    return;
+  }
+
+  for (Object *ob : scene->objects) {
+    if (object_is_sss_group_mesh(ob)) {
+      auto it = group_id_to_index.find(ob->sss_group_id);
+      if (it != group_id_to_index.end()) {
+        ob->sss_group_index = it->second;
+      }
+    }
+  }
+
+  /* Build geometry_id -> object_id lookup table for 1-level multi-geometry MetalRT group BLASes
+   * (exact scene->objects iteration order per group). */
+  vector<int> group_offsets(num_groups, 0);
+  vector<int> group_objects;
+  for (int g = 1; g <= num_groups; ++g) {
+    group_offsets[g - 1] = (int)group_objects.size();
+    for (Object *ob : scene->objects) {
+      if (ob->sss_group_index == uint16_t(g)) {
+        group_objects.push_back(ob->index);
+      }
+    }
+  }
+
+  int *offsets_dev = dscene->sss_group_geom_offset.alloc(group_offsets.size());
+  memcpy(offsets_dev, group_offsets.data(), group_offsets.size() * sizeof(int));
+  dscene->sss_group_geom_offset.copy_to_device();
+  dscene->sss_group_geom_offset.clear_modified();
+
+  int *objects_dev = dscene->sss_group_geom_object.alloc(group_objects.size());
+  memcpy(objects_dev, group_objects.data(), group_objects.size() * sizeof(int));
+  dscene->sss_group_geom_object.copy_to_device();
+  dscene->sss_group_geom_object.clear_modified();
+
+  KernelSubsurfaceProxy *proxies = dscene->object_sss_proxy.alloc(scene->objects.size());
+  for (Object *ob : scene->objects) {
+    proxies[ob->index] = bake_object_subsurface_proxy(ob);
+  }
+  dscene->object_sss_proxy.copy_to_device();
+  dscene->object_sss_proxy.clear_modified();
 }
 
 void ObjectManager::device_update_flags(Device * /*unused*/,
@@ -1330,6 +1684,9 @@ void ObjectManager::device_free(Device * /*unused*/, DeviceScene *dscene, bool f
   dscene->object_motion.free_if_need_realloc(force_free);
   dscene->object_flag.free_if_need_realloc(force_free);
   dscene->object_prim_offset.free_if_need_realloc(force_free);
+  dscene->object_sss_proxy.free_if_need_realloc(force_free);
+  dscene->sss_group_geom_offset.free_if_need_realloc(force_free);
+  dscene->sss_group_geom_object.free_if_need_realloc(force_free);
   dscene->instance_tfm.free_if_need_realloc(force_free);
   dscene->instance_itfm.free_if_need_realloc(force_free);
 }

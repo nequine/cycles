@@ -149,10 +149,22 @@ BVHMetal::BVHMetal(const BVHParams &params_,
 
 BVHMetal::~BVHMetal()
 {
+  clear_sss_group_TLASes();
   set_accel_struct(nil);
   if (null_BLAS) {
     [null_BLAS release];
   }
+}
+
+void BVHMetal::clear_sss_group_TLASes()
+{
+  for (id<MTLAccelerationStructure> &tlas : sss_group_tlas_array) {
+    if (tlas) {
+      [tlas release];
+      tlas = nil;
+    }
+  }
+  sss_group_tlas_array.clear();
 }
 
 API_AVAILABLE(macos(11.0))
@@ -1445,7 +1457,384 @@ bool BVHMetal::build_TLAS(Progress &progress,
     unique_blas_array.push_back(blas);
   }];
 
+  build_sss_group_TLASes(mtl_device, queue, use_instance_motion, use_fast_trace_bvh);
+
   return true;
+}
+
+void BVHMetal::build_sss_group_TLASes(id<MTLDevice> mtl_device,
+                                      id<MTLCommandQueue> queue,
+                                      const bool use_instance_motion,
+                                      const bool use_fast_trace_bvh)
+{
+  clear_sss_group_TLASes();
+
+  uint16_t max_group_index = 0;
+  for (Object *ob : objects) {
+    if (ob->sss_group_index > max_group_index && !ob->is_packed()) {
+      max_group_index = ob->sss_group_index;
+    }
+  }
+  if (max_group_index == 0) {
+    return;
+  }
+
+  sss_group_tlas_array.resize(max_group_index, nil);
+
+  for (uint16_t g = 1; g <= max_group_index; ++g) {
+    vector<int> member_indices;
+    uint32_t num_motion_transforms = 0;
+    for (int ob_idx = 0; ob_idx < (int)objects.size(); ++ob_idx) {
+      Object *ob = objects[ob_idx];
+      if (ob->sss_group_index != g || ob->is_packed()) {
+        continue;
+      }
+      const Geometry *geom = ob->get_geometry();
+      if (!geom || !geom->is_mesh()) {
+        continue;
+      }
+      if (use_instance_motion) {
+        const BVHMetal *blas = static_cast<const BVHMetal *>(geom->bvh.get());
+        if (!blas || !blas->accel_struct || !ob->is_traceable()) {
+          continue;
+        }
+      }
+      else {
+        const Mesh *mesh = static_cast<const Mesh *>(geom);
+        if (mesh->num_triangles() == 0 || mesh->num_verts() == 0) {
+          continue;
+        }
+      }
+      member_indices.push_back(ob_idx);
+      if (ob->use_motion()) {
+        num_motion_transforms += max((size_t)1, ob->get_motion().size());
+      }
+      else {
+        num_motion_transforms++;
+      }
+    }
+
+    if (member_indices.empty()) {
+      continue;
+    }
+
+    if (!use_instance_motion) {
+      /* Fast 1-level multi-geometry primitive acceleration structure (BLAS) per SSS group:
+       * shares the exact same metalrt_blas_intersector_type & hardware BLAS traversal path as
+       * ungrouped single-object SSS with zero 2-level TLAS overhead. Each member mesh gets
+       * geometry_id == k, resolved via sss_group_geom_object[sss_group_geom_offset[g - 1] + k]. */
+      NSMutableArray *geom_descs = [NSMutableArray arrayWithCapacity:member_indices.size()];
+      vector<id<MTLBuffer>> temp_buffers;
+      temp_buffers.reserve(member_indices.size() * 2);
+
+      for (size_t k = 0; k < member_indices.size(); ++k) {
+        const int ob_idx = member_indices[k];
+        Object *ob = objects[ob_idx];
+        const Mesh *mesh = static_cast<const Mesh *>(ob->get_geometry());
+        const packed_float3 *verts = mesh->get_position();
+        const array<int> &tris = mesh->get_triangles();
+        const size_t num_verts = mesh->num_verts();
+        const size_t num_indices = tris.size();
+
+        id<MTLBuffer> posBuf = nil;
+        if (ob->get_geometry()->is_instanced()) {
+          posBuf = [mtl_device newBufferWithLength:num_verts * sizeof(packed_float3)
+                                           options:MTLResourceStorageModeShared];
+          packed_float3 *dst = (packed_float3 *)[posBuf contents];
+          const Transform &tfm = ob->get_tfm();
+          for (size_t v = 0; v < num_verts; ++v) {
+            const float3 p = transform_point(&tfm, float3(verts[v]));
+            dst[v] = packed_float3(p);
+          }
+        }
+        else {
+          posBuf = [mtl_device newBufferWithBytes:verts
+                                           length:num_verts * sizeof(packed_float3)
+                                          options:MTLResourceStorageModeShared];
+        }
+        id<MTLBuffer> indexBuf = [mtl_device newBufferWithBytes:tris.data()
+                                                         length:num_indices * sizeof(int)
+                                                        options:MTLResourceStorageModeShared];
+        temp_buffers.push_back(posBuf);
+        temp_buffers.push_back(indexBuf);
+
+        MTLAccelerationStructureTriangleGeometryDescriptor *geomDesc =
+            [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        geomDesc.vertexBuffer = posBuf;
+        geomDesc.vertexBufferOffset = 0;
+        geomDesc.vertexStride = sizeof(packed_float3);
+        geomDesc.indexBuffer = indexBuf;
+        geomDesc.indexBufferOffset = 0;
+        geomDesc.indexType = MTLIndexTypeUInt32;
+        geomDesc.triangleCount = num_indices / 3;
+        geomDesc.intersectionFunctionTableOffset = 0;
+        geomDesc.opaque = true;
+        geomDesc.allowDuplicateIntersectionFunctionInvocation = false;
+        [geom_descs addObject:geomDesc];
+      }
+
+      MTLPrimitiveAccelerationStructureDescriptor *accelDesc =
+          [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+      accelDesc.geometryDescriptors = geom_descs;
+      if (extended_limits) {
+        accelDesc.usage |= MTLAccelerationStructureUsageExtendedLimits;
+      }
+      if (@available(macos 26.0, *)) {
+        accelDesc.usage |= MTLAccelerationStructureUsagePreferFastIntersection;
+      }
+
+      MTLAccelerationStructureSizes accelSizes = [mtl_device
+          accelerationStructureSizesWithDescriptor:accelDesc];
+      id<MTLAccelerationStructure> group_uncomp = [mtl_device
+          newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
+      id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
+                                                         options:MTLResourceStorageModePrivate];
+      id<MTLBuffer> sizeBuf = [mtl_device newBufferWithLength:8
+                                                      options:MTLResourceStorageModeShared];
+      id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
+      id<MTLAccelerationStructureCommandEncoder> accelEnc =
+          [accelCommands accelerationStructureCommandEncoder];
+      [accelEnc buildAccelerationStructure:group_uncomp
+                                descriptor:accelDesc
+                             scratchBuffer:scratchBuf
+                       scratchBufferOffset:0];
+      [accelEnc writeCompactedAccelerationStructureSize:group_uncomp
+                                               toBuffer:sizeBuf
+                                                 offset:0
+                                           sizeDataType:MTLDataTypeULong];
+      [accelEnc endEncoding];
+      [accelCommands commit];
+      [accelCommands waitUntilCompleted];
+
+      const uint64_t comp_size = *(uint64_t *)sizeBuf.contents;
+      id<MTLAccelerationStructure> group_blas_as = [mtl_device
+          newAccelerationStructureWithSize:comp_size];
+      id<MTLCommandBuffer> compCmds = [queue commandBuffer];
+      id<MTLAccelerationStructureCommandEncoder> compEnc =
+          [compCmds accelerationStructureCommandEncoder];
+      [compEnc copyAndCompactAccelerationStructure:group_uncomp
+                           toAccelerationStructure:group_blas_as];
+      [compEnc endEncoding];
+      [compCmds commit];
+      [compCmds waitUntilCompleted];
+
+      [group_uncomp release];
+      [sizeBuf release];
+      [scratchBuf release];
+      for (id<MTLBuffer> buf : temp_buffers) {
+        [buf release];
+      }
+
+      sss_group_tlas_array[g - 1] = group_blas_as;
+      continue;
+    }
+
+    NSMutableArray *group_blas = [NSMutableArray array];
+    unordered_map<const BVHMetal *, int> local_blas_map;
+    auto get_local_blas_index = [&](const BVHMetal *blas) {
+      auto it = local_blas_map.find(blas);
+      if (it != local_blas_map.end()) {
+        return it->second;
+      }
+      int idx = (int)[group_blas count];
+      local_blas_map[blas] = idx;
+      [group_blas addObject:blas->accel_struct];
+      return idx;
+    };
+
+    const size_t instance_size = use_instance_motion ?
+                                     sizeof(MTLAccelerationStructureMotionInstanceDescriptor) :
+                                     sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+    id<MTLBuffer> instanceBuf = [mtl_device
+        newBufferWithLength:member_indices.size() * instance_size
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> motion_transforms_buf = nil;
+    MTLPackedFloat4x3 *matrix_motion_transforms = nullptr;
+#  if defined(MAC_OS_VERSION_15_0)
+    MTLComponentTransform *decomposed_motion_transforms = nullptr;
+#  endif
+    if (use_instance_motion && num_motion_transforms) {
+#  if defined(MAC_OS_VERSION_15_0)
+      if (use_pcmi) {
+        if (@available(macos 15.0, *)) {
+          motion_transforms_buf = [mtl_device
+              newBufferWithLength:num_motion_transforms * sizeof(MTLComponentTransform)
+                          options:MTLResourceStorageModeShared];
+          decomposed_motion_transforms = (MTLComponentTransform *)motion_transforms_buf.contents;
+        }
+      }
+      else
+#  endif
+      {
+        motion_transforms_buf = [mtl_device
+            newBufferWithLength:num_motion_transforms * sizeof(MTLPackedFloat4x3)
+                        options:MTLResourceStorageModeShared];
+        matrix_motion_transforms = (MTLPackedFloat4x3 *)motion_transforms_buf.contents;
+      }
+    }
+
+    uint32_t motion_transform_index = 0;
+    for (size_t k = 0; k < member_indices.size(); ++k) {
+      const int ob_idx = member_indices[k];
+      Object *ob = objects[ob_idx];
+      const BVHMetal *blas = static_cast<const BVHMetal *>(ob->get_geometry()->bvh.get());
+      const uint32_t accel_struct_index = (uint32_t)get_local_blas_index(blas);
+
+      if (use_instance_motion) {
+        MTLAccelerationStructureMotionInstanceDescriptor *instances =
+            (MTLAccelerationStructureMotionInstanceDescriptor *)[instanceBuf contents];
+        MTLAccelerationStructureMotionInstanceDescriptor &desc = instances[k];
+        desc.accelerationStructureIndex = accel_struct_index;
+        /* Store Cycles object index in userID so hits resolve directly in 1 register. */
+        desc.userID = uint32_t(ob_idx);
+        desc.mask = 0xFF;
+        desc.motionStartTime = 0.0f;
+        desc.motionEndTime = 1.0f;
+        desc.motionTransformsStartIndex = motion_transform_index;
+        desc.motionStartBorderMode = MTLMotionBorderModeVanish;
+        desc.motionEndBorderMode = MTLMotionBorderModeVanish;
+        desc.intersectionFunctionTableOffset = 0;
+        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+
+        const int key_count = (int)ob->get_motion().size();
+        if (key_count > 0) {
+          desc.motionTransformsCount = key_count;
+#  if defined(MAC_OS_VERSION_15_0)
+          if (use_pcmi) {
+            array<DecomposedTransform> decomp(key_count);
+            transform_motion_decompose(decomp.data(), ob->get_motion().data(), key_count);
+            for (int step = 0; step < key_count; ++step) {
+              decomposed_motion_transforms[motion_transform_index++] =
+                  decomposed_to_component_transform(decomp[step]);
+            }
+          }
+          else
+#  endif
+          {
+            const Transform *keys = ob->get_motion().data();
+            for (int step = 0; step < key_count; ++step) {
+              float *t = (float *)&matrix_motion_transforms[motion_transform_index++];
+              const auto *src = (const float *)&keys[step];
+              for (int c = 0; c < 12; ++c) {
+                t[c] = src[(c / 3) + 4 * (c % 3)];
+              }
+            }
+          }
+        }
+        else {
+          desc.motionTransformsCount = 1;
+#  if defined(MAC_OS_VERSION_15_0)
+          if (use_pcmi) {
+            if (ob->get_geometry()->is_instanced()) {
+              DecomposedTransform decomp;
+              transform_motion_decompose(&decomp, &ob->get_tfm(), 1);
+              decomposed_motion_transforms[motion_transform_index++] =
+                  decomposed_to_component_transform(decomp);
+            }
+            else {
+              decomposed_motion_transforms[motion_transform_index++] =
+                  component_transform_make_unit();
+            }
+          }
+          else
+#  endif
+          {
+            float *t = (float *)&matrix_motion_transforms[motion_transform_index++];
+            if (ob->get_geometry()->is_instanced()) {
+              const auto *src = (const float *)&ob->get_tfm();
+              for (int c = 0; c < 12; ++c) {
+                t[c] = src[(c / 3) + 4 * (c % 3)];
+              }
+            }
+            else {
+              memset(t, 0, sizeof(float) * 12);
+              t[0] = t[4] = t[8] = 1.0f;
+            }
+          }
+        }
+      }
+      else {
+        MTLAccelerationStructureUserIDInstanceDescriptor *instances =
+            (MTLAccelerationStructureUserIDInstanceDescriptor *)[instanceBuf contents];
+        MTLAccelerationStructureUserIDInstanceDescriptor &desc = instances[k];
+        desc.accelerationStructureIndex = accel_struct_index;
+        /* Store Cycles object index in userID so hits resolve directly in 1 register. */
+        desc.userID = uint32_t(ob_idx);
+        desc.mask = 0xFF;
+        desc.intersectionFunctionTableOffset = 0;
+        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+
+        float *t = (float *)&desc.transformationMatrix;
+        if (ob->get_geometry()->is_instanced()) {
+          const auto *src = (const float *)&ob->get_tfm();
+          for (int c = 0; c < 12; ++c) {
+            t[c] = src[(c / 3) + 4 * (c % 3)];
+          }
+        }
+        else {
+          memset(t, 0, sizeof(float) * 12);
+          t[0] = t[4] = t[8] = 1.0f;
+        }
+      }
+    }
+
+    MTLInstanceAccelerationStructureDescriptor *accelDesc =
+        [MTLInstanceAccelerationStructureDescriptor descriptor];
+    accelDesc.instanceCount = member_indices.size();
+    accelDesc.instanceDescriptorType = use_instance_motion ?
+                                           MTLAccelerationStructureInstanceDescriptorTypeMotion :
+                                           MTLAccelerationStructureInstanceDescriptorTypeUserID;
+    accelDesc.instanceDescriptorBuffer = instanceBuf;
+    accelDesc.instanceDescriptorBufferOffset = 0;
+    accelDesc.instanceDescriptorStride = instance_size;
+    accelDesc.instancedAccelerationStructures = group_blas;
+
+    if (use_instance_motion) {
+      accelDesc.motionTransformBuffer = motion_transforms_buf;
+      accelDesc.motionTransformCount = num_motion_transforms;
+#  if defined(MAC_OS_VERSION_15_0)
+      if (@available(macos 15.0, *)) {
+        accelDesc.motionTransformStride = 0;
+        accelDesc.motionTransformType = use_pcmi ? MTLTransformTypeComponent :
+                                                   MTLTransformTypePackedFloat4x3;
+      }
+#  endif
+    }
+    if (extended_limits) {
+      accelDesc.usage |= MTLAccelerationStructureUsageExtendedLimits;
+    }
+    if (!use_fast_trace_bvh) {
+      accelDesc.usage |= MTLAccelerationStructureUsagePreferFastBuild;
+    }
+    else if (@available(macos 26.0, *)) {
+      accelDesc.usage |= MTLAccelerationStructureUsagePreferFastIntersection;
+    }
+
+    MTLAccelerationStructureSizes accelSizes = [mtl_device
+        accelerationStructureSizesWithDescriptor:accelDesc];
+    id<MTLAccelerationStructure> group_tlas = [mtl_device
+        newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
+    id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
+                                                       options:MTLResourceStorageModePrivate];
+    id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
+    id<MTLAccelerationStructureCommandEncoder> accelEnc =
+        [accelCommands accelerationStructureCommandEncoder];
+    [accelEnc buildAccelerationStructure:group_tlas
+                              descriptor:accelDesc
+                           scratchBuffer:scratchBuf
+                     scratchBufferOffset:0];
+    [accelEnc endEncoding];
+    [accelCommands commit];
+    [accelCommands waitUntilCompleted];
+
+    if (motion_transforms_buf) {
+      [motion_transforms_buf release];
+    }
+    [instanceBuf release];
+    [scratchBuf release];
+
+    sss_group_tlas_array[g - 1] = group_tlas;
+  }
 }
 
 bool BVHMetal::build(Progress &progress,

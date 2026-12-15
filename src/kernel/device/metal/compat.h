@@ -386,6 +386,13 @@ struct Texture2DParamsMetal {
 struct MetalRTBlasWrapper {
   metalrt_blas_as_type blas;
 };
+struct MetalRTTlasWrapper {
+#  if defined(__METALRT_MOTION__)
+  metalrt_as_type tlas;
+#  else
+  metalrt_blas_as_type blas;
+#  endif
+};
 #endif
 
 /* Additional Metal-specific resources which aren't encoded in KernelData.
@@ -397,6 +404,7 @@ struct MetalAncillaries {
 #ifdef __KERNEL_METALRT__
   metalrt_as_type accel_struct;
   constant MetalRTBlasWrapper *blas_accel_structs;
+  constant MetalRTTlasWrapper *sss_group_tlas_structs;
   metalrt_ift_type ift_default;
   metalrt_ift_type ift_shadow;
   metalrt_ift_type ift_shadow_all;
@@ -405,6 +413,11 @@ struct MetalAncillaries {
   metalrt_ift_type ift_local_mblur;
   metalrt_blas_ift_type ift_local_single_hit;
   metalrt_ift_type ift_local_single_hit_mblur;
+#  if defined(__METALRT_MOTION__)
+  metalrt_ift_type ift_local_group_single_hit;
+#  else
+  metalrt_blas_ift_type ift_local_group_single_hit;
+#  endif
 #endif
 };
 

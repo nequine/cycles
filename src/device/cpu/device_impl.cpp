@@ -186,6 +186,10 @@ void CPUDevice::const_copy_to(const char *name, void *host, const size_t size)
      * pointer may be invalid. */
     KernelData *const data = (KernelData *)host;
     data->device_bvh = embree_traversable;
+    data->sss_group_bvhs = embree_sss_group_traversables.empty() ?
+                               nullptr :
+                               embree_sss_group_traversables.data();
+    data->num_sss_group_bvhs = (int)embree_sss_group_traversables.size();
   }
 #endif
 
@@ -300,6 +304,7 @@ void CPUDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
 #  else
       embree_traversable = bvh_embree->scene;
 #  endif
+      embree_sss_group_traversables = bvh_embree->sss_group_traversables;
     }
   }
   else

@@ -41,6 +41,14 @@ class BVHEmbree : public BVH {
 
   RTCScene scene;
 
+  /* Compact per-SSS-group Mini-TLASes referencing existing member BLASes (P2.4). */
+  vector<RTCScene> sss_group_scenes;
+#  if RTC_VERSION >= 40400
+  vector<RTCTraversable> sss_group_traversables;
+#  else
+  vector<RTCScene> sss_group_traversables;
+#  endif
+
   BVHEmbree(const BVHParams &params,
             const vector<Geometry *> &geometry,
             const vector<Object *> &objects);
@@ -48,13 +56,18 @@ class BVHEmbree : public BVH {
 
  protected:
   void add_object(Object *ob, const int i);
-  void add_instance(Object *ob, const int i);
+  void add_instance(Object *ob, const int i, RTCScene target_scene = nullptr);
   /* Atelier packed instances (docs/cycles-instancing.md). */
   void add_instance_array(Object *ob, const int i);
   void add_curves(const Object *ob, const Hair *hair, const int i);
   void add_points(const Object *ob, const PointCloud *pointcloud, const int i);
   void add_gsplats(const Object *ob, const PointCloud *pointcloud, const int i);
-  void add_triangles(const Object *ob, const Mesh *mesh, const int i);
+  void add_triangles(const Object *ob,
+                     const Mesh *mesh,
+                     const int i,
+                     RTCScene target_scene = nullptr);
+  void build_sss_group_scenes(bool dynamic, bool compact);
+  void free_sss_group_scenes();
 
  private:
   /* Atelier patch: the attach decisions build made, one entry per object
@@ -66,6 +79,7 @@ class BVHEmbree : public BVH {
    * records and not one. */
   vector<uint8_t> attachable_;
   vector<uint8_t> attached_;
+  vector<uint16_t> sss_group_indices_;
 
   /* The one cull predicate. build and attach_set_matches must agree on it,
    * so it is written once here rather than twice. */

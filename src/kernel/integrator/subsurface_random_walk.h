@@ -8,8 +8,10 @@
 
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/path_state.h"
+#include "kernel/sample/mapping.h"
 
 #include "util/color.h"
+#include "util/half.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -212,6 +214,219 @@ enum SubsurfaceWalkStatus {
 
 #  define SUBSURFACE_WALK_BOUNCE_MASK 0xffffu
 #  define SUBSURFACE_WALK_HAS_OPPOSITE (1u << 16u)
+#  define SUBSURFACE_STACK_EMPTY 0xffffffffu
+#  define SUBSURFACE_STACK_OBJ_MASK 0x00ffffffu
+
+ccl_device_forceinline uint32_t subsurface_stack_pack(const int obj, const int16_t prio)
+{
+  const uint32_t biased_prio = uint32_t(clamp(int(prio), -128, 127) + 128);
+  return (biased_prio << 24u) | (uint32_t(obj) & SUBSURFACE_STACK_OBJ_MASK);
+}
+
+ccl_device_forceinline int subsurface_stack_obj(const uint32_t entry)
+{
+  return int(entry & SUBSURFACE_STACK_OBJ_MASK);
+}
+
+ccl_device_forceinline uint32_t subsurface_stack_prio(const uint32_t entry)
+{
+  return entry >> 24u;
+}
+
+/* Register-only 4-entry priority stack (zero dynamic array indexing -> zero GPU stack spill). */
+struct SubsurfacePriorityStack4 {
+  uint32_t s0;
+  uint32_t s1;
+  uint32_t s2;
+  uint32_t s3;
+};
+
+ccl_device_forceinline int subsurface_stack4_active_object(const SubsurfacePriorityStack4 st)
+{
+  uint32_t best = st.s0;
+  if (st.s1 != SUBSURFACE_STACK_EMPTY &&
+      subsurface_stack_prio(st.s1) >= subsurface_stack_prio(best))
+  {
+    best = st.s1;
+  }
+  if (st.s2 != SUBSURFACE_STACK_EMPTY &&
+      subsurface_stack_prio(st.s2) >= subsurface_stack_prio(best))
+  {
+    best = st.s2;
+  }
+  if (st.s3 != SUBSURFACE_STACK_EMPTY &&
+      subsurface_stack_prio(st.s3) >= subsurface_stack_prio(best))
+  {
+    best = st.s3;
+  }
+  return subsurface_stack_obj(best);
+}
+
+ccl_device_forceinline void subsurface_stack4_push(ccl_private SubsurfacePriorityStack4 &st,
+                                                   const int obj,
+                                                   const int16_t prio)
+{
+  if ((st.s0 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s0) == obj) ||
+      (st.s1 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s1) == obj) ||
+      (st.s2 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s2) == obj) ||
+      (st.s3 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s3) == obj))
+  {
+    return;
+  }
+  const uint32_t entry = subsurface_stack_pack(obj, prio);
+  if (st.s1 == SUBSURFACE_STACK_EMPTY) {
+    st.s1 = entry;
+  }
+  else if (st.s2 == SUBSURFACE_STACK_EMPTY) {
+    st.s2 = entry;
+  }
+  else if (st.s3 == SUBSURFACE_STACK_EMPTY) {
+    st.s3 = entry;
+  }
+  else {
+    /* Replace lowest-priority slot if incoming medium has higher/equal priority. */
+    const uint32_t p0 = subsurface_stack_prio(st.s0);
+    const uint32_t p1 = subsurface_stack_prio(st.s1);
+    const uint32_t p2 = subsurface_stack_prio(st.s2);
+    const uint32_t p3 = subsurface_stack_prio(st.s3);
+    const uint32_t pn = subsurface_stack_prio(entry);
+    uint32_t pmin = p0;
+    int min_slot = 0;
+    if (p1 < pmin) {
+      pmin = p1;
+      min_slot = 1;
+    }
+    if (p2 < pmin) {
+      pmin = p2;
+      min_slot = 2;
+    }
+    if (p3 < pmin) {
+      pmin = p3;
+      min_slot = 3;
+    }
+    if (pn >= pmin) {
+      if (min_slot == 0) {
+        st.s0 = entry;
+      }
+      else if (min_slot == 1) {
+        st.s1 = entry;
+      }
+      else if (min_slot == 2) {
+        st.s2 = entry;
+      }
+      else {
+        st.s3 = entry;
+      }
+    }
+  }
+}
+
+/* Returns: 0 = not found, 1 = popped (stack still non-empty), 2 = popped (stack now empty -> air). */
+ccl_device_forceinline int subsurface_stack4_pop(ccl_private SubsurfacePriorityStack4 &st,
+                                                 const int obj)
+{
+  if (st.s0 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s0) == obj) {
+    st.s0 = st.s1;
+    st.s1 = st.s2;
+    st.s2 = st.s3;
+    st.s3 = SUBSURFACE_STACK_EMPTY;
+    return (st.s0 == SUBSURFACE_STACK_EMPTY) ? 2 : 1;
+  }
+  if (st.s1 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s1) == obj) {
+    st.s1 = st.s2;
+    st.s2 = st.s3;
+    st.s3 = SUBSURFACE_STACK_EMPTY;
+    return 1;
+  }
+  if (st.s2 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s2) == obj) {
+    st.s2 = st.s3;
+    st.s3 = SUBSURFACE_STACK_EMPTY;
+    return 1;
+  }
+  if (st.s3 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s3) == obj) {
+    st.s3 = SUBSURFACE_STACK_EMPTY;
+    return 1;
+  }
+  return 0;
+}
+
+ccl_device_inline float3 subsurface_hit_world_normal(KernelGlobals kg,
+                                                     const int hit_object,
+                                                     const int hit_prim,
+                                                     const float time)
+{
+  const int position_offset = kernel_data_fetch(objects, hit_object).position_offset;
+  const packed_uint3 vindex = kernel_data_fetch(tri_vindex, hit_prim);
+  const float3 v0 = float3(kernel_data_fetch(tri_verts, position_offset + vindex.x));
+  const float3 v1 = float3(kernel_data_fetch(tri_verts, position_offset + vindex.y));
+  const float3 v2 = float3(kernel_data_fetch(tri_verts, position_offset + vindex.z));
+
+  const uint object_flag = kernel_data_fetch(object_flag, hit_object);
+  float3 Ng = object_negative_scale_applied(object_flag) ? cross(v2 - v0, v1 - v0) :
+                                                           cross(v1 - v0, v2 - v0);
+  if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+#  ifdef __OBJECT_MOTION__
+    Transform itfm;
+    object_fetch_transform_motion_test(kg, hit_object, time, &itfm);
+#  else
+    (void)time;
+    const Transform itfm = object_fetch_transform(kg, hit_object, OBJECT_INVERSE_TRANSFORM);
+#  endif
+    Ng = transform_direction_transposed(&itfm, Ng);
+  }
+  return safe_normalize(Ng);
+}
+
+ccl_device_inline void subsurface_load_medium(KernelGlobals kg,
+                                              IntegratorState state,
+                                              const int active_object,
+                                              const int entry_object,
+                                              ccl_private Spectrum &sigma_t_out,
+                                              ccl_private Spectrum &alpha_out,
+                                              ccl_private Spectrum &sigma_s_out,
+                                              ccl_private float &anisotropy_out,
+                                              ccl_private Spectrum &sigma_t_star_out,
+                                              ccl_private Spectrum &sigma_s_star_out,
+                                              ccl_private float &diffusion_length_out,
+                                              ccl_private float &phase_log_out,
+                                              ccl_private float &guided_fraction_out)
+{
+  if (active_object == entry_object) {
+    const Spectrum albedo = INTEGRATOR_STATE(state, subsurface, albedo);
+    const Spectrum radius = INTEGRATOR_STATE(state, subsurface, radius);
+    float anisotropy = INTEGRATOR_STATE(state, subsurface, anisotropy);
+    bool van_de_hulst;
+    if (anisotropy >= 1.0f) {
+      anisotropy -= 2.0f;
+      van_de_hulst = anisotropy < 0.0f;
+    }
+    else {
+      van_de_hulst = true;
+    }
+    Spectrum dummy_tp = one_spectrum();
+    subsurface_random_walk_coefficients(
+        albedo, radius, anisotropy, van_de_hulst, false, &sigma_t_out, &alpha_out, &dummy_tp);
+    anisotropy_out = anisotropy;
+  }
+  else {
+    const KernelSubsurfaceProxy proxy = kernel_data_fetch(object_sss_proxy, active_object);
+    sigma_t_out = max(packed_half3_to_float3(proxy.sigma_t), make_float3(1e-4f, 1e-4f, 1e-4f));
+    const float q0 = float(proxy.c0) * (1.0f / 255.0f);
+    const float q1 = float(proxy.c1) * (1.0f / 255.0f);
+    const float q2 = float(proxy.c2) * (1.0f / 255.0f);
+    alpha_out = clamp(make_float3(1.0f - q0 * q0, 1.0f - q1 * q1, 1.0f - q2 * q2),
+                      make_spectrum(1e-4f),
+                      make_spectrum(0.999999f));
+    anisotropy_out = clamp(float(proxy.anisotropy) * (1.0f / 127.0f), -0.99f, 0.99f);
+  }
+
+  sigma_s_out = sigma_t_out * alpha_out;
+  sigma_s_star_out = sigma_s_out * (1.0f - anisotropy_out);
+  sigma_t_star_out = sigma_t_out - sigma_s_out + sigma_s_star_out;
+  diffusion_length_out = diffusion_length_dwivedi(fmaxf(reduce_max(alpha_out), 0.2f));
+  phase_log_out = logf((diffusion_length_out + 1.0f) / (diffusion_length_out - 1.0f));
+  guided_fraction_out = 1.0f - fmaxf(0.5f, powf(fabsf(anisotropy_out), 0.125f));
+}
 
 ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
                                                               IntegratorState state,
@@ -241,10 +456,8 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
 #  else
   (void)work_size;
   const int start_bounce = 0;
-  const int end_bounce = BSSRDF_MAX_BOUNCES;
 #  endif
 
-  /* Setup ray. */
 #  ifdef __KERNEL_GPU__
   if (start_bounce == 0) {
     ray.P = P;
@@ -272,62 +485,85 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
 
-  /* Convert subsurface to volume coefficients.
-   * The single-scattering albedo is named alpha to avoid confusion with the surface albedo. */
-  const Spectrum albedo = INTEGRATOR_STATE(state, subsurface, albedo);
-  const Spectrum radius = INTEGRATOR_STATE(state, subsurface, radius);
-  float anisotropy = INTEGRATOR_STATE(state, subsurface, anisotropy);
-
-  bool van_de_hulst;
-  if (anisotropy >= 1.0f) {
-    /* Legacy random walk was mapped from (-1, 1) to (1, 3) when stored in integrator state.
-     * Remap to the original value. */
-    anisotropy -= 2.0f;
-    /* Legacy mapping doesn't support negative range, use Van de Hulst instead. */
-    van_de_hulst = anisotropy < 0.0f;
-  }
-  else {
-    /* Use Van de Hulst mapping for the new random walk model. */
-    van_de_hulst = true;
-  }
-
-  Spectrum sigma_t;
+  Spectrum sigma_t_org;
   Spectrum alpha;
   Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
-  subsurface_random_walk_coefficients(
-      albedo, radius, anisotropy, van_de_hulst, start_bounce == 0, &sigma_t, &alpha, &throughput);
-  const Spectrum sigma_s = sigma_t * alpha;
+  float anisotropy_org;
+  {
+    const Spectrum albedo = INTEGRATOR_STATE(state, subsurface, albedo);
+    const Spectrum radius = INTEGRATOR_STATE(state, subsurface, radius);
+    float anisotropy = INTEGRATOR_STATE(state, subsurface, anisotropy);
+    bool van_de_hulst;
+    if (anisotropy >= 1.0f) {
+      anisotropy -= 2.0f;
+      van_de_hulst = anisotropy < 0.0f;
+    }
+    else {
+      van_de_hulst = true;
+    }
+    subsurface_random_walk_coefficients(albedo,
+                                        radius,
+                                        anisotropy,
+                                        van_de_hulst,
+                                        start_bounce == 0,
+                                        &sigma_t_org,
+                                        &alpha,
+                                        &throughput);
+    anisotropy_org = anisotropy;
+  }
+  Spectrum sigma_s_org = sigma_t_org * alpha;
 
-  /* Theoretically it should be better to use the exact alpha for the channel we're sampling at
-   * each bounce, but in practice there doesn't seem to be a noticeable difference in exchange
-   * for making the code significantly more complex and slower (if direction sampling depends on
-   * the sampled channel, we need to compute its PDF per-channel and consider it for MIS later on).
-   *
-   * Since the strength of the guided sampling increases as alpha gets lower, using a value that
-   * is too low results in fireflies while one that's too high just gives a bit more noise.
-   * Therefore, the code here uses the highest of the three albedos to be safe. */
-  const float diffusion_length = diffusion_length_dwivedi(reduce_max(alpha));
-
+  float diffusion_length = diffusion_length_dwivedi(reduce_max(alpha));
   if (diffusion_length == 1.0f) {
-    /* With specific values of alpha the length might become 1, which in asymptotic makes phase to
-     * be infinite. After first bounce it will cause throughput to be 0. Do early output, avoiding
-     * numerical issues and extra unneeded work. */
     return SUBSURFACE_WALK_TERMINATED;
   }
 
-  /* Precompute term for phase sampling. */
-  const float phase_log = logf((diffusion_length + 1.0f) / (diffusion_length - 1.0f));
+  float phase_log = logf((diffusion_length + 1.0f) / (diffusion_length - 1.0f));
 
-  /* Modify state for RNGs, decorrelated from other paths. */
   path_state_rng_scramble(&rng_state, 0xdeadbeef);
 #  ifdef __KERNEL_GPU__
   rng_state.rng_offset += uint32_t(start_bounce) * PRNG_BOUNCE_NUM;
 #  endif
 
-  /* Random walk until we hit the surface again. */
+  /* Nested SSS group state (compile-time dead-code eliminated on Metal when
+   * kernel_data.bvh.have_sss_groups == 0). */
+  const uint16_t group_index = kernel_data.bvh.have_sss_groups ?
+                                   kernel_data_fetch(object_sss_proxy, object).group_index :
+                                   0u;
+  SubsurfacePriorityStack4 priority_stack;
+  int active_object = object;
+  if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
+#  ifdef __KERNEL_GPU__
+    if (start_bounce > 0) {
+      const uint4 saved_stack = INTEGRATOR_STATE(state, subsurface, walk_stack);
+      priority_stack.s0 = saved_stack.x;
+      priority_stack.s1 = saved_stack.y;
+      priority_stack.s2 = saved_stack.z;
+      priority_stack.s3 = saved_stack.w;
+      active_object = subsurface_stack4_active_object(priority_stack);
+    }
+    else
+#  endif
+    {
+      priority_stack.s0 = subsurface_stack_pack(
+          object, kernel_data_fetch(object_sss_proxy, object).priority);
+      priority_stack.s1 = SUBSURFACE_STACK_EMPTY;
+      priority_stack.s2 = SUBSURFACE_STACK_EMPTY;
+      priority_stack.s3 = SUBSURFACE_STACK_EMPTY;
+    }
+  }
+  else {
+    priority_stack.s0 = SUBSURFACE_STACK_EMPTY;
+    priority_stack.s1 = SUBSURFACE_STACK_EMPTY;
+    priority_stack.s2 = SUBSURFACE_STACK_EMPTY;
+    priority_stack.s3 = SUBSURFACE_STACK_EMPTY;
+  }
+  bool skip_scatter_dir = (start_bounce == 0);
+
   bool hit = false;
   bool terminated = false;
 #  ifdef __KERNEL_GPU__
+  int yield_bounce = 0;
   bool have_opposite_interface = (start_bounce > 0) &&
                                  ((walk_state & SUBSURFACE_WALK_HAS_OPPOSITE) != 0u);
   float opposite_distance = (start_bounce > 0) ?
@@ -338,78 +574,86 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   float opposite_distance = 0.0f;
 #  endif
 
-  /* TODO: Disable for `alpha > 0.999` or so? */
-  /* Our heuristic, a compromise between guiding and classic. */
-  const float guided_fraction =
+  float guided_fraction_org = 1.0f - fmaxf(0.5f, powf(fabsf(anisotropy_org), 0.125f));
 #  ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
-      (start_bounce > SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) ?
-          0.75f :
-#  endif
-          (1.0f - fmaxf(0.5f, powf(fabsf(anisotropy), 0.125f)));
-
-#  ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
-  const Spectrum sigma_s_star = sigma_s * (1.0f - anisotropy);
-  const Spectrum sigma_t_star = sigma_t - sigma_s + sigma_s_star;
-  const Spectrum sigma_t_org = sigma_t;
-  const Spectrum sigma_s_org = sigma_s;
-  const float anisotropy_org = anisotropy;
-  const float guided_fraction_org = guided_fraction;
+  Spectrum sigma_s_star = sigma_s_org * (1.0f - anisotropy_org);
+  Spectrum sigma_t_star = sigma_t_org - sigma_s_org + sigma_s_star;
 #  endif
 
-  for (int bounce = start_bounce; bounce < end_bounce; bounce++) {
-    /* Advance random number offset. */
+#  ifdef __KERNEL_GPU__
+  if (kernel_data.bvh.have_sss_groups && group_index > 0u && start_bounce > 0 &&
+      active_object != object)
+  {
+    Spectrum tmp_t_star, tmp_s_star;
+    subsurface_load_medium(kg,
+                           state,
+                           active_object,
+                           object,
+                           sigma_t_org,
+                           alpha,
+                           sigma_s_org,
+                           anisotropy_org,
+#    ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
+                           sigma_t_star,
+                           sigma_s_star,
+#    else
+                           tmp_t_star,
+                           tmp_s_star,
+#    endif
+                           diffusion_length,
+                           phase_log,
+                           guided_fraction_org);
+    (void)tmp_t_star;
+    (void)tmp_s_star;
+  }
+#  endif
+
+  for (int bounce = start_bounce; bounce < BSSRDF_MAX_BOUNCES; bounce++) {
     rng_state.rng_offset += PRNG_BOUNCE_NUM;
 
 #  ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
-    // shadow with local variables according to depth
-    float anisotropy;
-    float guided_fraction;
-    Spectrum sigma_s;
-    Spectrum sigma_t;
+    float cur_anisotropy;
+    float cur_guided_fraction;
+    Spectrum cur_sigma_s;
+    Spectrum cur_sigma_t;
     if (bounce <= SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) {
-      anisotropy = anisotropy_org;
-      guided_fraction = guided_fraction_org;
-      sigma_t = sigma_t_org;
-      sigma_s = sigma_s_org;
+      cur_anisotropy = anisotropy_org;
+      cur_guided_fraction = guided_fraction_org;
+      cur_sigma_t = sigma_t_org;
+      cur_sigma_s = sigma_s_org;
     }
     else {
-      anisotropy = 0.0f;
-      guided_fraction = 0.75f;  // back to isotropic heuristic from Blender
-      sigma_t = sigma_t_star;
-      sigma_s = sigma_s_star;
+      cur_anisotropy = 0.0f;
+      cur_guided_fraction = 0.75f;
+      cur_sigma_t = sigma_t_star;
+      cur_sigma_s = sigma_s_star;
     }
+#  else
+    const float cur_anisotropy = anisotropy_org;
+    const float cur_guided_fraction = guided_fraction_org;
+    const Spectrum cur_sigma_t = sigma_t_org;
+    const Spectrum cur_sigma_s = sigma_s_org;
 #  endif
 
-    /* Sample color channel, use MIS with balance heuristic. */
     float rchannel = path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_COLOR_CHANNEL);
     Spectrum channel_pdf;
     const int channel = volume_sample_channel(alpha, throughput, &rchannel, &channel_pdf);
-    float sample_sigma_t = volume_channel_get(sigma_t, channel);
+    float sample_sigma_t = volume_channel_get(cur_sigma_t, channel);
     const float randt = path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_SCATTER_DISTANCE);
 
-    /* We need the result of the ray-cast to compute the full guided PDF, so just remember the
-     * relevant terms to avoid recomputing them later. */
     float backward_fraction = 0.0f;
     float forward_pdf_factor = 0.0f;
     float forward_stretching = 1.0f;
     float backward_pdf_factor = 0.0f;
     float backward_stretching = 1.0f;
 
-    /* For the initial ray, we already know the direction, so just do classic distance sampling. */
-    if (bounce > 0) {
-      /* Decide whether we should use guided or classic sampling. */
+    const bool sample_scatter_dir = !skip_scatter_dir;
+    if (sample_scatter_dir) {
       const bool guided = (path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_GUIDE_STRATEGY) <
-                           guided_fraction);
+                           cur_guided_fraction);
 
-      /* Determine if we want to sample away from the incoming interface.
-       * This only happens if we found a nearby opposite interface, and the probability for it
-       * depends on how close we are to it already.
-       * This probability term comes from the recorded presentation of [3]. */
       bool guide_backward = false;
       if (have_opposite_interface) {
-        /* Compute distance of the random walk between the tangent plane at the starting point
-         * and the assumed opposite interface (the parallel plane that contains the point we
-         * found in our ray query for the opposite side). */
         const float x = clamp(dot(ray.P - P, -N), 0.0f, opposite_distance);
         backward_fraction = 1.0f /
                             (1.0f + expf((opposite_distance - 2.0f * x) / diffusion_length));
@@ -417,42 +661,30 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
                          backward_fraction;
       }
 
-      /* Sample scattering direction. */
       const float2 rand_scatter = path_state_rng_2D(kg, &rng_state, PRNG_SUBSURFACE_BSDF);
       float cos_theta;
       float hg_pdf;
       if (guided) {
         cos_theta = sample_phase_dwivedi(diffusion_length, phase_log, rand_scatter.x);
-        /* The backwards guiding distribution is just mirrored along `sd->N`, so swapping the
-         * sign here is enough to sample from that instead. */
         if (guide_backward) {
           cos_theta = -cos_theta;
         }
         const float3 newD = direction_from_cosine(N, cos_theta, rand_scatter.y);
-        hg_pdf = phase_henyey_greenstein(dot(ray.D, newD), anisotropy);
+        hg_pdf = phase_henyey_greenstein(dot(ray.D, newD), cur_anisotropy);
         ray.D = newD;
       }
       else {
         const float3 newD = phase_henyey_greenstein_sample(
-            ray.D, anisotropy, rand_scatter, &hg_pdf);
+            ray.D, cur_anisotropy, rand_scatter, &hg_pdf);
         cos_theta = dot(newD, N);
         ray.D = newD;
       }
 
-      /* Compute PDF factor caused by phase sampling (as the ratio of guided / classic).
-       * Since phase sampling is channel-independent, we can get away with applying a factor
-       * to the guided PDF, which implicitly means pulling out the classic PDF term and letting
-       * it cancel with an equivalent term in the numerator of the full estimator.
-       * For the backward PDF, we again reuse the same probability distribution with a sign swap.
-       */
       forward_pdf_factor = M_1_2PI_F * eval_phase_dwivedi(diffusion_length, phase_log, cos_theta) /
                            hg_pdf;
       backward_pdf_factor = M_1_2PI_F *
                             eval_phase_dwivedi(diffusion_length, phase_log, -cos_theta) / hg_pdf;
 
-      /* Prepare distance sampling.
-       * For the backwards case, this also needs the sign swapped since now directions against
-       * `sd->N` (and therefore with negative cos_theta) are preferred. */
       forward_stretching = (1.0f - cos_theta / diffusion_length);
       backward_stretching = (1.0f + cos_theta / diffusion_length);
       if (guided) {
@@ -460,23 +692,28 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       }
     }
 
-    /* Sample distance along ray. */
     float t = -logf(1.0f - randt) / sample_sigma_t;
 
-    /* On the first bounce, we use the ray-cast to check if the opposite side is nearby.
-     * If yes, we will later use backwards guided sampling in order to have a decent
-     * chance of connecting to it.
-     * TODO: Maybe use less than 10 times the mean free path? */
     if (bounce == 0) {
-      ray.tmax = max(t, 10.0f / (reduce_min(sigma_t)));
+      ray.tmax = max(t, 10.0f / (reduce_min(cur_sigma_t)));
     }
     else {
       ray.tmax = t;
-      /* After the first bounce the object can intersect the same surface again */
-      ray.self.object = OBJECT_NONE;
-      ray.self.prim = PRIM_NONE;
+      if (sample_scatter_dir) {
+        ray.self.object = OBJECT_NONE;
+        ray.self.prim = PRIM_NONE;
+      }
     }
-    scene_intersect_local<true>(kg, &ray, &ss_isect, object, nullptr, 1);
+
+    /* On MetalRT when have_sss_groups == 1, scene_intersect_local_group handles BOTH grouped
+     * (group_index > 0) and ungrouped (group_index == 0) via ONE single 1-level BLAS intersector
+     * call site; when have_sss_groups == 0, dead-code elimination leaves only single-BLAS. */
+    if (kernel_data.bvh.have_sss_groups) {
+      scene_intersect_local_group(kg, &ray, &ss_isect, object, int(group_index));
+    }
+    else {
+      scene_intersect_local<true>(kg, &ray, &ss_isect, object, nullptr, 1);
+    }
     hit = (ss_isect.num_hits > 0);
 
     if (hit) {
@@ -484,68 +721,164 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
     }
 
     if (bounce == 0) {
-      /* Check if we hit the opposite side. */
       if (hit) {
-        have_opposite_interface = true;
-        opposite_distance = dot(ray.P + ray.tmax * ray.D - P, -N);
+        if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
+          const int probe_obj = ss_isect.hits[0].object;
+          const KernelSubsurfaceProxy probe_proxy = kernel_data_fetch(object_sss_proxy, probe_obj);
+          if ((probe_proxy.flags & SUBSURFACE_PROXY_TRANSLUCENT) != 0 && probe_obj == object) {
+            const float3 probe_Ng = subsurface_hit_world_normal(
+                kg, probe_obj, ss_isect.hits[0].prim, time);
+            if (dot(probe_Ng, ray.D) > 0.0f) {
+              have_opposite_interface = true;
+              opposite_distance = dot(ray.P + ray.tmax * ray.D - P, -N);
+            }
+          }
+        }
+        else {
+          have_opposite_interface = true;
+          opposite_distance = dot(ray.P + ray.tmax * ray.D - P, -N);
+        }
       }
-      /* Apart from the opposite side check, we were supposed to only trace up to distance t,
-       * so check if there would have been a hit in that case. */
-      hit = ray.tmax < t;
+      hit = hit && (ray.tmax < t);
     }
 
-    /* Use the distance to the exit point for the throughput update if we found one. */
     if (hit) {
       t = ray.tmax;
     }
 
-    /* Advance to new scatter location. */
     ray.P += t * ray.D;
 
     Spectrum transmittance;
-    Spectrum pdf = subsurface_random_walk_pdf(sigma_t, t, hit, &transmittance);
-    if (bounce > 0) {
-      /* Compute PDF just like we do for classic sampling, but with the stretched sigma_t. */
+    Spectrum pdf = subsurface_random_walk_pdf(cur_sigma_t, t, hit, &transmittance);
+    if (sample_scatter_dir) {
       Spectrum guided_pdf = subsurface_random_walk_pdf(
-          forward_stretching * sigma_t, t, hit, nullptr);
+          forward_stretching * cur_sigma_t, t, hit, nullptr);
 
       if (have_opposite_interface) {
-        /* First step of MIS: Depending on geometry we might have two methods for guided
-         * sampling, so perform MIS between them. */
         const Spectrum back_pdf = subsurface_random_walk_pdf(
-            backward_stretching * sigma_t, t, hit, nullptr);
+            backward_stretching * cur_sigma_t, t, hit, nullptr);
         guided_pdf = mix(
             guided_pdf * forward_pdf_factor, back_pdf * backward_pdf_factor, backward_fraction);
       }
       else {
-        /* Just include phase sampling factor otherwise. */
         guided_pdf *= forward_pdf_factor;
       }
 
-      /* Now we apply the MIS balance heuristic between the classic and guided sampling. */
-      pdf = mix(pdf, guided_pdf, guided_fraction);
+      pdf = mix(pdf, guided_pdf, cur_guided_fraction);
     }
 
-    /* Finally, we're applying MIS again to combine the three color channels.
-     * Altogether, the MIS computation combines up to nine different estimators:
-     * {classic, guided, backward_guided} x {r, g, b} */
-    throughput *= (hit ? transmittance : sigma_s * transmittance) / dot(channel_pdf, pdf);
+    throughput *= (hit ? transmittance : cur_sigma_s * transmittance) / dot(channel_pdf, pdf);
+    skip_scatter_dir = false;
 
     if (hit) {
-      /* If we hit the surface, we are done. */
-      break;
+      if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
+        const int hit_obj = ss_isect.hits[0].object;
+        const int hit_prim = ss_isect.hits[0].prim;
+        const KernelSubsurfaceProxy hit_proxy = kernel_data_fetch(object_sss_proxy, hit_obj);
+        const float3 Ng_world = subsurface_hit_world_normal(kg, hit_obj, hit_prim, time);
+        const bool entering = (dot(Ng_world, ray.D) < 0.0f);
+
+        if ((hit_proxy.flags & SUBSURFACE_PROXY_OPAQUE) != 0) {
+          const float3 N_refl = entering ? Ng_world : -Ng_world;
+          const Spectrum blocker_albedo = make_float3(float(hit_proxy.c0) * (1.0f / 255.0f),
+                                                      float(hit_proxy.c1) * (1.0f / 255.0f),
+                                                      float(hit_proxy.c2) * (1.0f / 255.0f));
+          throughput *= blocker_albedo;
+          if (reduce_max(throughput) < VOLUME_THROUGHPUT_EPSILON) {
+            hit = false;
+            terminated = true;
+            break;
+          }
+
+          const float2 rand_refl = path_state_rng_2D(
+              kg, &rng_state, PRNG_SUBSURFACE_BLOCKER_REFLECT);
+          float3 refl_D;
+          float refl_pdf;
+          sample_cos_hemisphere(N_refl, rand_refl, &refl_D, &refl_pdf);
+          ray.P = ray_offset(ray.P, N_refl);
+          ray.D = refl_D;
+          ray.self.object = hit_obj;
+          ray.self.prim = hit_prim;
+          skip_scatter_dir = true;
+          hit = false;
+        }
+        else {
+          bool check_medium_change = false;
+          if (entering) {
+            subsurface_stack4_push(priority_stack, hit_obj, hit_proxy.priority);
+            ray.P = ray_offset(ray.P, -Ng_world);
+            ray.self.object = hit_obj;
+            ray.self.prim = hit_prim;
+            skip_scatter_dir = true;
+            hit = false;
+            check_medium_change = true;
+          }
+          else {
+            const int pop_res = subsurface_stack4_pop(priority_stack, hit_obj);
+            if (pop_res == 2) {
+              /* Exited outermost translucent surface into air. */
+              break;
+            }
+            ray.P = ray_offset(ray.P, Ng_world);
+            ray.self.object = hit_obj;
+            ray.self.prim = hit_prim;
+            skip_scatter_dir = true;
+            hit = false;
+            check_medium_change = (pop_res == 1);
+          }
+
+          if (check_medium_change) {
+            const int new_active = subsurface_stack4_active_object(priority_stack);
+            if (new_active != active_object) {
+              active_object = new_active;
+              Spectrum tmp_t_star, tmp_s_star;
+              subsurface_load_medium(kg,
+                                     state,
+                                     active_object,
+                                     object,
+                                     sigma_t_org,
+                                     alpha,
+                                     sigma_s_org,
+                                     anisotropy_org,
+#  ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
+                                     sigma_t_star,
+                                     sigma_s_star,
+#  else
+                                     tmp_t_star,
+                                     tmp_s_star,
+#  endif
+                                     diffusion_length,
+                                     phase_log,
+                                     guided_fraction_org);
+              (void)tmp_t_star;
+              (void)tmp_s_star;
+            }
+          }
+        }
+      }
+      else {
+        break;
+      }
     }
+
     if (reduce_max(throughput) < VOLUME_THROUGHPUT_EPSILON) {
-      /* Avoid unnecessary work and precision issue when throughput gets really small. */
       terminated = true;
       break;
     }
+
+#  ifdef __KERNEL_GPU__
+    if (use_step_cap && (bounce + 1) >= end_bounce && (bounce + 1) < BSSRDF_MAX_BOUNCES &&
+        !skip_scatter_dir)
+    {
+      yield_bounce = bounce + 1;
+      break;
+    }
+#  endif
   }
 
   if (hit) {
     kernel_assert(isfinite_safe(throughput));
 
-    /* TODO(lukas): Which PDF should we report here? Entry bounce? The random walk? Just 1.0? */
     guiding_record_bssrdf_bounce(
         kg,
         state,
@@ -553,23 +886,28 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
         N,
         D,
         safe_divide_color(throughput, INTEGRATOR_STATE(state, path, throughput)),
-        albedo);
+        INTEGRATOR_STATE(state, subsurface, albedo));
 
     INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
     return SUBSURFACE_WALK_HIT;
   }
 
 #  ifdef __KERNEL_GPU__
-  if (!terminated && end_bounce < BSSRDF_MAX_BOUNCES) {
-    /* Yield after this step slice so long walks compact densely on the next GPU pass. */
+  if (!terminated && yield_bounce > 0 && yield_bounce < BSSRDF_MAX_BOUNCES) {
     INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
     INTEGRATOR_STATE_WRITE(state, subsurface, walk_P) = ray.P;
     INTEGRATOR_STATE_WRITE(state, subsurface, walk_D) = ray.D;
     INTEGRATOR_STATE_WRITE(state, subsurface, opposite_distance) = opposite_distance;
     INTEGRATOR_STATE_WRITE(state, subsurface, walk_state) =
-        uint32_t(end_bounce) | (have_opposite_interface ? SUBSURFACE_WALK_HAS_OPPOSITE : 0u);
+        uint32_t(yield_bounce) | (have_opposite_interface ? SUBSURFACE_WALK_HAS_OPPOSITE : 0u);
+    if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
+      INTEGRATOR_STATE_WRITE(state, subsurface, walk_stack) = make_uint4(
+          priority_stack.s0, priority_stack.s1, priority_stack.s2, priority_stack.s3);
+    }
     return SUBSURFACE_WALK_CONTINUE;
   }
+#  else
+  (void)terminated;
 #  endif
 
   return SUBSURFACE_WALK_TERMINATED;

@@ -416,7 +416,10 @@ void HdCyclesMesh::Gather(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits)
     for (const HdInterpolation interpolation : interpolations) {
       for (const TfToken &primvarName : PrimvarNamesAtInterpolation(primvars, interpolation)) {
         // Skip special primvars that are handled separately
-        if (primvarName == HdTokens->points || primvarName == HdTokens->normals) {
+        if (primvarName == HdTokens->points || primvarName == HdTokens->normals ||
+            primvarName == TfToken("cycles:sss_group_id") ||
+            primvarName == TfToken("cycles:sss_priority"))
+        {
           continue;
         }
 

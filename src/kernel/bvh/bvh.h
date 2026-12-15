@@ -327,6 +327,33 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
   kernel_assert(false);
   return false;
 }
+
+ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
+                                                      const ccl_private Ray *ray,
+                                                      ccl_private LocalIntersection *local_isect,
+                                                      const int local_object,
+                                                      const int group_index)
+{
+  if (!intersection_ray_valid(ray)) {
+    if (local_isect) {
+      local_isect->num_hits = 0;
+    }
+    return false;
+  }
+
+#    ifdef __EMBREE__
+  IF_USING_EMBREE
+  {
+    if (kernel_data.device_bvh && kernel_data.sss_group_bvhs && group_index > 0 &&
+        group_index <= kernel_data.num_sss_group_bvhs)
+    {
+      return kernel_embree_intersect_local_group(kg, ray, local_isect, group_index);
+    }
+  }
+#    endif
+
+  return scene_intersect_local<true>(kg, ray, local_isect, local_object, nullptr, 1);
+}
 #  endif
 
 /* Volume BVH traversal, for initializing or updating the volume stack. */

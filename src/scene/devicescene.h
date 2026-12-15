@@ -44,6 +44,9 @@ class DeviceScene {
   device_vector<DecomposedTransform> object_motion;
   device_vector<uint> object_flag;
   device_vector<uint> object_prim_offset;
+  device_vector<KernelSubsurfaceProxy> object_sss_proxy;
+  device_vector<int> sss_group_geom_offset;
+  device_vector<int> sss_group_geom_object;
   /* Atelier packed instances: per-instance transforms of prototype objects
    * (docs/cycles-instancing.md), indexed by KernelObject::instance_offset
    * plus the hit's instance id. */

@@ -25,6 +25,7 @@
 #include <pxr/imaging/hd/dataSource.h>
 #include <pxr/imaging/hd/materialBindingSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
+#include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/xformSchema.h>
@@ -231,6 +232,58 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         const VtValue value = ds->GetValue(0.0f);
         if (value.IsHolding<int>()) {
           blocker_shadow_set = value.UncheckedGet<int>();
+        }
+      }
+    }
+  }
+
+  /* Nested SSS group membership and priority (P2.4): read constant primvars
+   * primvars:cycles:sss_group_id / primvars:cycles:sss_priority (or cycles:sss container). */
+  int sss_group_id = 0;
+  int sss_priority = 0;
+  bool have_sss_group_attrs = false;
+  if (prim.dataSource) {
+    auto extract_int = [](const VtValue &value, int &out) -> bool {
+      if (value.IsHolding<int>()) {
+        out = value.UncheckedGet<int>();
+        return true;
+      }
+      if (value.IsHolding<VtIntArray>()) {
+        const VtIntArray &arr = value.UncheckedGet<VtIntArray>();
+        if (!arr.empty()) {
+          out = arr[0];
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+    if (primvars) {
+      const VtValue gid_val = ReadPrimvar(primvars, TfToken("cycles:sss_group_id"));
+      if (extract_int(gid_val, sss_group_id)) {
+        have_sss_group_attrs = true;
+      }
+      const VtValue prio_val = ReadPrimvar(primvars, TfToken("cycles:sss_priority"));
+      if (extract_int(prio_val, sss_priority)) {
+        have_sss_group_attrs = true;
+      }
+    }
+    if (const HdContainerDataSourceHandle sssDs =
+            HdContainerDataSource::Cast(prim.dataSource->Get(TfToken("cycles:sss"))))
+    {
+      if (const HdSampledDataSourceHandle ds =
+              HdSampledDataSource::Cast(sssDs->Get(TfToken("groupId"))))
+      {
+        if (extract_int(ds->GetValue(0.0f), sss_group_id)) {
+          have_sss_group_attrs = true;
+        }
+      }
+      if (const HdSampledDataSourceHandle ds =
+              HdSampledDataSource::Cast(sssDs->Get(TfToken("priority"))))
+      {
+        if (extract_int(ds->GetValue(0.0f), sss_priority)) {
+          have_sss_group_attrs = true;
         }
       }
     }
@@ -478,6 +531,17 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
           instance->set_blocker_shadow_set(set);
           linking_changed = true;
         }
+      }
+    }
+  }
+
+  if (have_sss_group_attrs) {
+    for (Object *instance : _instances) {
+      if (instance->get_sss_group_id() != sss_group_id) {
+        instance->set_sss_group_id(sss_group_id);
+      }
+      if (instance->get_sss_priority() != sss_priority) {
+        instance->set_sss_priority(sss_priority);
       }
     }
   }

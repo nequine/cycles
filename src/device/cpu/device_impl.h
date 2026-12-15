@@ -49,8 +49,10 @@ class CPUDevice : public Device {
 #ifdef WITH_EMBREE
 #  if RTC_VERSION >= 40400
   RTCTraversable embree_traversable = nullptr;
+  vector<RTCTraversable> embree_sss_group_traversables;
 #  else
   RTCScene embree_traversable = nullptr;
+  vector<RTCScene> embree_sss_group_traversables;
 #  endif
   RTCDevice embree_device;
 #endif

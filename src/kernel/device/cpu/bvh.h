@@ -252,6 +252,30 @@ ccl_device_forceinline void kernel_embree_filter_intersection_func_impl(
 #endif
 }
 
+ccl_device_forceinline void kernel_embree_filter_intersection_local_group_func_impl(
+    const RTCFilterFunctionNArguments *args)
+{
+  kernel_assert(args->N == 1);
+
+  RTCHit *hit = (RTCHit *)args->hit;
+  CCLFirstHitContext *ctx = (CCLFirstHitContext *)(args->context);
+#ifdef __KERNEL_ONEAPI__
+  KernelGlobalsGPU *kg = nullptr;
+#else
+  const ThreadKernelGlobalsCPU *kg = ctx->kg;
+#endif
+  const Ray *cray = ctx->ray;
+
+  const int object = kernel_embree_get_hit_object(hit);
+  if (cray->self.object == object && cray->self.prim != PRIM_NONE) {
+    const int prim = hit->primID + kernel_data_fetch(object_prim_offset, object);
+    if (cray->self.prim == prim) {
+      *args->valid = 0;
+      return;
+    }
+  }
+}
+
 ccl_device_forceinline int custom_intersect_get_object(const RTCRayQueryContext &ctx,
                                                        unsigned int geom_id)
 {
@@ -603,6 +627,14 @@ kernel_embree_filter_intersection_func_static(const RTCFilterFunctionNArguments 
 }
 
 RTC_SYCL_INDIRECTLY_CALLABLE static void ccl_always_inline
+kernel_embree_filter_intersection_local_group_func_static(const RTCFilterFunctionNArguments *args)
+{
+  CCLFirstHitContext *ctx = (CCLFirstHitContext *)(args->context);
+  ONEAPIKernelContext *context = static_cast<ONEAPIKernelContext *>(ctx->kg);
+  context->kernel_embree_filter_intersection_local_group_func_impl(args);
+}
+
+RTC_SYCL_INDIRECTLY_CALLABLE static void ccl_always_inline
 kernel_embree_filter_occluded_shadow_all_func_static(const RTCFilterFunctionNArguments *args)
 {
   RTCHit *hit = (RTCHit *)args->hit;
@@ -663,6 +695,8 @@ kernel_embree_custom_occluded_volume_func_static(const RTCOccludedFunctionNArgum
 
 #  define kernel_embree_filter_intersection_func \
     ONEAPIKernelContext::kernel_embree_filter_intersection_func_static
+#  define kernel_embree_filter_intersection_local_group_func \
+    ONEAPIKernelContext::kernel_embree_filter_intersection_local_group_func_static
 #  define kernel_embree_filter_occluded_shadow_all_func \
     ONEAPIKernelContext::kernel_embree_filter_occluded_shadow_all_func_static
 #  define kernel_embree_filter_occluded_local_func \
@@ -676,6 +710,8 @@ kernel_embree_custom_occluded_volume_func_static(const RTCOccludedFunctionNArgum
     kernel_embree_custom_occluded_volume_func_static
 #else
 #  define kernel_embree_filter_intersection_func kernel_embree_filter_intersection_func_impl
+#  define kernel_embree_filter_intersection_local_group_func \
+    kernel_embree_filter_intersection_local_group_func_impl
 #  define kernel_embree_filter_occluded_shadow_all_func \
     kernel_embree_filter_occluded_shadow_all_func_impl
 #  define kernel_embree_filter_occluded_local_func kernel_embree_filter_occluded_local_func_impl
@@ -800,6 +836,61 @@ ccl_device_intersect bool kernel_embree_intersect_local(KernelGlobals kg,
 
   /* rtcOccluded1 sets tfar to -inf if a hit was found. */
   return (local_isect && local_isect->num_hits > 0) || (rtc_ray.tfar < 0);
+}
+
+ccl_device_intersect bool kernel_embree_intersect_local_group(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int group_index)
+{
+  local_isect->num_hits = 0;
+
+  if (group_index <= 0 || group_index > kernel_data.num_sss_group_bvhs ||
+      !kernel_data.sss_group_bvhs)
+  {
+    return false;
+  }
+
+  RTCTraversable group_bvh = kernel_data.sss_group_bvhs[group_index - 1];
+  if (!group_bvh) {
+    return false;
+  }
+
+  CCLFirstHitContext ctx;
+  rtcInitRayQueryContext(&ctx);
+#  ifdef __KERNEL_ONEAPI__
+  ctx.kg = (KernelGlobals)this;
+#  else
+  ctx.kg = kg;
+#  endif
+  ctx.ray = ray;
+
+  RTCRayHit ray_hit;
+  kernel_embree_setup_rayhit(*ray, ray_hit, PATH_RAY_VISIBILITY_OBJECT_ALL);
+
+  RTCIntersectArguments args;
+  rtcInitIntersectArguments(&args);
+  args.filter = reinterpret_cast<RTCFilterFunctionN>(
+      kernel_embree_filter_intersection_local_group_func);
+  args.feature_mask = (RTCFeatureFlags)(RTC_FEATURE_FLAG_TRIANGLE | RTC_FEATURE_FLAG_INSTANCE |
+                                        RTC_FEATURE_FLAG_FILTER_FUNCTION_IN_ARGUMENTS |
+                                        RTC_FEATURE_FLAG_MOTION_BLUR);
+  args.context = &ctx;
+
+  rtcTraversableIntersect1(group_bvh, &ray_hit, &args);
+  if (ray_hit.hit.geomID == RTC_INVALID_GEOMETRY_ID ||
+      ray_hit.hit.primID == RTC_INVALID_GEOMETRY_ID)
+  {
+    return false;
+  }
+
+  kernel_embree_convert_hit(kg, &ray_hit.ray, &ray_hit.hit, &local_isect->hits[0]);
+  local_isect->hits[0].instance = OBJECT_NONE;
+  local_isect->Ng[0] = normalize(
+      make_float3(ray_hit.hit.Ng_x, ray_hit.hit.Ng_y, ray_hit.hit.Ng_z));
+  local_isect->num_hits = 1;
+  return true;
 }
 #endif
 

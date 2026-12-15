@@ -30,6 +30,12 @@ struct MetalRTIntersectionLocalPayload_single_hit {
 #endif
 };
 
+struct MetalRTIntersectionLocalGroupPayload {
+  int self_prim;
+  int self_object;
+  int group_geom_offset;
+};
+
 struct MetalRTLocalHit {
   uint prim;
   float t, u, v;
@@ -465,6 +471,123 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
     }
     return num_hits > 0;
   }
+}
+
+/* Unified single-hit SSS intersection on MetalRT:
+ * When have_sss_groups == 0 (compile-time Metal function constant), delegates directly to the
+ * original single-object BLAS path.
+ * When have_sss_groups == 1 (non-motion), BOTH ungrouped objects (group_index == 0) and grouped
+ * multi-object SSS groups (group_index > 0) share ONE single 1-level metalrt_blas_intersector_type
+ * intersect() call site — eliminating 2-level TLAS indirection and keeping peak GPU occupancy. */
+ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
+                                                      const ccl_private Ray *ray,
+                                                      ccl_private LocalIntersection *local_isect,
+                                                      const int local_object,
+                                                      const int group_index)
+{
+  local_isect->num_hits = 0;
+
+  if (!intersection_ray_valid(ray)) {
+    return false;
+  }
+
+#  if defined(__METALRT_MOTION__)
+  if (group_index <= 0) {
+    return scene_intersect_local<true>(kg, ray, local_isect, local_object, nullptr, 1);
+  }
+  metal::raytracing::ray r(ray->P, ray->D, ray->tmin, ray->tmax);
+  metalrt_intersector_type metalrt_intersect;
+  typename metalrt_intersector_type::result_type intersection;
+  metalrt_intersect.assume_geometry_type(metal::raytracing::geometry_type::triangle);
+  metalrt_intersect.force_opacity((ray->self.prim == PRIM_NONE) ?
+                                      metal::raytracing::forced_opacity::opaque :
+                                      metal::raytracing::forced_opacity::non_opaque);
+  MetalRTIntersectionLocalGroupPayload payload;
+  payload.self_prim = ray->self.prim;
+  payload.self_object = ray->self.object;
+  payload.group_geom_offset = 0;
+  intersection = metalrt_intersect.intersect(
+      r,
+      metal_ancillaries->sss_group_tlas_structs[group_index - 1].tlas,
+      0xFF,
+      ray->time,
+      metal_ancillaries->ift_local_group_single_hit,
+      payload);
+  if (intersection.type == metal::raytracing::intersection_type::none) {
+    return false;
+  }
+  const int hit_object = int(intersection.user_instance_id);
+  const uint prim_offset = kernel_data_fetch(object_prim_offset, hit_object);
+  const uint prim = intersection.primitive_id + prim_offset;
+  local_isect->num_hits = 1;
+  local_isect->hits[0].prim = prim;
+  local_isect->hits[0].type = kernel_data_fetch(objects, hit_object).primitive_type;
+  local_isect->hits[0].object = hit_object;
+  local_isect->hits[0].instance = OBJECT_NONE;
+  local_isect->hits[0].u = intersection.triangle_barycentric_coord.x;
+  local_isect->hits[0].v = intersection.triangle_barycentric_coord.y;
+  local_isect->hits[0].t = intersection.distance;
+  return true;
+#  else
+  metal::raytracing::ray r(ray->P, ray->D, ray->tmin, ray->tmax);
+  metalrt_blas_intersector_type metalrt_intersect;
+  typename metalrt_blas_intersector_type::result_type intersection;
+
+  metalrt_intersect.assume_geometry_type(metal::raytracing::geometry_type::triangle);
+  metalrt_intersect.force_opacity((ray->self.prim == PRIM_NONE) ?
+                                      metal::raytracing::forced_opacity::opaque :
+                                      metal::raytracing::forced_opacity::non_opaque);
+
+  const bool is_grouped = (group_index > 0);
+  int group_geom_offset = -1;
+  MetalRTIntersectionLocalGroupPayload payload;
+  metalrt_blas_as_type target_blas;
+
+  if (is_grouped) {
+    group_geom_offset = kernel_data_fetch(sss_group_geom_offset, group_index - 1);
+    payload.self_prim = ray->self.prim;
+    payload.self_object = ray->self.object;
+    payload.group_geom_offset = group_geom_offset;
+    target_blas = metal_ancillaries->sss_group_tlas_structs[group_index - 1].blas;
+  }
+  else {
+    const uint prim_id_offset = kernel_data_fetch(object_prim_offset, local_object);
+    if (!(kernel_data_fetch(object_flag, local_object) & SD_OBJECT_TRANSFORM_APPLIED)) {
+      Transform itfm = kernel_data_fetch(objects, local_object).itfm;
+      r.origin = transform_point(&itfm, r.origin);
+      r.direction = transform_direction(&itfm, r.direction);
+    }
+    payload.self_prim = ray->self.prim - int(prim_id_offset);
+    payload.self_object = local_object;
+    payload.group_geom_offset = -1;
+    target_blas = metal_ancillaries->blas_accel_structs[local_object].blas;
+  }
+
+  /* Single unified 1-level hardware BLAS intersector call site for both grouped & ungrouped SSS. */
+  intersection = metalrt_intersect.intersect(
+      r, target_blas, metal_ancillaries->ift_local_group_single_hit, payload);
+
+  if (intersection.type == metal::raytracing::intersection_type::none) {
+    return false;
+  }
+
+  const int hit_object = is_grouped ?
+                             kernel_data_fetch(sss_group_geom_object,
+                                               group_geom_offset + int(intersection.geometry_id)) :
+                             local_object;
+  const uint prim_offset = kernel_data_fetch(object_prim_offset, hit_object);
+  const uint prim = intersection.primitive_id + prim_offset;
+
+  local_isect->num_hits = 1;
+  local_isect->hits[0].prim = prim;
+  local_isect->hits[0].type = kernel_data_fetch(objects, hit_object).primitive_type;
+  local_isect->hits[0].object = hit_object;
+  local_isect->hits[0].instance = OBJECT_NONE;
+  local_isect->hits[0].u = intersection.triangle_barycentric_coord.x;
+  local_isect->hits[0].v = intersection.triangle_barycentric_coord.y;
+  local_isect->hits[0].t = intersection.distance;
+  return true;
+#  endif
 }
 #endif
 

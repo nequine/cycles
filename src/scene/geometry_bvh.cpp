@@ -208,9 +208,12 @@ void GeometryManager::device_update_bvh(Device *device,
 #ifdef WITH_EMBREE
   /* The scene handle is set in 'CPUDevice::const_copy_to' and 'OptiXDevice::const_copy_to' */
   dscene->data.device_bvh = nullptr;
+  dscene->data.sss_group_bvhs = nullptr;
 #else
   dscene->data.device_bvh = 0;
+  dscene->data.sss_group_bvhs = 0;
 #endif
+  dscene->data.num_sss_group_bvhs = 0;
 }
 
 CCL_NAMESPACE_END

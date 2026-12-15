@@ -28,6 +28,10 @@ class BVHMetal : public BVH {
   API_AVAILABLE(macos(11.0))
   vector<id<MTLAccelerationStructure>> unique_blas_array;
 
+  /* Compact per-SSS-group Mini-TLASes referencing existing member BLASes (P2.4). */
+  API_AVAILABLE(macos(11.0))
+  vector<id<MTLAccelerationStructure>> sss_group_tlas_array;
+
   Device *device = nullptr;
 
   bool motion_blur = false;
@@ -66,6 +70,11 @@ class BVHMetal : public BVH {
                              Geometry *const geom,
                              bool refit);
   bool build_TLAS(Progress &progress, id<MTLDevice> device, id<MTLCommandQueue> queue, bool refit);
+  void build_sss_group_TLASes(id<MTLDevice> device,
+                              id<MTLCommandQueue> queue,
+                              bool use_instance_motion,
+                              bool use_fast_trace_bvh);
+  void clear_sss_group_TLASes();
 
   API_AVAILABLE(macos(11.0))
   void set_accel_struct(id<MTLAccelerationStructure> new_accel_struct);

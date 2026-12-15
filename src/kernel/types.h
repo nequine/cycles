@@ -19,6 +19,7 @@
 #  include <TargetConditionals.h>
 #endif
 
+#include "util/half.h"
 #include "util/projection.h"
 #include "util/static_assert.h"
 
@@ -114,6 +115,7 @@ enum PathTraceDimension {
   PRNG_SUBSURFACE_SCATTER_DISTANCE = 2,
   PRNG_SUBSURFACE_GUIDE_STRATEGY = 3,
   PRNG_SUBSURFACE_GUIDE_DIRECTION = 4,
+  PRNG_SUBSURFACE_BLOCKER_REFLECT = 5,
 
   /* Subsurface disk bounce */
   PRNG_SUBSURFACE_DISK = 0,
@@ -1471,8 +1473,51 @@ struct ccl_align(16) KernelData {
    * is unchanged and no function-constant specialization is triggered. */
   uint packed_tlas_offset;
   int pad3;
+
+  /* Nested SSS group Mini-TLAS traversables (Embree CPU; MetalRT uses MetalAncillaries). */
+#if defined(__EMBREE__) && !defined(__KERNEL_OPTIX__) && !defined(__KERNEL_METALRT__) && \
+    !defined(__KERNEL_HIPRT__)
+#  if RTC_VERSION >= 40400
+  const RTCTraversable *sss_group_bvhs;
+#  else
+  const RTCScene *sss_group_bvhs;
+#  endif
+#  ifndef __KERNEL_64_BIT__
+  int pad_sss_bvh;
+#  endif
+#else
+  uint64_t sss_group_bvhs;
+#endif
+  int num_sss_group_bvhs;
+  int pad4;
 };
 static_assert_align(KernelData, 16);
+
+/* Compact 16-byte per-object proxy for multi-object nested SSS groups (P2.4).
+ * Indexed by Cycles object ID only when kernel_data.bvh.have_sss_groups is non-zero. */
+enum SubsurfaceProxyFlag : uint16_t {
+  SUBSURFACE_PROXY_NONE = 0,
+  SUBSURFACE_PROXY_OPAQUE = (1 << 0),
+  SUBSURFACE_PROXY_TRANSLUCENT = (1 << 1),
+  SUBSURFACE_PROXY_VAN_DE_HULST = (1 << 2),
+};
+
+struct ccl_align(16) KernelSubsurfaceProxy {
+  /* For TRANSLUCENT: host-prebaked extinction sigma_t (m^-1). Unused for OPAQUE. */
+  packed_half3 sigma_t;
+  uint16_t group_index;
+  /* For OPAQUE: linear unorm8 diffuse albedo RGB.
+   * For TRANSLUCENT: nonlinearly encoded single-scattering albedo
+   * q_c = round(sqrt(1 - alpha_c) * 255) -> alpha_c = 1 - (q_c / 255)^2. */
+  uint8_t c0;
+  uint8_t c1;
+  uint8_t c2;
+  int8_t anisotropy;
+  int16_t priority;
+  uint16_t flags;
+};
+static_assert(sizeof(KernelSubsurfaceProxy) == 16, "KernelSubsurfaceProxy must be 16 bytes");
+static_assert_align(KernelSubsurfaceProxy, 16);
 
 /* Kernel data structures. */
 

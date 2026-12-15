@@ -75,6 +75,50 @@ __intersection__local_tri_single_hit_mblur(
   return result;
 }
 
+#  if defined(__METALRT_MOTION__)
+[[intersection(triangle,
+               metal::raytracing::triangle_data,
+               metal::raytracing::curve_data,
+               METALRT_TAGS METALRT_LIMITS)]] PrimitiveIntersectionResult
+__intersection__local_group_tri_single_hit(
+    constant KernelParamsMetal &launch_params_metal [[buffer(1)]],
+    ray_data MetalKernelContext::MetalRTIntersectionLocalGroupPayload &payload [[payload]],
+    uint user_object_id [[user_instance_id]],
+    uint primitive_id [[primitive_id]])
+{
+  PrimitiveIntersectionResult result;
+  result.continue_search = true;
+  const uint prim = primitive_id + launch_params_metal.object_prim_offset[user_object_id];
+  result.accept = !(payload.self_object == int(user_object_id) &&
+                    payload.self_prim == int(prim));
+  return result;
+}
+#  else
+[[intersection(triangle,
+               metal::raytracing::triangle_data,
+               metal::raytracing::curve_data)]] PrimitiveIntersectionResult
+__intersection__local_group_tri_single_hit(
+    constant KernelParamsMetal &launch_params_metal [[buffer(1)]],
+    ray_data MetalKernelContext::MetalRTIntersectionLocalGroupPayload &payload [[payload]],
+    uint geometry_id [[geometry_id]],
+    uint primitive_id [[primitive_id]])
+{
+  PrimitiveIntersectionResult result;
+  result.continue_search = true;
+  if (payload.group_geom_offset < 0) {
+    /* Ungrouped single-BLAS ray sharing the unified BLAS intersector call site. */
+    result.accept = (payload.self_prim != int(primitive_id));
+  }
+  else {
+    const int hit_obj =
+        launch_params_metal.sss_group_geom_object[payload.group_geom_offset + int(geometry_id)];
+    const uint prim = primitive_id + launch_params_metal.object_prim_offset[hit_obj];
+    result.accept = !(payload.self_object == hit_obj && payload.self_prim == int(prim));
+  }
+  return result;
+}
+#  endif
+
 template<typename TReturn, uint intersection_type>
 TReturn metalrt_local_hit(constant KernelParamsMetal &launch_params_metal,
                           ray_data MetalKernelContext::MetalRTIntersectionLocalPayload &payload,

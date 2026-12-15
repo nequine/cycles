@@ -350,6 +350,14 @@ void MetalDeviceQueue::init_execution()
     write_resource(blas_array, metal_device_->blas_array[slot], slot);
   }
 
+  /* Populate sss_group_tlas_array (P2.4). */
+  if (metal_device_->sss_group_tlas_buffer) {
+    uint64_t *sss_tlases = (uint64_t *)metal_device_->sss_group_tlas_buffer.contents;
+    for (uint64_t slot = 0; slot < metal_device_->sss_group_tlas_array.size(); ++slot) {
+      write_resource(sss_tlases, metal_device_->sss_group_tlas_array[slot], slot);
+    }
+  }
+
   /* Populate image bindings. */
   load_image_info();
 
@@ -473,6 +481,7 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
     if (metal_device_->use_metalrt) {
       write_resource(ancillary_args, metal_device_->accel_struct, ancillary_index++);
       write_resource(ancillary_args, metal_device_->blas_buffer, ancillary_index++);
+      write_resource(ancillary_args, metal_device_->sss_group_tlas_buffer, ancillary_index++);
 
       /* Write the intersection function table. */
       for (int table_idx = 0; table_idx < METALRT_TABLE_NUM; table_idx++) {
@@ -497,6 +506,17 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
         if (metal_device_->blas_buffer) {
           [mtlComputeCommandEncoder useResource:metal_device_->blas_buffer
                                           usage:MTLResourceUsageRead];
+        }
+        if (metal_device_->sss_group_tlas_buffer) {
+          [mtlComputeCommandEncoder useResource:metal_device_->sss_group_tlas_buffer
+                                          usage:MTLResourceUsageRead];
+        }
+        if (!metal_device_->sss_group_tlas_array.empty()) {
+          for (id<MTLAccelerationStructure> tlas : metal_device_->sss_group_tlas_array) {
+            if (tlas) {
+              [mtlComputeCommandEncoder useResource:tlas usage:MTLResourceUsageRead];
+            }
+          }
         }
         [mtlComputeCommandEncoder useResources:metal_device_->unique_blas_array.data()
                                          count:metal_device_->unique_blas_array.size()

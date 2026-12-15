@@ -614,6 +614,16 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
 
   return hit.hasHit();
 }
+
+ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
+                                                      const ccl_private Ray *ray,
+                                                      ccl_private LocalIntersection *local_isect,
+                                                      const int local_object,
+                                                      const int group_index)
+{
+  (void)group_index;
+  return scene_intersect_local<true>(kg, ray, local_isect, local_object, nullptr, 1);
+}
 #endif /* __BVH_LOCAL__ */
 
 #ifdef __TRANSPARENT_SHADOWS__
