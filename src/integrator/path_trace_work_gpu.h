@@ -174,6 +174,9 @@ class PathTraceWorkGPU : public PathTraceWork {
    * the size of the integrator_state_ buffer so can avoid iterating over the
    * full buffer. */
   int max_active_main_path_index_;
+
+  /* True while draining a large wave of step-capped subsurface random walks. */
+  bool draining_subsurface_ = false;
 };
 
 CCL_NAMESPACE_END

@@ -97,6 +97,7 @@ ccl_device void subsurface_random_walk_coefficients(const Spectrum albedo,
                                                     const Spectrum radius,
                                                     const float anisotropy,
                                                     const bool van_de_hulst,
+                                                    const bool adjust_throughput,
                                                     ccl_private Spectrum *sigma_t,
                                                     ccl_private Spectrum *alpha,
                                                     ccl_private Spectrum *throughput)
@@ -116,8 +117,10 @@ ccl_device void subsurface_random_walk_coefficients(const Spectrum albedo,
 
   /* Throughput already contains closure weight at this point, which includes the
    * albedo, as well as closure mixing and Fresnel weights. Divide out the albedo
-   * which will be added through scattering. */
-  *throughput = safe_divide_color(*throughput, albedo);
+   * which will be added through scattering (only on initial entry bounce == 0). */
+  if (adjust_throughput) {
+    *throughput = safe_divide_color(*throughput, albedo);
+  }
 
   /* With low albedo values (like 0.025) we get diffusion_length 1.0 and
    * infinite phase functions. To avoid a sharp discontinuity as we go from
@@ -125,7 +128,9 @@ ccl_device void subsurface_random_walk_coefficients(const Spectrum albedo,
   const float min_alpha = 0.2f;
   FOREACH_SPECTRUM_CHANNEL (i) {
     if (GET_SPECTRUM_CHANNEL(*alpha, i) < min_alpha) {
-      GET_SPECTRUM_CHANNEL(*throughput, i) *= GET_SPECTRUM_CHANNEL(*alpha, i) / min_alpha;
+      if (adjust_throughput) {
+        GET_SPECTRUM_CHANNEL(*throughput, i) *= GET_SPECTRUM_CHANNEL(*alpha, i) / min_alpha;
+      }
       GET_SPECTRUM_CHANNEL(*alpha, i) = min_alpha;
     }
   }
@@ -199,11 +204,21 @@ ccl_device_forceinline Spectrum subsurface_random_walk_pdf(Spectrum sigma_t,
  * and the value represents the cutoff level */
 #  define SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL 9
 
-ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
-                                              IntegratorState state,
-                                              RNGState rng_state,
-                                              ccl_private Ray &ray,
-                                              ccl_private LocalIntersection &ss_isect)
+enum SubsurfaceWalkStatus {
+  SUBSURFACE_WALK_TERMINATED = 0,
+  SUBSURFACE_WALK_HIT = 1,
+  SUBSURFACE_WALK_CONTINUE = 2,
+};
+
+#  define SUBSURFACE_WALK_BOUNCE_MASK 0xffffu
+#  define SUBSURFACE_WALK_HAS_OPPOSITE (1u << 16u)
+
+ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
+                                                              IntegratorState state,
+                                                              RNGState rng_state,
+                                                              ccl_private Ray &ray,
+                                                              ccl_private LocalIntersection &ss_isect,
+                                                              const int work_size)
 {
   const float3 P = INTEGRATOR_STATE(state, ray, P);
   const float3 D = INTEGRATOR_STATE(state, ray, D);
@@ -213,16 +228,47 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
   const int object = INTEGRATOR_STATE(state, isect, object);
   const int prim = INTEGRATOR_STATE(state, isect, prim);
 
+#  ifdef __KERNEL_GPU__
+  const uint32_t walk_state = INTEGRATOR_STATE(state, subsurface, walk_state);
+  const int start_bounce = int(walk_state & SUBSURFACE_WALK_BOUNCE_MASK);
+  const int max_steps_per_pass = kernel_data.integrator.subsurface_max_steps_per_pass;
+  const int min_paths_for_cap = kernel_data.integrator.subsurface_step_cap_min_paths;
+  const bool use_step_cap = (max_steps_per_pass > 0) &&
+                            (max_steps_per_pass < BSSRDF_MAX_BOUNCES) &&
+                            (work_size == 0 || work_size > min_paths_for_cap);
+  const int end_bounce = use_step_cap ? min(BSSRDF_MAX_BOUNCES, start_bounce + max_steps_per_pass) :
+                                        BSSRDF_MAX_BOUNCES;
+#  else
+  (void)work_size;
+  const int start_bounce = 0;
+  const int end_bounce = BSSRDF_MAX_BOUNCES;
+#  endif
+
   /* Setup ray. */
+#  ifdef __KERNEL_GPU__
+  if (start_bounce == 0) {
+    ray.P = P;
+    ray.D = D;
+    ray.self.object = object;
+    ray.self.prim = prim;
+  }
+  else {
+    ray.P = INTEGRATOR_STATE(state, subsurface, walk_P);
+    ray.D = INTEGRATOR_STATE(state, subsurface, walk_D);
+    ray.self.object = OBJECT_NONE;
+    ray.self.prim = PRIM_NONE;
+  }
+#  else
   ray.P = P;
   ray.D = D;
+  ray.self.object = object;
+  ray.self.prim = prim;
+#  endif
   ray.tmin = 0.0f;
   ray.tmax = FLT_MAX;
   ray.time = time;
   ray.dP = ray_dP;
   ray.dD = differential_zero_compact();
-  ray.self.object = object;
-  ray.self.prim = prim;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
 
@@ -249,7 +295,7 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
   Spectrum alpha;
   Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
   subsurface_random_walk_coefficients(
-      albedo, radius, anisotropy, van_de_hulst, &sigma_t, &alpha, &throughput);
+      albedo, radius, anisotropy, van_de_hulst, start_bounce == 0, &sigma_t, &alpha, &throughput);
   const Spectrum sigma_s = sigma_t * alpha;
 
   /* Theoretically it should be better to use the exact alpha for the channel we're sampling at
@@ -266,7 +312,7 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
     /* With specific values of alpha the length might become 1, which in asymptotic makes phase to
      * be infinite. After first bounce it will cause throughput to be 0. Do early output, avoiding
      * numerical issues and extra unneeded work. */
-    return false;
+    return SUBSURFACE_WALK_TERMINATED;
   }
 
   /* Precompute term for phase sampling. */
@@ -274,15 +320,32 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
 
   /* Modify state for RNGs, decorrelated from other paths. */
   path_state_rng_scramble(&rng_state, 0xdeadbeef);
+#  ifdef __KERNEL_GPU__
+  rng_state.rng_offset += uint32_t(start_bounce) * PRNG_BOUNCE_NUM;
+#  endif
 
   /* Random walk until we hit the surface again. */
   bool hit = false;
+  bool terminated = false;
+#  ifdef __KERNEL_GPU__
+  bool have_opposite_interface = (start_bounce > 0) &&
+                                 ((walk_state & SUBSURFACE_WALK_HAS_OPPOSITE) != 0u);
+  float opposite_distance = (start_bounce > 0) ?
+                                INTEGRATOR_STATE(state, subsurface, opposite_distance) :
+                                0.0f;
+#  else
   bool have_opposite_interface = false;
   float opposite_distance = 0.0f;
+#  endif
 
   /* TODO: Disable for `alpha > 0.999` or so? */
   /* Our heuristic, a compromise between guiding and classic. */
-  const float guided_fraction = 1.0f - fmaxf(0.5f, powf(fabsf(anisotropy), 0.125f));
+  const float guided_fraction =
+#  ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
+      (start_bounce > SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) ?
+          0.75f :
+#  endif
+          (1.0f - fmaxf(0.5f, powf(fabsf(anisotropy), 0.125f)));
 
 #  ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
   const Spectrum sigma_s_star = sigma_s * (1.0f - anisotropy);
@@ -293,7 +356,7 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
   const float guided_fraction_org = guided_fraction;
 #  endif
 
-  for (int bounce = 0; bounce < BSSRDF_MAX_BOUNCES; bounce++) {
+  for (int bounce = start_bounce; bounce < end_bounce; bounce++) {
     /* Advance random number offset. */
     rng_state.rng_offset += PRNG_BOUNCE_NUM;
 
@@ -474,6 +537,7 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
     }
     if (reduce_max(throughput) < VOLUME_THROUGHPUT_EPSILON) {
       /* Avoid unnecessary work and precision issue when throughput gets really small. */
+      terminated = true;
       break;
     }
   }
@@ -492,9 +556,23 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
         albedo);
 
     INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
+    return SUBSURFACE_WALK_HIT;
   }
 
-  return hit;
+#  ifdef __KERNEL_GPU__
+  if (!terminated && end_bounce < BSSRDF_MAX_BOUNCES) {
+    /* Yield after this step slice so long walks compact densely on the next GPU pass. */
+    INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
+    INTEGRATOR_STATE_WRITE(state, subsurface, walk_P) = ray.P;
+    INTEGRATOR_STATE_WRITE(state, subsurface, walk_D) = ray.D;
+    INTEGRATOR_STATE_WRITE(state, subsurface, opposite_distance) = opposite_distance;
+    INTEGRATOR_STATE_WRITE(state, subsurface, walk_state) =
+        uint32_t(end_bounce) | (have_opposite_interface ? SUBSURFACE_WALK_HAS_OPPOSITE : 0u);
+    return SUBSURFACE_WALK_CONTINUE;
+  }
+#  endif
+
+  return SUBSURFACE_WALK_TERMINATED;
 }
 
 #endif /* __SUBSURFACE__ */

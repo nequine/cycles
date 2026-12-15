@@ -71,7 +71,7 @@ ccl_gpu_kernel_threads(GPU_HIPRT_KERNEL_BLOCK_NUM_THREADS)
   if (global_index < work_size) {
     HIPRT_INIT_KERNEL_GLOBAL()
     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
-    ccl_gpu_kernel_call(integrator_intersect_subsurface(kg, state));
+    ccl_gpu_kernel_call(integrator_intersect_subsurface(kg, state, work_size));
   }
 }
 ccl_gpu_kernel_postfix

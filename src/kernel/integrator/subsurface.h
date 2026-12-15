@@ -145,6 +145,7 @@ ccl_device int subsurface_bounce(KernelGlobals kg,
                                                            CLOSURE_BSSRDF_RANDOM_WALK_ID) ?
                                                               bssrdf->anisotropy :
                                                               bssrdf->anisotropy + 2.0f;
+  INTEGRATOR_STATE_WRITE(state, subsurface, walk_state) = 0;
 
   /* Path guiding. */
   guiding_record_bssrdf_weight(kg, state, weight, bssrdf->albedo);
@@ -169,7 +170,9 @@ ccl_device void subsurface_shader_data_setup(KernelGlobals kg, ccl_private Shade
   bsdf_diffuse_setup(sd, N, weight);
 }
 
-ccl_device_inline bool subsurface_scatter(KernelGlobals kg, IntegratorState state)
+ccl_device_inline SubsurfaceWalkStatus subsurface_scatter(KernelGlobals kg,
+                                                          IntegratorState state,
+                                                          const int work_size)
 {
   RNGState rng_state;
   path_state_rng_load(state, &rng_state);
@@ -178,13 +181,15 @@ ccl_device_inline bool subsurface_scatter(KernelGlobals kg, IntegratorState stat
   LocalIntersection ss_isect ccl_optional_struct_init;
 
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SUBSURFACE_RANDOM_WALK) {
-    if (!subsurface_random_walk(kg, state, rng_state, ray, ss_isect)) {
-      return false;
+    const SubsurfaceWalkStatus walk_status = subsurface_random_walk(
+        kg, state, rng_state, ray, ss_isect, work_size);
+    if (walk_status != SUBSURFACE_WALK_HIT) {
+      return walk_status;
     }
   }
   else {
     if (!subsurface_disk(kg, state, rng_state, ray, ss_isect)) {
-      return false;
+      return SUBSURFACE_WALK_TERMINATED;
     }
   }
 
@@ -241,7 +246,7 @@ ccl_device_inline bool subsurface_scatter(KernelGlobals kg, IntegratorState stat
                                 shader);
   }
 
-  return true;
+  return SUBSURFACE_WALK_HIT;
 }
 
 #endif /* __SUBSURFACE__ */

@@ -64,6 +64,8 @@ class Integrator : public Node {
   NODE_SOCKET_API(bool, use_volume_decomposition_tracking)
   NODE_SOCKET_API(bool, use_spectral_volume_majorants)
   NODE_SOCKET_API(bool, use_progressive_volume_majorants)
+  NODE_SOCKET_API(int, subsurface_max_steps_per_pass)
+  NODE_SOCKET_API(int, subsurface_step_cap_min_paths)
 
   NODE_SOCKET_API(bool, use_guiding);
   NODE_SOCKET_API(bool, deterministic_guiding);

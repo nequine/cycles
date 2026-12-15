@@ -85,6 +85,8 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(use_volume_decomposition_tracking, "Volume Decomposition Tracking", true);
   SOCKET_BOOLEAN(use_spectral_volume_majorants, "Spectral Volume Majorants", true);
   SOCKET_BOOLEAN(use_progressive_volume_majorants, "Progressive Volume Majorants", true);
+  SOCKET_INT(subsurface_max_steps_per_pass, "Subsurface Max Steps Per GPU Pass", 24);
+  SOCKET_INT(subsurface_step_cap_min_paths, "Subsurface Step Cap Min Paths", 2048);
 
   static NodeEnum guiding_distribution_enum;
   guiding_distribution_enum.insert("PARALLAX_AWARE_VMM", GUIDING_TYPE_PARALLAX_AWARE_VMM);
@@ -274,6 +276,8 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->use_volume_decomposition_tracking = use_volume_decomposition_tracking;
   kintegrator->use_spectral_volume_majorants = use_spectral_volume_majorants;
   kintegrator->use_progressive_volume_majorants = use_progressive_volume_majorants;
+  kintegrator->subsurface_max_steps_per_pass = subsurface_max_steps_per_pass;
+  kintegrator->subsurface_step_cap_min_paths = subsurface_step_cap_min_paths;
 
   kintegrator->caustics_reflective = caustics_reflective;
   kintegrator->caustics_refractive = caustics_refractive;

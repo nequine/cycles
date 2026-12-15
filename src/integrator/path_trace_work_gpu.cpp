@@ -473,6 +473,7 @@ void PathTraceWorkGPU::enqueue_reset()
   /* No active paths, reset to zero to avoid unnecessary work and exceeding
    * new max number of paths if it changed. */
   max_active_main_path_index_ = 0;
+  draining_subsurface_ = false;
 }
 
 bool PathTraceWorkGPU::enqueue_path_iteration()
@@ -489,10 +490,33 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
     return false;
   }
 
-  /* Find kernel to execute, with max number of queued paths. */
-  const DeviceKernel kernel = get_most_queued_kernel();
+  /* Find kernel to execute, with max number of queued paths.
+   * When a step-capped subsurface wave is active and still has enough surviving walks
+   * to saturate the GPU, drain consecutive compacted passes so exited paths coalesce
+   * into a single downstream SHADE_SURFACE wavefront. Once the tail drops below the
+   * threshold, stop draining so stragglers coalesce with the next bounce's SSS paths. */
+  const int sss_step_cap = device_scene_->data.integrator.subsurface_max_steps_per_pass;
+  const int sss_drain_threshold = max(
+      max(8192, device_scene_->data.integrator.subsurface_step_cap_min_paths * 4),
+      max_active_main_path_index_ / 128);
+  DeviceKernel kernel;
+  if (draining_subsurface_ && sss_step_cap > 0 && sss_step_cap < BSSRDF_MAX_BOUNCES &&
+      queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE] >=
+          sss_drain_threshold)
+  {
+    kernel = DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE;
+  }
+  else {
+    draining_subsurface_ = false;
+    kernel = get_most_queued_kernel();
+  }
   if (kernel == DEVICE_KERNEL_NUM) {
     return false;
+  }
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE && sss_step_cap > 0 &&
+      sss_step_cap < BSSRDF_MAX_BOUNCES)
+  {
+    draining_subsurface_ = true;
   }
 
   /* For kernels that add shadow paths, check if there is enough space available.
@@ -848,6 +872,17 @@ void PathTraceWorkGPU::compact_paths(const int num_active_paths,
 
 bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
 {
+  const int sss_step_cap = device_scene_->data.integrator.subsurface_max_steps_per_pass;
+  const int sss_drain_threshold = max(
+      max(8192, device_scene_->data.integrator.subsurface_step_cap_min_paths * 4),
+      max_active_main_path_index_ / 128);
+  if (draining_subsurface_ && sss_step_cap > 0 && sss_step_cap < BSSRDF_MAX_BOUNCES &&
+      integrator_queue_counter_.data()->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE] >=
+          sss_drain_threshold)
+  {
+    return false;
+  }
+
   /* If there are existing paths wait them to go to intersect closest kernel, which will align the
    * wavefront of the existing and newly added paths. */
   /* TODO: Check whether counting new intersection kernels here will have positive affect on the

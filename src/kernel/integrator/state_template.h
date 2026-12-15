@@ -123,6 +123,13 @@ KERNEL_STRUCT_MEMBER_PACKED(subsurface,
                             FloatCompressedOnGPU,
                             anisotropy,
                             KERNEL_FEATURE_SUBSURFACE)
+/* Continuation state for step-capped GPU random-walk subsurface scattering (32B; keeps
+ * packed_subsurface at an exact 64B cache line, allocated only when KERNEL_FEATURE_SUBSURFACE
+ * is active). */
+KERNEL_STRUCT_MEMBER_PACKED(subsurface, packed_float3, walk_P, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_MEMBER_PACKED(subsurface, packed_float3, walk_D, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_MEMBER_PACKED(subsurface, float, opposite_distance, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_MEMBER_PACKED(subsurface, uint32_t, walk_state, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_END(subsurface)
 
 /********************************** Volume Stack ******************************/

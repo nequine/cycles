@@ -46,7 +46,7 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_subsurfac
   const int path_index = (kernel_params.path_index_array) ?
                              kernel_params.path_index_array[global_index] :
                              global_index;
-  integrator_intersect_subsurface(nullptr, path_index);
+  integrator_intersect_subsurface(nullptr, path_index, (int)optixGetLaunchDimensions().x);
 }
 
 extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_volume_stack()

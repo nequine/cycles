@@ -223,6 +223,11 @@ KERNEL_STRUCT_MEMBER(integrator, int, volume_max_steps)
 KERNEL_STRUCT_MEMBER(integrator, int, use_volume_decomposition_tracking)
 KERNEL_STRUCT_MEMBER(integrator, int, use_spectral_volume_majorants)
 KERNEL_STRUCT_MEMBER(integrator, int, use_progressive_volume_majorants)
+/* Subsurface random-walk GPU step cap (0 or >= BSSRDF_MAX_BOUNCES disables capping). */
+KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+KERNEL_STRUCT_MEMBER(integrator, int, subsurface_max_steps_per_pass)
+KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+KERNEL_STRUCT_MEMBER(integrator, int, subsurface_step_cap_min_paths)
 /* Shadow catcher. */
 KERNEL_STRUCT_MEMBER(integrator, int, has_shadow_catcher)
 /* Closure filter. */
