@@ -26,6 +26,7 @@ class Object;
 class Progress;
 class Shader;
 struct KernelOctreeNode;
+struct KernelOctreeSpectralNode;
 
 struct OctreeNode {
   /* Bounding box of the node. */
@@ -78,7 +79,12 @@ class Octree {
 #endif
 
   /* Convert the octree into an array of nodes for uploading to the kernel. */
-  void flatten(KernelOctreeNode *, const int, const std::shared_ptr<OctreeNode> &, int &) const;
+  void flatten(KernelOctreeNode *,
+               KernelOctreeSpectralNode *,
+               const int,
+               const int,
+               const std::shared_ptr<OctreeNode> &,
+               int &) const;
   void set_flattened(const bool = true);
   bool is_flattened() const;
 
@@ -93,6 +99,7 @@ class Octree {
   std::shared_ptr<OctreeNode> get_root() const;
   bool is_built() const;
   bool is_progressive_procedural() const;
+  bool is_chromatic() const;
 
   /* Draw octree nodes as empty boxes with Blender Python API. */
   void visualize(std::ofstream &file, const std::string object_name) const;
@@ -153,6 +160,9 @@ class Octree {
 
   /* Whether this octree was initialized with progressive coarse-probe majorants (Misso 2023). */
   bool progressive_procedural_;
+
+  /* Whether any node in this octree has non-uniform RGB extinction/emission channels. */
+  bool is_chromatic_;
 
   /* Number of nodes in the octree. Incremented while building the tree.  */
   std::atomic<int> num_nodes_ = 1;

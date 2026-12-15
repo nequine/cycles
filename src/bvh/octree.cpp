@@ -487,25 +487,59 @@ void Octree::evaluate_volume_density_progressive(Device *device,
   const float floor_sigma = fmaxf(0.25f / fmaxf(world_diag, 1e-4f), 0.005f * global_max_sigma);
   const float3 floor_v = make_float3(floor_sigma);
 
+  /* Separable 3x3x3 max dilation on sigma.max (0.75x bleed across all 26 neighbors) plus a small
+   * interior exploration floor eliminates first-sample boundary overshoot spikes on sharp fBM
+   * lobes without bloating empty air further than 1 fine voxel away. */
   parallel_for(0, res * res, [&](int yz) {
     const int y = yz % res;
     const int z = yz / res;
     const int row = res * (y + z * res);
-    const int stride = res * res;
     for (int x = 0; x < res; ++x) {
-      const int idx = row + x;
+      float3 m = tmp_a[row + x];
+      if (x > 0) {
+        m = max(m, tmp_a[row + x - 1]);
+      }
+      if (x + 1 < res) {
+        m = max(m, tmp_a[row + x + 1]);
+      }
+      tmp_b[row + x] = m;
+    }
+  });
+  vector<float3> tmp_c(fine_size);
+  parallel_for(0, res * res, [&](int xz) {
+    const int x = xz % res;
+    const int z = xz / res;
+    const int slice = z * res * res;
+    for (int y = 0; y < res; ++y) {
+      float3 m = tmp_b[slice + y * res + x];
+      if (y > 0) {
+        m = max(m, tmp_b[slice + (y - 1) * res + x]);
+      }
+      if (y + 1 < res) {
+        m = max(m, tmp_b[slice + (y + 1) * res + x]);
+      }
+      tmp_c[slice + y * res + x] = m;
+    }
+  });
+  parallel_for(0, res * res, [&](int xy) {
+    const int x = xy % res;
+    const int y = xy / res;
+    const int col = x + res * y;
+    const int stride = res * res;
+    for (int z = 0; z < res; ++z) {
+      const int idx = col + z * stride;
       if (fine_active[idx] == 0) {
         sigmas_[idx].max = zero_float3();
         continue;
       }
-      float3 nmax = zero_float3();
-      if (x > 0) nmax = max(nmax, tmp_a[idx - 1]);
-      if (x + 1 < res) nmax = max(nmax, tmp_a[idx + 1]);
-      if (y > 0) nmax = max(nmax, tmp_a[idx - res]);
-      if (y + 1 < res) nmax = max(nmax, tmp_a[idx + res]);
-      if (z > 0) nmax = max(nmax, tmp_a[idx - stride]);
-      if (z + 1 < res) nmax = max(nmax, tmp_a[idx + stride]);
-      sigmas_[idx].max = max(max(tmp_a[idx], nmax * 0.25f), floor_v);
+      float3 m = tmp_c[idx];
+      if (z > 0) {
+        m = max(m, tmp_c[idx - stride]);
+      }
+      if (z + 1 < res) {
+        m = max(m, tmp_c[idx + stride]);
+      }
+      sigmas_[idx].max = max(max(tmp_a[idx], m * 0.75f), floor_v);
     }
   });
 }
@@ -564,69 +598,6 @@ void Octree::evaluate_volume_density(Device *device,
       [&](device_vector<float> &d_output) {
         read_shader_output(d_output, this, num_channels, resolution_, sigmas_);
       });
-
-  /* Separable 3x3x3 minimum erosion on sigma.min for heterogeneous volumes.
-   * Each cell is estimated from 16 Sobol samples; taking the minimum across the 27-cell
-   * neighborhood (432 samples spanning all faces/edges/corners) makes sigma.min a tight,
-   * conservative lower bound for Control/Residual Decomposition Tracking, virtually eliminating
-   * negative residual weights near sharp density gradients. */
-  if (resolution_ > 1) {
-    const int res = resolution_;
-    vector<float3> tmp_a(size);
-    vector<float3> tmp_b(size);
-
-    /* X pass. */
-    parallel_for(0, res * res, [&](int yz) {
-      const int y = yz % res;
-      const int z = yz / res;
-      const int row = res * (y + z * res);
-      for (int x = 0; x < res; ++x) {
-        float3 m = sigmas_[row + x].min;
-        if (x > 0) {
-          m = min(m, sigmas_[row + x - 1].min);
-        }
-        if (x + 1 < res) {
-          m = min(m, sigmas_[row + x + 1].min);
-        }
-        tmp_a[row + x] = m;
-      }
-    });
-
-    /* Y pass. */
-    parallel_for(0, res * res, [&](int xz) {
-      const int x = xz % res;
-      const int z = xz / res;
-      const int slice = z * res * res;
-      for (int y = 0; y < res; ++y) {
-        float3 m = tmp_a[slice + y * res + x];
-        if (y > 0) {
-          m = min(m, tmp_a[slice + (y - 1) * res + x]);
-        }
-        if (y + 1 < res) {
-          m = min(m, tmp_a[slice + (y + 1) * res + x]);
-        }
-        tmp_b[slice + y * res + x] = m;
-      }
-    });
-
-    /* Z pass. */
-    parallel_for(0, res * res, [&](int xy) {
-      const int x = xy % res;
-      const int y = xy / res;
-      const int col = x + res * y;
-      const int stride = res * res;
-      for (int z = 0; z < res; ++z) {
-        float3 m = tmp_b[col + z * stride];
-        if (z > 0) {
-          m = min(m, tmp_b[col + (z - 1) * stride]);
-        }
-        if (z + 1 < res) {
-          m = min(m, tmp_b[col + (z + 1) * stride]);
-        }
-        sigmas_[col + z * stride].min = m;
-      }
-    });
-  }
 }
 
 float Octree::volume_scale(const Object *object) const
@@ -695,17 +666,25 @@ void Octree::recursive_build(std::shared_ptr<OctreeNode> &octree_node)
 }
 
 void Octree::flatten(KernelOctreeNode *knodes,
+                     KernelOctreeSpectralNode *kspectral,
+                     const int root_node_index,
                      const int current_index,
                      const std::shared_ptr<OctreeNode> &node,
                      int &child_index) const
 {
   KernelOctreeNode &knode = knodes[current_index];
-  knode.sigma_min[0] = node->sigma.min.x;
-  knode.sigma_min[1] = node->sigma.min.y;
-  knode.sigma_min[2] = node->sigma.min.z;
-  knode.sigma_max[0] = node->sigma.max.x;
-  knode.sigma_max[1] = node->sigma.max.y;
-  knode.sigma_max[2] = node->sigma.max.z;
+  knode.sigma_min = reduce_max(node->sigma.min);
+  knode.sigma_max = reduce_max(node->sigma.max);
+
+  if (kspectral != nullptr) {
+    KernelOctreeSpectralNode &kspec = kspectral[current_index - root_node_index];
+    kspec.sigma_min[0] = node->sigma.min.x;
+    kspec.sigma_min[1] = node->sigma.min.y;
+    kspec.sigma_min[2] = node->sigma.min.z;
+    kspec.sigma_max[0] = node->sigma.max.x;
+    kspec.sigma_max[1] = node->sigma.max.y;
+    kspec.sigma_max[2] = node->sigma.max.z;
+  }
 
   if (auto internal_ptr = std::dynamic_pointer_cast<OctreeInternalNode>(node)) {
     knode.first_child = child_index;
@@ -714,7 +693,12 @@ void Octree::flatten(KernelOctreeNode *knodes,
      * stored in contiguous indices. */
     for (int i = 0; i < 8; i++) {
       knodes[knode.first_child + i].parent = current_index;
-      flatten(knodes, knode.first_child + i, internal_ptr->children_[i], child_index);
+      flatten(knodes,
+              kspectral,
+              root_node_index,
+              knode.first_child + i,
+              internal_ptr->children_[i],
+              child_index);
     }
   }
   else {
@@ -756,6 +740,20 @@ void Octree::build(Device *device,
     return;
   }
 
+  is_chromatic_ = false;
+  for (const Extrema<float3> &e : sigmas_) {
+    const float max_hi = reduce_max(e.max);
+    const float max_lo = reduce_min(e.max);
+    const float min_hi = reduce_max(e.min);
+    const float min_lo = reduce_min(e.min);
+    if ((max_hi - max_lo) > 1e-5f * fmaxf(max_hi, 1e-6f) ||
+        (min_hi - min_lo) > 1e-5f * fmaxf(min_hi, 1e-6f))
+    {
+      is_chromatic_ = true;
+      break;
+    }
+  }
+
   progress.set_substatus(string_printf("Building octree for %s", name));
 
   recursive_build(root_);
@@ -773,6 +771,7 @@ Octree::Octree(const BoundBox &bbox)
   is_built_ = false;
   is_flattened_ = false;
   progressive_procedural_ = false;
+  is_chromatic_ = false;
 }
 
 bool Octree::is_built() const
@@ -783,6 +782,11 @@ bool Octree::is_built() const
 bool Octree::is_progressive_procedural() const
 {
   return progressive_procedural_;
+}
+
+bool Octree::is_chromatic() const
+{
+  return is_chromatic_;
 }
 
 int Octree::get_num_nodes() const

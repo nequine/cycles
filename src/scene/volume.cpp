@@ -1166,7 +1166,7 @@ static void extract_volume_control_medium(const Scene *scene,
   kroot.control_phase_type = CLOSURE_NONE_ID;
   kroot.control_phase_param1 = 0.0f;
   kroot.control_phase_param_extra = 0.0f;
-  kroot.pad0 = 0;
+  kroot.spectral_node_offset = -1;
   kroot.pad1 = 0;
 
   if (!scene || !object || !shader || !shader->graph) {
@@ -1331,10 +1331,32 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
     it.second->set_flattened(false);
   }
 
+  int num_spectral_nodes = 0;
+  {
+    std::set<const Octree *> unique_octrees;
+    for (const auto &it : object_octrees_) {
+      const Octree *octree = it.second.get();
+      if (unique_octrees.contains(octree)) {
+        continue;
+      }
+      unique_octrees.insert(octree);
+      if (octree->is_chromatic()) {
+        num_spectral_nodes += octree->get_num_nodes();
+      }
+    }
+  }
+
   KernelOctreeRoot *kroots = dscene->volume_tree_roots.alloc(num_octree_roots());
   KernelOctreeNode *knodes = dscene->volume_tree_nodes.alloc(num_octree_nodes());
+  KernelOctreeSpectralNode *kspectral_all =
+      (num_spectral_nodes > 0) ? dscene->volume_tree_nodes_spectral.alloc(num_spectral_nodes) :
+                                 nullptr;
+  if (num_spectral_nodes == 0) {
+    dscene->volume_tree_nodes_spectral.free();
+  }
 
   int node_index = 0;
+  int spectral_index = 0;
   int root_index = 0;
   for (const auto &it : object_octrees_) {
     std::shared_ptr<Octree> octree = it.second;
@@ -1358,20 +1380,35 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
       kroots[root_index].control_flags |= KERNEL_VOLUME_OCTREE_PROGRESSIVE;
     }
 
+    KernelOctreeSpectralNode *kspectral = nullptr;
+    if (octree->is_chromatic() && kspectral_all != nullptr) {
+      kroots[root_index].spectral_node_offset = spectral_index;
+      kspectral = kspectral_all + spectral_index;
+      spectral_index += octree->get_num_nodes();
+    }
+    else {
+      kroots[root_index].spectral_node_offset = -1;
+    }
+
     root_index++;
 
     /* Flatten octree. */
+    const int root_node_index = node_index;
     const uint current_index = node_index++;
     knodes[current_index].parent = -1;
-    octree->flatten(knodes, current_index, root, node_index);
+    octree->flatten(knodes, kspectral, root_node_index, current_index, root, node_index);
     octree->set_flattened();
   }
 
   dscene->volume_tree_nodes.copy_to_device();
+  if (num_spectral_nodes > 0) {
+    dscene->volume_tree_nodes_spectral.copy_to_device();
+  }
   dscene->volume_tree_roots.copy_to_device();
 
   LOG_DEBUG << "Memory usage of volume octrees: "
             << (dscene->volume_tree_nodes.size() * sizeof(KernelOctreeNode) +
+                dscene->volume_tree_nodes_spectral.size() * sizeof(KernelOctreeSpectralNode) +
                 dscene->volume_tree_roots.size() * sizeof(KernelOctreeRoot) +
                 dscene->volume_tree_root_ids.size() * sizeof(int)) /
                    (1024.0 * 1024.0)
@@ -1455,6 +1492,7 @@ void VolumeManager::device_update(Device *device,
     /* No need to update octree for ray marching. */
     if (algorithm_modified_) {
       dscene->volume_tree_nodes.free();
+      dscene->volume_tree_nodes_spectral.free();
       dscene->volume_tree_roots.free();
       dscene->volume_tree_root_ids.free();
     }
@@ -1498,6 +1536,7 @@ void VolumeManager::device_update(Device *device,
 void VolumeManager::device_free(DeviceScene *dscene)
 {
   dscene->volume_tree_nodes.free();
+  dscene->volume_tree_nodes_spectral.free();
   dscene->volume_tree_roots.free();
   dscene->volume_tree_root_ids.free();
   dscene->volume_step_size.free();

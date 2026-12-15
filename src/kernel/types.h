@@ -1751,7 +1751,8 @@ struct KernelOctreeRoot {
   int control_phase_type;
   float control_phase_param1;
   float control_phase_param_extra;
-  int pad0;
+  /* Offset into `volume_tree_nodes_spectral` for chromatic octrees, or -1 for scalar/neutral. */
+  int spectral_node_offset;
   int pad1;
 };
 
@@ -1763,9 +1764,17 @@ struct KernelOctreeNode {
    * node are stored in contiguous memory. */
   int first_child;
 
-  /* Per-channel minimal and maximal volume extinction/emission inside the node (32B total).
-   * Stored as plain float[3] so component addresses are directly usable for lock-free atomic
-   * max/min refinement across CPU, Metal, CUDA, HIP, and oneAPI. */
+  /* Scalar minimal and maximal volume extinction/emission inside the node (16B total).
+   * Used directly on the zero-overhead scalar fast path (neutral volumes) and directly usable for
+   * lock-free atomic max/min refinement across CPU, Metal, CUDA, HIP, and oneAPI. */
+  float sigma_min;
+  float sigma_max;
+};
+static_assert(sizeof(KernelOctreeNode) == 16, "KernelOctreeNode must be 16 bytes");
+
+/* Optional per-channel RGB extrema sideband allocated ONLY for chromatic volume octrees
+ * (when KernelOctreeRoot::spectral_node_offset >= 0). */
+struct KernelOctreeSpectralNode {
   float sigma_min[3];
   float sigma_max[3];
 };

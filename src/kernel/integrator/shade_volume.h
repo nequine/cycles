@@ -150,11 +150,11 @@ ccl_device_inline bool volume_shader_sample(KernelGlobals kg,
  * \{ */
 
 struct OctreeTracing {
-  /* Current active leaf node (writable for progressive monotonic majorant refinement). */
-  ccl_global KernelOctreeNode *node = nullptr;
+  /* Index of current active leaf node in `volume_tree_nodes` (-1 if unset). */
+  int node_idx = -1;
 
-  /* Root of the current active octree (carries constant control medium data). */
-  ccl_global const KernelOctreeRoot *kroot = nullptr;
+  /* Index of current active octree root in `volume_tree_roots` (-1 if unset). */
+  int root_idx = -1;
 
   /* Current active ray segment, typically spans from the front face to the back face of the
    * current leaf node. */
@@ -288,42 +288,84 @@ struct OctreeTracing {
   }
 };
 
-/* Unpack per-channel density extrema from a flattened octree node. */
-ccl_device_inline Extrema<Spectrum> volume_node_get_sigma(const ccl_global KernelOctreeNode *knode)
+/* Unpack density extrema from a flattened 16B octree node (plus optional chromatic sideband). */
+ccl_device_inline Extrema<Spectrum> volume_node_get_sigma(KernelGlobals kg,
+                                                          const int node_idx,
+                                                          const int root_idx)
 {
-  return {
-      rgb_to_spectrum(make_float3(knode->sigma_min[0], knode->sigma_min[1], knode->sigma_min[2])),
-      rgb_to_spectrum(make_float3(knode->sigma_max[0], knode->sigma_max[1], knode->sigma_max[2]))};
+  if (kernel_data.integrator.use_spectral_volume_majorants && root_idx >= 0) {
+    const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots, root_idx);
+    if (kroot->spectral_node_offset >= 0) {
+      const ccl_global KernelOctreeSpectralNode *kspec =
+          &kernel_data_array(volume_tree_nodes_spectral)[kroot->spectral_node_offset +
+                                                         (node_idx - kroot->id)];
+      return {
+          rgb_to_spectrum(make_float3(kspec->sigma_min[0], kspec->sigma_min[1], kspec->sigma_min[2])),
+          rgb_to_spectrum(make_float3(kspec->sigma_max[0], kspec->sigma_max[1], kspec->sigma_max[2]))};
+    }
+  }
+  const ccl_global KernelOctreeNode *knode = &kernel_data_array(volume_tree_nodes)[node_idx];
+  return {make_spectrum(knode->sigma_min), make_spectrum(knode->sigma_max)};
 }
 
 /* Lock-free monotonic leaf majorant refinement (Misso et al. 2023). Plain-read guard ensures
  * converged leaves execute zero atomic instructions. */
-ccl_device_inline void volume_node_refine_max(ccl_global KernelOctreeNode *knode,
+ccl_device_inline void volume_node_refine_max(KernelGlobals kg,
+                                              const int node_idx,
+                                              const int root_idx,
                                               const float3 candidate_unscaled)
 {
-  if (candidate_unscaled.x > knode->sigma_max[0] && isfinite_safe(candidate_unscaled.x)) {
-    atomic_max_nonneg_float(&knode->sigma_max[0], candidate_unscaled.x);
+  ccl_global KernelOctreeNode *knode = &kernel_data_array(volume_tree_nodes)[node_idx];
+  const float scalar_cand = reduce_max(candidate_unscaled);
+  if (scalar_cand > knode->sigma_max && isfinite_safe(scalar_cand)) {
+    atomic_max_nonneg_float(&knode->sigma_max, scalar_cand);
   }
-  if (candidate_unscaled.y > knode->sigma_max[1] && isfinite_safe(candidate_unscaled.y)) {
-    atomic_max_nonneg_float(&knode->sigma_max[1], candidate_unscaled.y);
-  }
-  if (candidate_unscaled.z > knode->sigma_max[2] && isfinite_safe(candidate_unscaled.z)) {
-    atomic_max_nonneg_float(&knode->sigma_max[2], candidate_unscaled.z);
+  if (root_idx >= 0) {
+    const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots, root_idx);
+    if (kroot->spectral_node_offset >= 0) {
+      ccl_global KernelOctreeSpectralNode *kspec =
+          &kernel_data_array(volume_tree_nodes_spectral)[kroot->spectral_node_offset +
+                                                         (node_idx - kroot->id)];
+      if (candidate_unscaled.x > kspec->sigma_max[0] && isfinite_safe(candidate_unscaled.x)) {
+        atomic_max_nonneg_float(&kspec->sigma_max[0], candidate_unscaled.x);
+      }
+      if (candidate_unscaled.y > kspec->sigma_max[1] && isfinite_safe(candidate_unscaled.y)) {
+        atomic_max_nonneg_float(&kspec->sigma_max[1], candidate_unscaled.y);
+      }
+      if (candidate_unscaled.z > kspec->sigma_max[2] && isfinite_safe(candidate_unscaled.z)) {
+        atomic_max_nonneg_float(&kspec->sigma_max[2], candidate_unscaled.z);
+      }
+    }
   }
 }
 
 /* Lock-free monotonic leaf minorant refinement (tightens P1.3 lower bound on procedural holes). */
-ccl_device_inline void volume_node_refine_min(ccl_global KernelOctreeNode *knode,
+ccl_device_inline void volume_node_refine_min(KernelGlobals kg,
+                                              const int node_idx,
+                                              const int root_idx,
                                               const float3 observed_unscaled)
 {
-  if (observed_unscaled.x < knode->sigma_min[0] && observed_unscaled.x >= 0.0f) {
-    atomic_min_nonneg_float(&knode->sigma_min[0], observed_unscaled.x);
+  ccl_global KernelOctreeNode *knode = &kernel_data_array(volume_tree_nodes)[node_idx];
+  const float scalar_obs = reduce_max(observed_unscaled);
+  if (scalar_obs < knode->sigma_min && scalar_obs >= 0.0f) {
+    atomic_min_nonneg_float(&knode->sigma_min, scalar_obs);
   }
-  if (observed_unscaled.y < knode->sigma_min[1] && observed_unscaled.y >= 0.0f) {
-    atomic_min_nonneg_float(&knode->sigma_min[1], observed_unscaled.y);
-  }
-  if (observed_unscaled.z < knode->sigma_min[2] && observed_unscaled.z >= 0.0f) {
-    atomic_min_nonneg_float(&knode->sigma_min[2], observed_unscaled.z);
+  if (root_idx >= 0) {
+    const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots, root_idx);
+    if (kroot->spectral_node_offset >= 0) {
+      ccl_global KernelOctreeSpectralNode *kspec =
+          &kernel_data_array(volume_tree_nodes_spectral)[kroot->spectral_node_offset +
+                                                         (node_idx - kroot->id)];
+      if (observed_unscaled.x < kspec->sigma_min[0] && observed_unscaled.x >= 0.0f) {
+        atomic_min_nonneg_float(&kspec->sigma_min[0], observed_unscaled.x);
+      }
+      if (observed_unscaled.y < kspec->sigma_min[1] && observed_unscaled.y >= 0.0f) {
+        atomic_min_nonneg_float(&kspec->sigma_min[1], observed_unscaled.y);
+      }
+      if (observed_unscaled.z < kspec->sigma_min[2] && observed_unscaled.z >= 0.0f) {
+        atomic_min_nonneg_float(&kspec->sigma_min[2], observed_unscaled.z);
+      }
+    }
   }
 }
 
@@ -421,13 +463,16 @@ ccl_device_inline bool volume_node_is_leaf(const ccl_global KernelOctreeNode *kn
   return knode->first_child == -1;
 }
 
-/* Find the leaf node of the current position, and replace `octree.node` with that node. */
+/* Find the leaf node of the current position, and replace `octree.node_idx` with that node. */
 ccl_device void volume_voxel_get(KernelGlobals kg, ccl_private OctreeTracing &octree)
 {
-  while (!volume_node_is_leaf(octree.node)) {
+  while (true) {
+    const int first_child = kernel_data_array(volume_tree_nodes)[octree.node_idx].first_child;
+    if (first_child == -1) {
+      break;
+    }
     octree.scale -= 1;
-    const int child_index = octree.node->first_child + octree.get_octant();
-    octree.node = &kernel_data_array(volume_tree_nodes)[child_index];
+    octree.node_idx = first_child + octree.get_octant();
   }
 }
 
@@ -509,7 +554,8 @@ ccl_device_inline Extrema<Spectrum> volume_object_get_extrema(
   if ((path_visibility & PATH_RAY_VISIBILITY_CAMERA) || !(shader_flag & SD_HAS_LIGHT_PATH_NODE)) {
     /* Use the baked volume density extrema. */
     const float density_scale = object_volume_density(kg, octree.entry.object);
-    extrema = volume_node_get_sigma(octree.node) * make_spectrum(density_scale);
+    extrema = volume_node_get_sigma(kg, octree.node_idx, octree.root_idx) *
+              make_spectrum(density_scale);
   }
   else {
 #  ifdef __KERNEL_HIP__
@@ -527,9 +573,8 @@ ccl_device_inline Extrema<Spectrum> volume_object_get_extrema(
   return extrema;
 }
 
-/* Find the octree root node in the kernel array that corresponds to the volume stack entry. */
-ccl_device_inline const ccl_global KernelOctreeRoot *volume_find_octree_root(
-    KernelGlobals kg, const VolumeStack entry)
+/* Find the octree root index in the kernel array that corresponds to the volume stack entry. */
+ccl_device_inline int volume_find_octree_root_index(KernelGlobals kg, const VolumeStack entry)
 {
   int root = kernel_data_fetch(volume_tree_root_ids, entry.object);
   const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots, root);
@@ -538,7 +583,7 @@ ccl_device_inline const ccl_global KernelOctreeRoot *volume_find_octree_root(
      * backwards for the octree with the corresponding shader. */
     kroot = &kernel_data_fetch(volume_tree_roots, --root);
   }
-  return kroot;
+  return root;
 }
 
 template<const bool shadow, typename IntegratorGenericState>
@@ -563,10 +608,11 @@ ccl_device bool volume_octree_setup_single(KernelGlobals kg,
     return true;
   }
 
-  const ccl_global KernelOctreeRoot *kroot = volume_find_octree_root(kg, entry);
+  const int root_idx = volume_find_octree_root_index(kg, entry);
+  const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots, root_idx);
 
-  local.node = &kernel_data_array(volume_tree_nodes)[kroot->id];
-  local.kroot = kroot;
+  local.node_idx = kroot->id;
+  local.root_idx = root_idx;
   local.entry = entry;
 
   /* Convert to object space. */
@@ -636,7 +682,7 @@ ccl_device bool volume_octree_setup(KernelGlobals kg,
     global.no_overlap = true;
   }
 
-  return global.node && !global.t.is_empty();
+  return (global.node_idx >= 0) && !global.t.is_empty();
 }
 
 /* Advance to the next adjacent leaf node and update the active interval. */
@@ -664,17 +710,19 @@ ccl_device_inline bool volume_octree_advance(KernelGlobals kg,
 
     /* Outside of the root node, continue tracing using the extrema of the root node. */
     octree.t = {octree.t.max, ray->tmax};
-    const int root_id = octree.kroot ? octree.kroot->id :
-                                       volume_find_octree_root(kg, octree.entry)->id;
-    octree.node = &kernel_data_array(volume_tree_nodes)[root_id];
+    const int root_idx = (octree.root_idx >= 0) ?
+                             octree.root_idx :
+                             volume_find_octree_root_index(kg, octree.entry);
+    octree.node_idx = kernel_data_fetch(volume_tree_roots, root_idx).id;
   }
   else {
     kernel_assert(octree.next_scale > octree.scale);
 
     /* Fetch the common ancestor of the current and the next leaf nodes. */
     for (; octree.scale < octree.next_scale; octree.scale++) {
-      kernel_assert(octree.node->parent != -1);
-      octree.node = &kernel_data_array(volume_tree_nodes)[octree.node->parent];
+      const int parent = kernel_data_array(volume_tree_nodes)[octree.node_idx].parent;
+      kernel_assert(parent != -1);
+      octree.node_idx = parent;
     }
 
     /* Find the current active leaf node. */
@@ -870,61 +918,62 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
     return;
   }
 
-  /* Hoist control medium eligibility check once per shadow ray segment. */
-  bool shadow_use_control = false;
-  Spectrum shadow_control_sigma_t = zero_spectrum();
-  if (kernel_data.integrator.use_volume_decomposition_tracking && octree.no_overlap &&
-      octree.kroot && (octree.kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID))
-  {
-    const int shader_flag = kernel_data_fetch(shaders, (octree.entry.shader & SHADER_MASK)).flags;
-    bool motion = false;
+  /* Compact per-ray shadow flags (1 byte in registers across volume_transmittance):
+   * bit 0: control early-out eligible; bit 1: progressive octree; bit 2: chromatic octree. */
+  uint8_t shadow_flags = 0u;
+  if (octree.no_overlap && octree.root_idx >= 0) {
+    const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                  octree.root_idx);
+    if (kroot->control_flags & KERNEL_VOLUME_OCTREE_PROGRESSIVE) {
+      shadow_flags |= 2u;
+    }
+    if (kernel_data.integrator.use_spectral_volume_majorants && kroot->spectral_node_offset >= 0) {
+      shadow_flags |= 4u;
+    }
+    if (kernel_data.integrator.use_volume_decomposition_tracking &&
+        (kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID))
+    {
+      const int shader_flag = kernel_data_fetch(shaders, (octree.entry.shader & SHADER_MASK)).flags;
+      bool motion = false;
 #  ifdef __OBJECT_MOTION__
-    motion = (octree.entry.object != OBJECT_NONE) &&
-             ((kernel_data_fetch(object_flag, octree.entry.object) & SD_OBJECT_MOTION) != 0);
+      motion = (octree.entry.object != OBJECT_NONE) &&
+               ((kernel_data_fetch(object_flag, octree.entry.object) & SD_OBJECT_MOTION) != 0);
 #  endif
-    if (!(shader_flag & SD_HAS_LIGHT_PATH_NODE) && !motion) {
-      shadow_use_control = true;
-      shadow_control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+      if (!(shader_flag & SD_HAS_LIGHT_PATH_NODE) && !motion) {
+        shadow_flags |= 1u;
+      }
     }
   }
-
-  const bool is_progressive_octree = octree.no_overlap && octree.kroot &&
-                                     ((octree.kroot->control_flags &
-                                       KERNEL_VOLUME_OCTREE_PROGRESSIVE) != 0);
+  else if (kernel_data.integrator.use_spectral_volume_majorants) {
+    shadow_flags |= 4u;
+  }
 
   while (volume_octree_advance_shadow(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
   {
     const Spectrum sigma_range = octree.sigma.range();
     const float max_range = reduce_max(sigma_range);
-    if (shadow_use_control && !is_zero(octree.sigma.min)) {
-      const Spectrum sigma_min_t = kernel_data.integrator.use_spectral_volume_majorants ?
-                                       octree.sigma.min :
-                                       (octree.sigma.min * shadow_control_sigma_t);
+    if ((shadow_flags & 1u) && !is_zero(octree.sigma.min)) {
+      /* Conservative per-channel early-out (0.85x safety margin, gated by max(tau_min) > 5.0 to
+       * skip exp() on thin cells and prevent false termination on 16-sample non-eroded leaves). */
       const float seg_len = octree.t.length();
-      if (max_range == 0.0f && !is_progressive_octree) {
-        /* Exact uniform control segment (all 27 neighboring bake cells agree on min == max). */
-        *throughput *= volume_color_transmittance(sigma_min_t, seg_len);
-        if (reduce_max(fabs(*throughput)) < VOLUME_THROUGHPUT_EPSILON) {
-          return;
-        }
-        octree.t.min = octree.t.max;
-        continue;
-      }
-      /* Conservative per-channel early-out: if lower-bound optical depth guarantees
-       * max_c(|throughput_c| * exp(-tau_min_c)) < VOLUME_THROUGHPUT_EPSILON, terminate without
-       * evaluating the volume shader. Guarded by max(tau_min) > 4.0 to skip exp() on thin cells. */
-      const Spectrum tau_min = sigma_min_t * seg_len;
-      if (reduce_max(tau_min) > 4.0f) {
+      if (reduce_max(octree.sigma.min) * seg_len > 5.88f) {
+        const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                      octree.root_idx);
+        const Spectrum sigma_min_t =
+            (shadow_flags & 4u) ?
+                octree.sigma.min :
+                (octree.sigma.min * rgb_to_spectrum(make_float3(kroot->control_sigma_t)));
+        const Spectrum tau_min = (sigma_min_t * 0.85f) * seg_len;
         if (reduce_max(fabs(*throughput) * exp(-tau_min)) < VOLUME_THROUGHPUT_EPSILON) {
           *throughput = zero_spectrum();
           return;
         }
       }
     }
-    const float sigma_c = (max_range == 0.0f && !is_progressive_octree) ?
+    const float sigma_c = (max_range == 0.0f && !(shadow_flags & 2u)) ?
                               0.0f :
-                              (kernel_data.integrator.use_spectral_volume_majorants ?
+                              ((shadow_flags & 4u) ?
                                    fmaxf(dot(sigma_range, volume_spectral_channel_pdf(*throughput)),
                                          1e-6f) :
                                    fmaxf(max_range, 1e-6f));
@@ -1154,8 +1203,14 @@ ccl_device_inline void volume_control_init(KernelGlobals kg,
   vstate.decomp_lcg = lcg_seed ^ 0x9e3779b9u;
 
   if (!kernel_data.integrator.use_volume_decomposition_tracking || !octree.no_overlap ||
-      !octree.kroot || !(octree.kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID))
+      octree.root_idx < 0)
   {
+    return;
+  }
+
+  const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                octree.root_idx);
+  if (!(kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID)) {
     return;
   }
 
@@ -1172,7 +1227,7 @@ ccl_device_inline void volume_control_init(KernelGlobals kg,
   }
 #  endif
 
-  const float3 ctrl_t = make_float3(octree.kroot->control_sigma_t);
+  const float3 ctrl_t = make_float3(kroot->control_sigma_t);
   const bool is_gray = (reduce_min(ctrl_t) >= 1.0f - 1e-6f);
   vstate.decomp_flags = 1u | (is_gray ? 2u : 0u);
 }
@@ -1334,10 +1389,10 @@ ccl_device_inline bool volume_indirect_scatter_advance(KernelGlobals kg,
       vstate.distance_pdf = vstate.transmittance * sm;
       vstate.sigma_max = make_spectrum(sm);
       if (volume_control_get_sigma(vstate, octree, sm) > 0.0f) {
-        const Spectrum control_sigma_t = rgb_to_spectrum(
-            make_float3(octree.kroot->control_sigma_t));
-        const Spectrum control_sigma_s = rgb_to_spectrum(
-            make_float3(octree.kroot->control_sigma_s));
+        const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                      octree.root_idx);
+        const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(kroot->control_sigma_t));
+        const Spectrum control_sigma_s = rgb_to_spectrum(make_float3(kroot->control_sigma_s));
         vstate.direct_control_prob_s = (vstate.decomp_flags & 2u) ?
                                            (is_zero(control_sigma_s) ? 0.0f : 1.0f) :
                                            volume_control_scatter_probability(
@@ -1384,7 +1439,9 @@ ccl_device_inline bool volume_indirect_scatter_advance(KernelGlobals kg,
     vstate.distance_pdf = vstate.transmittance * sigma_mis;
     vstate.sigma_max = sigma_max;
     if (volume_control_get_alpha(vstate, octree, sigma_max) > 0.0f) {
-      const Spectrum control_sigma_s = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_s));
+      const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                    octree.root_idx);
+      const Spectrum control_sigma_s = rgb_to_spectrum(make_float3(kroot->control_sigma_s));
       vstate.direct_control_prob_s = is_zero(control_sigma_s) ? 0.0f : 1.0f;
     }
     else {
@@ -1676,26 +1733,31 @@ ccl_device_inline void volume_distance_sampling_finalize(
    * For separable constant-control volumes, copy the analytic control phase directly without
    * re-evaluating the volume shader. */
   if (kernel_data.integrator.use_volume_decomposition_tracking && octree.no_overlap &&
-      octree.kroot && (octree.kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID) &&
-      octree.kroot->control_phase_type != CLOSURE_NONE_ID)
+      octree.root_idx >= 0)
   {
-    sd->P = ray->P + ray->D * reservoir.candidate.t;
-    sd->object = octree.entry.object;
-    sd->shader = octree.entry.shader;
-    sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
+    const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                  octree.root_idx);
+    if ((kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID) &&
+        kroot->control_phase_type != CLOSURE_NONE_ID)
+    {
+      sd->P = ray->P + ray->D * reservoir.candidate.t;
+      sd->object = octree.entry.object;
+      sd->shader = octree.entry.shader;
+      sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
 
-    if (sample_distance) {
-      result.direct_scatter = true;
-      result.direct_t = reservoir.candidate.t;
-      volume_control_setup_phases(octree.kroot, &result.direct_phases);
-    }
+      if (sample_distance) {
+        result.direct_scatter = true;
+        result.direct_t = reservoir.candidate.t;
+        volume_control_setup_phases(kroot, &result.direct_phases);
+      }
 
-    if (scatter) {
-      result.indirect_scatter = true;
-      result.indirect_t = reservoir.candidate.t;
-      volume_control_setup_phases(octree.kroot, &result.indirect_phases);
+      if (scatter) {
+        result.indirect_scatter = true;
+        result.indirect_t = reservoir.candidate.t;
+        volume_control_setup_phases(kroot, &result.indirect_phases);
+      }
+      return;
     }
-    return;
   }
 
   /* Recover the volume coefficients at the scatter position. */
@@ -2005,11 +2067,12 @@ ccl_device void volume_integrate_step_scattering(
      * Under spectral majorants (or gray scalar media), sigma_t_c = alpha_ctrl * sigma_max matches
      * all RGB channels so sigma_n_c == 0 and real scatter occurs immediately with prob_s = 1. */
     const bool terminate = (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE) != 0;
-    const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+    const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                  octree.root_idx);
+    const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(kroot->control_sigma_t));
     const Spectrum control_sigma_s = terminate ?
                                          zero_spectrum() :
-                                         rgb_to_spectrum(
-                                             make_float3(octree.kroot->control_sigma_s));
+                                         rgb_to_spectrum(make_float3(kroot->control_sigma_s));
     const bool zero_null_ctrl = (!is_scalar) || ((vstate.decomp_flags & 2u) != 0u);
 
     float sigma_mis = is_scalar ? sigma_max_s : 1.0f;
@@ -2045,7 +2108,7 @@ ccl_device void volume_integrate_step_scattering(
         result.indirect_scatter = true;
         result.indirect_t = vstate.t;
         result.indirect_throughput *= scatter_ratio;
-        volume_control_setup_phases(octree.kroot, &result.indirect_phases);
+        volume_control_setup_phases(kroot, &result.indirect_phases);
 
         result.direct_scatter = true;
         result.direct_t = vstate.t;
@@ -2057,7 +2120,7 @@ ccl_device void volume_integrate_step_scattering(
         return;
       }
 
-      volume_sample_indirect_scatter_control(octree.kroot,
+      volume_sample_indirect_scatter_control(kroot,
                                              distance_pdf,
                                              1.0f,
                                              scatter_ratio,
@@ -2092,7 +2155,7 @@ ccl_device void volume_integrate_step_scattering(
     sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
 
     if (prob_s > 0.0f) {
-      volume_sample_indirect_scatter_control(octree.kroot,
+      volume_sample_indirect_scatter_control(kroot,
                                              distance_pdf,
                                              prob_s,
                                              control_sigma_s,
@@ -2140,7 +2203,7 @@ ccl_device void volume_integrate_step_scattering(
                                 (reduce_min(coeff.sigma_t - octree.sigma.min) < 0.0f);
     if (max_overshoot || min_undershoot) {
       const int shader_flag = kernel_data_fetch(shaders, (octree.entry.shader & SHADER_MASK)).flags;
-      const bool can_refine_node = octree.no_overlap && (octree.node != nullptr) &&
+      const bool can_refine_node = octree.no_overlap && (octree.node_idx >= 0) &&
                                    !(shader_flag & SD_HAS_LIGHT_PATH_NODE);
       const float density_scale = can_refine_node ?
                                       object_volume_density(kg, octree.entry.object) :
@@ -2148,7 +2211,9 @@ ccl_device void volume_integrate_step_scattering(
       if (max_overshoot) {
         const Spectrum target = max(octree.sigma.max, obs * 1.05f);
         if (can_refine_node) {
-          volume_node_refine_max(octree.node,
+          volume_node_refine_max(kg,
+                                 octree.node_idx,
+                                 octree.root_idx,
                                  spectrum_to_rgb(target) / fmaxf(density_scale, 1e-8f));
         }
         octree.sigma.max = kernel_data.integrator.use_spectral_volume_majorants ?
@@ -2158,7 +2223,9 @@ ccl_device void volume_integrate_step_scattering(
       if (min_undershoot) {
         const Spectrum new_min = min(octree.sigma.min, max(coeff.sigma_t, zero_spectrum()));
         if (can_refine_node) {
-          volume_node_refine_min(octree.node,
+          volume_node_refine_min(kg,
+                                 octree.node_idx,
+                                 octree.root_idx,
                                  spectrum_to_rgb(new_min) / fmaxf(density_scale, 1e-8f));
         }
         octree.sigma.min = kernel_data.integrator.use_spectral_volume_majorants ?
@@ -2170,14 +2237,15 @@ ccl_device void volume_integrate_step_scattering(
 
   /* Single shared free-flight weight computation for empty-point null, Branch B, and Standard.
    * Under P2.2 progressive non-bounding tracking (Misso 2023), keep `actual_majorant = sigma_max`
-   * on all normal overshoots (sigma_t <= 8 * sigma_max) so `sigma_n = sigma_max - sigma_t` is
-   * strictly unbiased, with an 8x weight-window safety floor (`0.125 * sigma_t`) capping extreme
-   * sample-0 hidden-spike fireflies while lock-free atomic-max immediately bounds samples 1..N. */
+   * on all normal overshoots (sigma_t <= 2 * sigma_max) so `sigma_n = sigma_max - sigma_t` is
+   * strictly unbiased, with a 2x weight-window safety floor (`0.5 * sigma_t`) capping extreme
+   * sample-0 hidden-spike negative speckles while lock-free atomic-max immediately bounds
+   * samples 1..N. */
   const Spectrum actual_majorant =
       kernel_data.integrator.use_progressive_volume_majorants ?
-          (is_scalar ? make_spectrum(fmaxf(sigma_max_s, reduce_max(coeff.sigma_t) * 0.125f)) :
+          (is_scalar ? make_spectrum(fmaxf(sigma_max_s, reduce_max(coeff.sigma_t) * 0.5f)) :
                        select(sigma_max > 0.0f,
-                              max(sigma_max, coeff.sigma_t * 0.125f),
+                              max(sigma_max, coeff.sigma_t * 0.5f),
                               max(coeff.sigma_t, sigma_max))) :
           (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
                        max(coeff.sigma_t, sigma_max));
@@ -2205,11 +2273,12 @@ ccl_device void volume_integrate_step_scattering(
   if (alpha_ctrl > 0.0f) {
     /* Branch B: Residual collision (unified scalar + spectral). */
     const bool terminate = (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE) != 0;
-    const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+    const ccl_global KernelOctreeRoot *kroot = &kernel_data_fetch(volume_tree_roots,
+                                                                  octree.root_idx);
+    const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(kroot->control_sigma_t));
     const Spectrum control_sigma_s = terminate ?
                                          zero_spectrum() :
-                                         rgb_to_spectrum(
-                                             make_float3(octree.kroot->control_sigma_s));
+                                         rgb_to_spectrum(make_float3(kroot->control_sigma_s));
 
     result.indirect_throughput /= (1.0f - alpha_ctrl);
 
@@ -2265,7 +2334,7 @@ ccl_device void volume_integrate_step_scattering(
       sd->object = octree.entry.object;
       sd->shader = octree.entry.shader;
       sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
-      volume_sample_indirect_scatter_control(octree.kroot,
+      volume_sample_indirect_scatter_control(kroot,
                                              distance_pdf,
                                              prob_s,
                                              sigma_s_r_ratio,
@@ -2351,9 +2420,9 @@ ccl_device_inline void volume_equiangular_direct_scatter(
       const Spectrum actual_majorant =
           kernel_data.integrator.use_progressive_volume_majorants ?
               (is_scalar ? make_spectrum(
-                               fmaxf(reduce_max(v_sigma_max), reduce_max(coeff.sigma_t) * 0.125f)) :
+                               fmaxf(reduce_max(v_sigma_max), reduce_max(coeff.sigma_t) * 0.5f)) :
                            select(v_sigma_max > 0.0f,
-                                  max(v_sigma_max, coeff.sigma_t * 0.125f),
+                                  max(v_sigma_max, coeff.sigma_t * 0.5f),
                                   max(coeff.sigma_t, v_sigma_max))) :
               (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), reduce_max(v_sigma_max))) :
                            max(coeff.sigma_t, v_sigma_max));
