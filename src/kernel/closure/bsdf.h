@@ -694,6 +694,49 @@ ccl_device void bsdf_blur(ccl_private ShaderClosure *sc, const float roughness)
 #endif
 }
 
+/* Energy-preserving quadrature roughness regularization for consistent path-space
+ * regularization. Returns true if the closure is now non-singular (NEE-evaluable). */
+ccl_device_inline bool bsdf_regularize(KernelGlobals kg,
+                                       const ccl_private ShaderData *sd,
+                                       ccl_private ShaderClosure *sc,
+                                       const float reg_alpha_sq)
+{
+#if defined(__SVM__) || defined(__OSL__)
+  switch (sc->type) {
+    case CLOSURE_BSDF_MICROFACET_GGX_ID:
+    case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
+    case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
+    case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
+    case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
+    case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
+    case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID: {
+      bsdf_microfacet_regularize(kg, sd, sc, reg_alpha_sq);
+      const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+      return !alpha_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y);
+    }
+    case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+      bsdf_ashikhmin_shirley_blur(sc, sqrtf(reg_alpha_sq));
+      return true;
+#  ifdef __PRINCIPLED_HAIR__
+    case CLOSURE_BSDF_HAIR_CHIANG_ID:
+      bsdf_hair_chiang_blur(sc, sqrtf(reg_alpha_sq));
+      return true;
+    case CLOSURE_BSDF_HAIR_HUANG_ID:
+      bsdf_hair_huang_blur(sc, sqrtf(reg_alpha_sq));
+      return true;
+#  endif
+    default:
+      return false;
+  }
+#else
+  (void)kg;
+  (void)sd;
+  (void)sc;
+  (void)reg_alpha_sq;
+  return false;
+#endif
+}
+
 ccl_device_inline Spectrum bsdf_albedo(KernelGlobals kg,
                                        const ccl_private ShaderData *sd,
                                        const ccl_private ShaderClosure *sc,

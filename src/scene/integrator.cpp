@@ -118,6 +118,8 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(caustics_reflective, "Reflective Caustics", true);
   SOCKET_BOOLEAN(caustics_refractive, "Refractive Caustics", true);
   SOCKET_FLOAT(filter_glossy, "Filter Glossy", 1.0f);
+  SOCKET_BOOLEAN(use_consistent_path_regularization, "Consistent Path Regularization", true);
+  SOCKET_FLOAT(path_regularization_gamma, "Path Regularization Gamma", 0.2f);
 
   SOCKET_BOOLEAN(use_direct_light, "Use Direct Light", true);
   SOCKET_BOOLEAN(use_indirect_light, "Use Indirect Light", true);
@@ -273,6 +275,12 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->caustics_refractive = caustics_refractive;
   kintegrator->filter_glossy = (filter_glossy == 0.0f) ? FLT_MAX : 1.0f / filter_glossy;
   kintegrator->differential_widen_scale = min(1.0f, filter_glossy);
+  kintegrator->use_consistent_path_regularization = (use_consistent_path_regularization &&
+                                                     filter_glossy > 0.0f);
+  /* Roughness variance decays as (sample + 1)^(-2 * gamma), so linear roughness alpha_reg
+   * decays as (sample + 1)^(-gamma) -> 0 as N -> infinity (asymptotically consistent). */
+  const float clamped_gamma = clamp(path_regularization_gamma, 0.0f, 0.5f);
+  kintegrator->path_regularization_decay_exp = -2.0f * clamped_gamma;
 
   kintegrator->filter_closures = 0;
   if (!use_direct_light) {

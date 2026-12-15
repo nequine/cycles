@@ -288,6 +288,62 @@ ccl_device_inline T triangle_attribute_dfdy(const ccl_private differential &du,
   return du.dy * f1 + dv.dy * f2 - (du.dy + dv.dy) * f0;
 }
 
+#ifdef __RAY_DIFFERENTIALS__
+/* Isotropic RMS angular normal variation (radians) across the compact ray footprint sd->dP,
+ * computed from smooth triangle vertex/corner normals via existing barycentric differentials
+ * (sd->du, sd->dv). Returns 0 on flat triangles, non-smooth meshes, or non-static primitives. */
+ccl_device_inline float triangle_smooth_normal_curvature_spread(KernelGlobals kg,
+                                                                const ccl_private ShaderData *sd)
+{
+  if (sd->type != PRIMITIVE_TRIANGLE || !(sd->shader & SHADER_SMOOTH_NORMAL)) {
+    return 0.0f;
+  }
+
+  const int normal_offset = kernel_data_fetch(objects, sd->object).mesh_volume.normal_offset;
+  if (normal_offset == ATTR_STD_NOT_FOUND) {
+    return 0.0f;
+  }
+
+  int i0, i1, i2;
+  if (sd->object_flag & SD_OBJECT_HAS_CORNER_NORMALS) {
+    i0 = sd->prim * 3 + 0;
+    i1 = sd->prim * 3 + 1;
+    i2 = sd->prim * 3 + 2;
+  }
+  else {
+    const uint3 tri_vindex = kernel_data_fetch(tri_vindex, sd->prim);
+    i0 = tri_vindex.x;
+    i1 = tri_vindex.y;
+    i2 = tri_vindex.z;
+  }
+
+  float3 n[3];
+  attribute_data_fetch_normals(kg, normal_offset, i0, i1, i2, n);
+
+  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    object_normal_transform(kg, sd, &n[0]);
+    object_normal_transform(kg, sd, &n[1]);
+    object_normal_transform(kg, sd, &n[2]);
+  }
+
+  const float3 n_raw = triangle_interpolate(sd->u, sd->v, n[0], n[1], n[2]);
+  const float n_len = len(n_raw);
+  if (n_len <= 1e-6f) {
+    return 0.0f;
+  }
+  const float inv_n_len = 1.0f / n_len;
+  const float3 n_unit = n_raw * inv_n_len;
+
+  float3 dndx = triangle_attribute_dfdx(sd->du, sd->dv, n[0], n[1], n[2]);
+  float3 dndy = triangle_attribute_dfdy(sd->du, sd->dv, n[0], n[1], n[2]);
+  dndx = (dndx - dot(dndx, n_unit) * n_unit) * inv_n_len;
+  dndy = (dndy - dot(dndy, n_unit) * n_unit) * inv_n_len;
+
+  const float spread_sq = 0.5f * (len_squared(dndx) + len_squared(dndy));
+  return fminf(sqrtf(spread_sq), 1.0f);
+}
+#endif
+
 /* Read attributes on various triangle elements. T is the return type, which can be a plain type
  * (float, float3, etc.) or a dual type (dual1, dual3, etc.) to include derivatives. */
 template<typename T>

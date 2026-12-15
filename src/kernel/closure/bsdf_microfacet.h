@@ -1222,6 +1222,84 @@ ccl_device void bsdf_microfacet_blur(ccl_private ShaderClosure *sc, const float 
   bsdf->alpha_y = fmaxf(roughness, bsdf->alpha_y);
 }
 
+/* Energy-preserving quadrature roughness regularization for consistent path-space
+ * regularization: alpha_eff = min(1, sqrt(alpha^2 + reg_alpha_sq)), rescaling GGX
+ * energy_scale by E(alpha_old, mu) / E(alpha_eff, mu) so mollification does not
+ * artificially darken regularized glossy/glass bounces. */
+ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
+                                                  const ccl_private ShaderData *sd,
+                                                  ccl_private ShaderClosure *sc,
+                                                  const float reg_alpha_sq)
+{
+  ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)sc;
+
+  const float old_ax = bsdf->alpha_x;
+  const float old_ay = bsdf->alpha_y;
+  const float new_ax = fminf(1.0f, sqrtf(sqr(old_ax) + reg_alpha_sq));
+  const float new_ay = fminf(1.0f, sqrtf(sqr(old_ay) + reg_alpha_sq));
+
+  if (new_ax <= old_ax && new_ay <= old_ay) {
+    return;
+  }
+
+  if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
+      bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+      bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
+  {
+    const float mu = (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) ?
+                         dot(sd->wi, -bsdf->N) :
+                         dot(sd->wi, bsdf->N);
+    if (mu > 0.0f) {
+      const float y = mu_to_y_index(mu);
+      const float rough_old = alpha_to_roughness_index(old_ax, old_ay);
+      const float rough_new = alpha_to_roughness_index(new_ax, new_ay);
+
+      float E_old = 1.0f;
+      float E_new = 1.0f;
+      if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
+          bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
+      {
+        E_old = lookup_table_read_2D(
+            kg, rough_old, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
+        E_new = lookup_table_read_2D(
+            kg, rough_new, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
+      }
+      else {
+        int ofs = kernel_data.tables.ggx_glass_E;
+        float ior = bsdf->ior;
+        if (ior < 1.0f) {
+          ior = 1.0f / ior;
+          ofs = kernel_data.tables.ggx_glass_inv_E;
+        }
+        const float z = ior_to_z_index(ior);
+        E_old = lookup_table_read_3D(kg,
+                                     rough_old,
+                                     y,
+                                     z,
+                                     ofs,
+                                     GGX_GLASS_E_RES_ROUGH,
+                                     GGX_GLASS_E_RES_MU,
+                                     GGX_GLASS_E_RES_IOR);
+        E_new = lookup_table_read_3D(kg,
+                                     rough_new,
+                                     y,
+                                     z,
+                                     ofs,
+                                     GGX_GLASS_E_RES_ROUGH,
+                                     GGX_GLASS_E_RES_MU,
+                                     GGX_GLASS_E_RES_IOR);
+      }
+
+      if (E_new > 1e-3f && E_old > 1e-3f) {
+        bsdf->energy_scale *= clamp(E_old / E_new, 0.5f, 2.0f);
+      }
+    }
+  }
+
+  bsdf->alpha_x = new_ax;
+  bsdf->alpha_y = new_ay;
+}
+
 ccl_device Spectrum bsdf_microfacet_ggx_eval(KernelGlobals kg,
                                              const ccl_private ShaderClosure *sc,
                                              const float3 wi,

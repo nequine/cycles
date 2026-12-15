@@ -310,6 +310,203 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
   return shadow_state;
 }
 
+/* Consistent Path-Space Regularization (P1.4):
+ * Compact ray-cone propagation (DoF CoC + smooth-normal curvature) and
+ * asymptotically consistent secondary roughness mollification. */
+
+ccl_device_inline float integrate_surface_motion_angular_spread(
+    KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+#ifdef __OBJECT_MOTION__
+  if (sd->object_flag & SD_OBJECT_MOTION) {
+    const Transform itfm = object_get_inverse_transform(kg, sd);
+    const float3 P_local = transform_point(&itfm, sd->P);
+    float3 N_local = sd->N;
+    object_inverse_normal_transform(kg, sd, &N_local);
+    const Transform tfm0 = object_fetch_transform_motion(kg, sd->object, 0.0f);
+    const Transform tfm1 = object_fetch_transform_motion(kg, sd->object, 1.0f);
+    const float3 P0 = transform_point(&tfm0, P_local);
+    const float3 P1 = transform_point(&tfm1, P_local);
+    const float3 N0 = safe_normalize(transform_direction(&tfm0, N_local));
+    const float3 N1 = safe_normalize(transform_direction(&tfm1, N_local));
+    const float trans_ang = len(P1 - P0) / fmaxf(sd->ray_length, 1e-3f);
+    const float rot_ang = len(N1 - N0);
+    return fminf(0.5f * (trans_ang + rot_ang), 0.5f);
+  }
+#else
+  (void)kg;
+  (void)sd;
+#endif
+  return 0.0f;
+}
+
+ccl_device_inline void integrate_surface_regularize_closures(KernelGlobals kg,
+                                                             ConstIntegratorState state,
+                                                             ccl_private ShaderData *sd)
+{
+  if (!kernel_data.integrator.use_consistent_path_regularization) {
+    return;
+  }
+
+  /* Never mollify primary camera visibility (bounce 0): keeps direct mirrors, glass, and
+   * out-of-focus bokeh shapes razor sharp. */
+  const uint16_t bounce = INTEGRATOR_STATE(state, path, bounce);
+  if (bounce == 0) {
+    return;
+  }
+
+#ifdef __MNEE__
+  if (INTEGRATOR_STATE(state, path, mnee) & PATH_MNEE_VALID) {
+    return;
+  }
+#endif
+
+  /* Fast-path exit on purely diffuse/rough hits (zero cost on diffuse scenes). */
+  float min_alpha_sq = 1.0f;
+  bool has_regularizable_closure = false;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+      const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+      const float a_sq = bsdf->alpha_x * bsdf->alpha_y;
+      if (a_sq < min_alpha_sq) {
+        min_alpha_sq = a_sq;
+      }
+      has_regularizable_closure = true;
+    }
+    else if (sc->type == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID
+#ifdef __PRINCIPLED_HAIR__
+             || sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID || sc->type == CLOSURE_BSDF_HAIR_HUANG_ID
+#endif
+    )
+    {
+      min_alpha_sq = 0.0f;
+      has_regularizable_closure = true;
+    }
+  }
+
+  if (!has_regularizable_closure || min_alpha_sq >= 0.25f) {
+    return;
+  }
+
+  /* 1. Stochastic path-space angular spread from minimum upstream BSDF/volume PDF.
+   * Continuous generalization of filter_glossy: ~0.5 after diffuse, ~alpha/2 after glossy,
+   * ~0 after pure mirror/clear glass. */
+  const float min_ray_pdf = INTEGRATOR_STATE(state, path, min_ray_pdf);
+  const float tau_pdf = (min_ray_pdf > 0.0f && min_ray_pdf < FLT_MAX) ?
+                            fminf(0.5f / sqrtf(M_PI_F * min_ray_pdf), 0.5f) :
+                            0.0f;
+
+  /* Path roughness monotonicity gate (Jendersie & Grosch 2019):
+   * Regularize only when upstream stochastic spread exceeds the current BSDF's native
+   * roughness (rougher -> sharper, e.g. D->S or G->S). Purely monotonic S->S / S->G
+   * paths (such as clear glass entry->exit or mirror->glossy floor) stay crystal sharp. */
+  const float min_alpha = sqrtf(min_alpha_sq);
+  const float non_mono = (tau_pdf > min_alpha) ?
+                             saturatef((tau_pdf - min_alpha) / fmaxf(tau_pdf, 1e-4f)) :
+                             0.0f;
+
+  /* 4. Motion-blur roughness widening on moving objects (zero cost on static meshes). */
+  const float tau_motion = integrate_surface_motion_angular_spread(kg, sd);
+
+  if (non_mono <= 0.0f && tau_motion <= 0.0f) {
+    return;
+  }
+
+  /* 2. Stochastic DoF Circle-of-Confusion angular spread for non-monotonic bounce >= 1 paths.
+   * Bounded to gentle angular mollification (<= 0.05 rad at sample 0, decaying as (i+1)^-gamma)
+   * so out-of-focus specular caustics stay crisp while suppressing sub-pixel glint fireflies. */
+  float tau_dof = 0.0f;
+  if (non_mono > 0.0f && kernel_data.cam.aperturesize > 0.0f &&
+      kernel_data.cam.type == CAMERA_PERSPECTIVE)
+  {
+    const float fd = kernel_data.cam.focaldistance;
+    const float ap = kernel_data.cam.aperturesize;
+    if (fd > 1e-5f) {
+      const float3 cam_P = make_float3(kernel_data.cam.cameratoworld.x.w,
+                                       kernel_data.cam.cameratoworld.y.w,
+                                       kernel_data.cam.cameratoworld.z.w);
+      const float dist_cam = len(sd->P - cam_P);
+      const float coc_r = ap * fabsf(dist_cam - fd) / fd;
+      tau_dof = fminf(0.15f * coc_r / fmaxf(dist_cam, 1e-3f), 0.05f) * non_mono;
+    }
+  }
+
+  const float tau_in = sqrtf(sqr(tau_pdf * non_mono) + sqr(tau_dof));
+
+  /* 3. Local smooth-normal curvature variance over the STOCHASTIC ray-cone footprint
+   * (computed only on sharp non-monotonic glossy/specular hits with alpha < 0.25). */
+  float tau_curv = 0.0f;
+#ifdef __RAY_DIFFERENTIALS__
+  if (non_mono > 0.0f && min_alpha_sq < 0.0625f && sd->dP > 1e-6f && tau_in > 1e-4f) {
+    const float curv_at_dP = triangle_smooth_normal_curvature_spread(kg, sd);
+    if (curv_at_dP > 0.0f) {
+      const float kappa = fminf(curv_at_dP / sd->dP, 50.0f);
+      const float r_stoch = sd->ray_length * tau_in;
+      tau_curv = fminf(kappa * r_stoch, 0.25f) * non_mono;
+    }
+  }
+#endif
+
+  const float strength = 1.0f / kernel_data.integrator.filter_glossy;
+  float reg_alpha_sq = sqr(strength) * (sqr(tau_in) + sqr(tau_curv) + sqr(tau_motion));
+
+  /* Asymptotically consistent progressive decay: tau^2 ~ (sample + 1)^(-2*gamma) -> 0. */
+  const uint32_t sample = INTEGRATOR_STATE(state, path, sample);
+  if (sample > 0) {
+    reg_alpha_sq *= powf(float(sample + 1), kernel_data.integrator.path_regularization_decay_exp);
+  }
+
+  if (reg_alpha_sq <= 1e-10f) {
+    return;
+  }
+
+  bool any_evaluable = false;
+  for (int i = 0; i < sd->num_closure; i++) {
+    ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (CLOSURE_IS_BSDF(sc->type)) {
+      if (bsdf_regularize(kg, sd, sc, reg_alpha_sq)) {
+        any_evaluable = true;
+      }
+    }
+  }
+
+  if (any_evaluable) {
+    sd->runtime_flag |= SR_BSDF_HAS_EVAL;
+  }
+}
+
+#ifdef __RAY_DIFFERENTIALS__
+ccl_device_forceinline void integrate_surface_widen_ray_cone(KernelGlobals kg,
+                                                             ConstIntegratorState state,
+                                                             const ccl_private ShaderData *sd,
+                                                             const float avg_roughness_squared,
+                                                             ccl_private float &r_dP,
+                                                             ccl_private float &r_dD)
+{
+  float dP = differential_make_compact(sd->dP);
+  float dD = bsdf_widen_dD(kg, INTEGRATOR_STATE(state, ray, dD), avg_roughness_squared);
+
+  if (kernel_data.integrator.use_consistent_path_regularization &&
+      INTEGRATOR_STATE(state, path, bounce) == 0 && kernel_data.cam.aperturesize > 0.0f &&
+      kernel_data.cam.type == CAMERA_PERSPECTIVE)
+  {
+    const float t0 = sd->ray_length;
+    const float fd = kernel_data.cam.focaldistance;
+    const float ap = kernel_data.cam.aperturesize;
+    if (fd > 1e-5f) {
+      const float coc_r = ap * fabsf(t0 - fd) / fd;
+      const float defocus_ang = fminf(coc_r / fmaxf(t0, 1e-3f), 0.25f);
+      dP = sqrtf(sqr(dP) + sqr(coc_r));
+      dD = sqrtf(sqr(dD) + sqr(defocus_ang));
+    }
+  }
+
+  r_dP = dP;
+  r_dD = dD;
+}
+#endif
+
 /* Path tracing: sample point on light and evaluate light shader, then
  * queue shadow ray to be traced. */
 template<uint64_t node_feature_mask>
@@ -440,7 +637,11 @@ ccl_device
 #ifdef __RAY_DIFFERENTIALS__
     /* Widen ray differences, with same logic as forward sampling to ensure
      * both MIS strategies converge to the same result. */
-    ray.dD = bsdf_widen_dD(kg, INTEGRATOR_STATE(state, ray, dD), avg_roughness_squared);
+    float shadow_dP = ray.dP;
+    float shadow_dD = ray.dD;
+    integrate_surface_widen_ray_cone(kg, state, sd, avg_roughness_squared, shadow_dP, shadow_dD);
+    ray.dP = shadow_dP;
+    ray.dD = shadow_dD;
 #endif
   }
 
@@ -589,13 +790,14 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     INTEGRATOR_STATE_WRITE(state, ray, tmin) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
 #ifdef __RAY_DIFFERENTIALS__
-    INTEGRATOR_STATE_WRITE(state, ray, dP) = differential_make_compact(sd->dP);
-
-    /* Widen ray differences, with same logic as NEE sampling to ensure
-     * both MIS strategies converge to the same result. */
-    const float dD = bsdf_widen_dD(
-        kg, INTEGRATOR_STATE(state, ray, dD), bsdf_avg_roughness_squared);
-    INTEGRATOR_STATE_WRITE(state, ray, dD) = dD;
+    /* Widen compact ray cone (including DoF CoC on bounce 0->1), matching NEE shadow ray
+     * widening for exact MIS. */
+    float next_dP;
+    float next_dD;
+    integrate_surface_widen_ray_cone(
+        kg, state, sd, bsdf_avg_roughness_squared, next_dP, next_dD);
+    INTEGRATOR_STATE_WRITE(state, ray, dP) = next_dP;
+    INTEGRATOR_STATE_WRITE(state, ray, dD) = next_dD;
 #endif
   }
 
@@ -851,6 +1053,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
       film_write_denoising_features_surface(kg, state, path_flag, &sd, render_buffer);
 #endif
     }
+
+    /* Apply consistent path-space roughness regularization AFTER denoising AOV writes
+     * and BEFORE guiding / NEE / BSDF bounce so AOVs stay unmollified and MIS stays exact. */
+    integrate_surface_regularize_closures(kg, state, &sd);
 
     /* Load random number state. */
     RNGState rng_state;

@@ -188,11 +188,12 @@ ccl_device_inline void surface_shader_prepare_closures(KernelGlobals kg,
     }
   }
 
-  /* Filter glossy.
-   *
-   * Blurring of bsdf after bounces, for rays that have a small likelihood
-   * of following this particular path (diffuse, rough glossy) */
-  if (kernel_data.integrator.filter_glossy != FLT_MAX
+  /* Filter glossy (legacy non-decaying mode).
+   * When consistent path-space regularization is enabled, regularization runs
+   * after denoising AOV writes in integrate_surface() so bounce-0 and
+   * follow-reflection AOVs always see unmollified roughness. */
+  if (kernel_data.integrator.filter_glossy != FLT_MAX &&
+      !kernel_data.integrator.use_consistent_path_regularization
 #ifdef __MNEE__
       && !(INTEGRATOR_STATE(state, path, mnee) & PATH_MNEE_VALID)
 #endif
