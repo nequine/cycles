@@ -84,6 +84,7 @@ NODE_DEFINE(Integrator)
   SOCKET_FLOAT(volume_step_rate, "Volume Step Rate", 1.0f);
   SOCKET_BOOLEAN(use_volume_decomposition_tracking, "Volume Decomposition Tracking", true);
   SOCKET_BOOLEAN(use_spectral_volume_majorants, "Spectral Volume Majorants", true);
+  SOCKET_BOOLEAN(use_progressive_volume_majorants, "Progressive Volume Majorants", true);
 
   static NodeEnum guiding_distribution_enum;
   guiding_distribution_enum.insert("PARALLAX_AWARE_VMM", GUIDING_TYPE_PARALLAX_AWARE_VMM);
@@ -272,6 +273,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->volume_max_steps = volume_max_steps;
   kintegrator->use_volume_decomposition_tracking = use_volume_decomposition_tracking;
   kintegrator->use_spectral_volume_majorants = use_spectral_volume_majorants;
+  kintegrator->use_progressive_volume_majorants = use_progressive_volume_majorants;
 
   kintegrator->caustics_reflective = caustics_reflective;
   kintegrator->caustics_refractive = caustics_refractive;
@@ -464,6 +466,10 @@ void Integrator::tag_update(Scene *scene, const uint32_t flag)
   if (volume_ray_marching_is_modified()) {
     scene->volume_manager->tag_update_algorithm();
     scene->geometry_manager->tag_update(scene, GeometryManager::VOLUME_MODIFIED);
+  }
+
+  if (use_progressive_volume_majorants_is_modified()) {
+    scene->volume_manager->tag_update_octree_mode();
   }
 }
 

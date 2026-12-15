@@ -48,9 +48,13 @@ class VolumeManager {
   void tag_update(const set<Geometry *> &geometry);
   void tag_update_indices();
   void tag_update_algorithm();
+  void tag_update_octree_mode();
 
   /* Check whether the shader is a homogeneous volume. */
   static bool is_homogeneous_volume(const Object *, const Shader *);
+
+  /* Check whether the object/shader is a heterogeneous procedural volume (no VDB grid). */
+  static bool is_procedural_volume(const Object *, const Shader *);
 
   bool need_update_step_size;
 
@@ -59,7 +63,7 @@ class VolumeManager {
   void initialize_octree(const Scene *, Progress &);
 
   /* Build octrees based on the volume density. */
-  void build_octree(Device *, Progress &);
+  void build_octree(Device *, const Scene *, Progress &);
 
   /* Update the object and shader index of octree root nodes. */
   void update_root_indices(DeviceScene *, const Scene *) const;
@@ -97,7 +101,8 @@ class VolumeManager {
    * interior of the mesh. This reduces evaluation time needed for heterogeneous volume. */
   openvdb::BoolGrid::ConstPtr mesh_to_sdf_grid(const Mesh *mesh,
                                                const Shader *shader,
-                                               const float half_width);
+                                               const float half_width,
+                                               const int octree_depth);
   openvdb::BoolGrid::ConstPtr get_vdb(const Geometry *, const Shader *) const;
   std::map<std::pair<const Geometry *, const Shader *>, openvdb::BoolGrid::ConstPtr> vdb_map_;
 #endif

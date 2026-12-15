@@ -183,14 +183,17 @@ ccl_device void kernel_volume_density_evaluate(KernelGlobals kg,
 
   /* Setup volume stack entry. */
   in = input[offset * 2 + 1];
-  const int shader = in.object;
+  const uint raw_shader = uint(in.object);
+  const bool coarse_probe = (raw_shader & VOLUME_DENSITY_EVAL_COARSE) != 0u;
+  const int shader = int(raw_shader & ~VOLUME_DENSITY_EVAL_COARSE);
   const VolumeStack entry = {sd.object, shader};
 
   const float3 voxel_size = make_float3(__int_as_float(in.prim), in.u, in.v);
   Extrema<float3> extrema = {make_float3(FLT_MAX), make_float3(-FLT_MAX)};
-  /* For heterogeneous volume, we take 16 samples per grid;
-   * for homogeneous volume, only 1 sample is needed. */
-  const int num_samples = volume_is_homogeneous(kg, entry) ? 1 : 16;
+  /* For heterogeneous volume, we take 16 samples per grid (or 4 samples in progressive
+   * procedural coarse probe mode, refined online via atomic max); for homogeneous volume, only 1
+   * sample is needed. */
+  const int num_samples = volume_is_homogeneous(kg, entry) ? 1 : (coarse_probe ? 4 : 16);
 
   const bool need_transformation = !(kernel_data_fetch(object_flag, sd.object) &
                                      SD_OBJECT_TRANSFORM_APPLIED);

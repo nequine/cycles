@@ -222,6 +222,7 @@ KERNEL_STRUCT_MEMBER(integrator, int, volume_ray_marching)
 KERNEL_STRUCT_MEMBER(integrator, int, volume_max_steps)
 KERNEL_STRUCT_MEMBER(integrator, int, use_volume_decomposition_tracking)
 KERNEL_STRUCT_MEMBER(integrator, int, use_spectral_volume_majorants)
+KERNEL_STRUCT_MEMBER(integrator, int, use_progressive_volume_majorants)
 /* Shadow catcher. */
 KERNEL_STRUCT_MEMBER(integrator, int, has_shadow_catcher)
 /* Closure filter. */

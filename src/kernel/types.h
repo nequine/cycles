@@ -898,6 +898,8 @@ struct AttributeMap {
 #define MAX_VOLUME_CLOSURE 8  // NOLINT
 /* Set the maximal resolution to be 128 (2^7) to limit traversing overhead. */
 #define VOLUME_OCTREE_MAX_DEPTH 7
+#define VOLUME_OCTREE_PROGRESSIVE_DEPTH 5
+#define VOLUME_DENSITY_EVAL_COARSE (1u << 31)
 
 /* This struct is the base class for all closures. The common members are
  * duplicated in all derived classes since we don't have C++ in the kernel
@@ -1686,6 +1688,7 @@ static_assert_align(KernelLightTreeNode, 16);
 enum KernelVolumeControlFlag {
   KERNEL_VOLUME_CONTROL_NONE = 0,
   KERNEL_VOLUME_CONTROL_VALID = (1 << 0),
+  KERNEL_VOLUME_OCTREE_PROGRESSIVE = (1 << 1),
 };
 
 struct KernelOctreeRoot {
@@ -1715,9 +1718,11 @@ struct KernelOctreeNode {
    * node are stored in contiguous memory. */
   int first_child;
 
-  /* Per-channel minimal and maximal volume extinction/emission inside the node (32B total). */
-  packed_float3 sigma_min;
-  packed_float3 sigma_max;
+  /* Per-channel minimal and maximal volume extinction/emission inside the node (32B total).
+   * Stored as plain float[3] so component addresses are directly usable for lock-free atomic
+   * max/min refinement across CPU, Metal, CUDA, HIP, and oneAPI. */
+  float sigma_min[3];
+  float sigma_max[3];
 };
 
 struct KernelLightTreeEmitter {

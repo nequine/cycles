@@ -63,9 +63,18 @@ class Octree {
 
   /* Build the octree according to the volume density. */
 #ifdef WITH_OPENVDB
-  void build(Device *, Progress &, openvdb::BoolGrid::ConstPtr &, const Object *, const Shader *);
+  void build(Device *,
+             Progress &,
+             openvdb::BoolGrid::ConstPtr &,
+             const Object *,
+             const Shader *,
+             const bool progressive_procedural = false);
 #else
-  void build(Device *, Progress &, const Object *, const Shader *);
+  void build(Device *,
+             Progress &,
+             const Object *,
+             const Shader *,
+             const bool progressive_procedural = false);
 #endif
 
   /* Convert the octree into an array of nodes for uploading to the kernel. */
@@ -83,6 +92,7 @@ class Octree {
   int get_num_nodes() const;
   std::shared_ptr<OctreeNode> get_root() const;
   bool is_built() const;
+  bool is_progressive_procedural() const;
 
   /* Draw octree nodes as empty boxes with Blender Python API. */
   void visualize(std::ofstream &file, const std::string object_name) const;
@@ -110,6 +120,14 @@ class Octree {
   int3 position_to_floor_index(const float3 p) const;
   int3 position_to_ceil_index(const float3 p) const;
 
+  /* Per-channel volume density extrema evaluated via 2-pass adaptive sparse probe (Misso 2023). */
+#ifdef WITH_OPENVDB
+  void evaluate_volume_density_progressive(
+      Device *, Progress &, openvdb::BoolGrid::ConstPtr &, const Object *, const Shader *);
+#else
+  void evaluate_volume_density_progressive(Device *, Progress &, const Object *, const Shader *);
+#endif
+
   /* Whether a node should be split into child nodes. */
   bool should_split(std::shared_ptr<OctreeNode> &node) const;
   /* Scale the node size so that the octree has the similar subdivision levels in viewport and
@@ -132,6 +150,9 @@ class Octree {
 
   /* Whether the octree is already flattened into an array. */
   bool is_flattened_;
+
+  /* Whether this octree was initialized with progressive coarse-probe majorants (Misso 2023). */
+  bool progressive_procedural_;
 
   /* Number of nodes in the octree. Incremented while building the tree.  */
   std::atomic<int> num_nodes_ = 1;

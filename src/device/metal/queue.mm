@@ -768,7 +768,9 @@ void MetalDeviceQueue::prepare_resources()
     device_memory *mem = it.first;
 
     MTLResourceUsage usage = MTLResourceUsageRead;
-    if (mem->type != MEM_GLOBAL && mem->type != MEM_READ_ONLY && mem->type != MEM_IMAGE_TEXTURE) {
+    if ((mem->type != MEM_GLOBAL && mem->type != MEM_READ_ONLY && mem->type != MEM_IMAGE_TEXTURE) ||
+        (mem->flags & MEM_FLAG_PER_DEVICE))
+    {
       usage |= MTLResourceUsageWrite;
     }
 

@@ -25,6 +25,8 @@
 
 #include "kernel/sample/lcg.h"
 
+#include "util/atomic.h"
+
 CCL_NAMESPACE_BEGIN
 
 /* Events for probabilistic scattering. */
@@ -148,8 +150,8 @@ ccl_device_inline bool volume_shader_sample(KernelGlobals kg,
  * \{ */
 
 struct OctreeTracing {
-  /* Current active leaf node. */
-  ccl_global const KernelOctreeNode *node = nullptr;
+  /* Current active leaf node (writable for progressive monotonic majorant refinement). */
+  ccl_global KernelOctreeNode *node = nullptr;
 
   /* Root of the current active octree (carries constant control medium data). */
   ccl_global const KernelOctreeRoot *kroot = nullptr;
@@ -289,8 +291,40 @@ struct OctreeTracing {
 /* Unpack per-channel density extrema from a flattened octree node. */
 ccl_device_inline Extrema<Spectrum> volume_node_get_sigma(const ccl_global KernelOctreeNode *knode)
 {
-  return {rgb_to_spectrum(make_float3(knode->sigma_min)),
-          rgb_to_spectrum(make_float3(knode->sigma_max))};
+  return {
+      rgb_to_spectrum(make_float3(knode->sigma_min[0], knode->sigma_min[1], knode->sigma_min[2])),
+      rgb_to_spectrum(make_float3(knode->sigma_max[0], knode->sigma_max[1], knode->sigma_max[2]))};
+}
+
+/* Lock-free monotonic leaf majorant refinement (Misso et al. 2023). Plain-read guard ensures
+ * converged leaves execute zero atomic instructions. */
+ccl_device_inline void volume_node_refine_max(ccl_global KernelOctreeNode *knode,
+                                              const float3 candidate_unscaled)
+{
+  if (candidate_unscaled.x > knode->sigma_max[0] && isfinite_safe(candidate_unscaled.x)) {
+    atomic_max_nonneg_float(&knode->sigma_max[0], candidate_unscaled.x);
+  }
+  if (candidate_unscaled.y > knode->sigma_max[1] && isfinite_safe(candidate_unscaled.y)) {
+    atomic_max_nonneg_float(&knode->sigma_max[1], candidate_unscaled.y);
+  }
+  if (candidate_unscaled.z > knode->sigma_max[2] && isfinite_safe(candidate_unscaled.z)) {
+    atomic_max_nonneg_float(&knode->sigma_max[2], candidate_unscaled.z);
+  }
+}
+
+/* Lock-free monotonic leaf minorant refinement (tightens P1.3 lower bound on procedural holes). */
+ccl_device_inline void volume_node_refine_min(ccl_global KernelOctreeNode *knode,
+                                              const float3 observed_unscaled)
+{
+  if (observed_unscaled.x < knode->sigma_min[0] && observed_unscaled.x >= 0.0f) {
+    atomic_min_nonneg_float(&knode->sigma_min[0], observed_unscaled.x);
+  }
+  if (observed_unscaled.y < knode->sigma_min[1] && observed_unscaled.y >= 0.0f) {
+    atomic_min_nonneg_float(&knode->sigma_min[1], observed_unscaled.y);
+  }
+  if (observed_unscaled.z < knode->sigma_min[2] && observed_unscaled.z >= 0.0f) {
+    atomic_min_nonneg_float(&knode->sigma_min[2], observed_unscaled.z);
+  }
 }
 
 /* Returns true when all spectral channels share the same majorant (zero overhead fast path). */
@@ -393,7 +427,7 @@ ccl_device void volume_voxel_get(KernelGlobals kg, ccl_private OctreeTracing &oc
   while (!volume_node_is_leaf(octree.node)) {
     octree.scale -= 1;
     const int child_index = octree.node->first_child + octree.get_octant();
-    octree.node = &kernel_data_fetch(volume_tree_nodes, child_index);
+    octree.node = &kernel_data_array(volume_tree_nodes)[child_index];
   }
 }
 
@@ -531,7 +565,7 @@ ccl_device bool volume_octree_setup_single(KernelGlobals kg,
 
   const ccl_global KernelOctreeRoot *kroot = volume_find_octree_root(kg, entry);
 
-  local.node = &kernel_data_fetch(volume_tree_nodes, kroot->id);
+  local.node = &kernel_data_array(volume_tree_nodes)[kroot->id];
   local.kroot = kroot;
   local.entry = entry;
 
@@ -632,7 +666,7 @@ ccl_device_inline bool volume_octree_advance(KernelGlobals kg,
     octree.t = {octree.t.max, ray->tmax};
     const int root_id = octree.kroot ? octree.kroot->id :
                                        volume_find_octree_root(kg, octree.entry)->id;
-    octree.node = &kernel_data_fetch(volume_tree_nodes, root_id);
+    octree.node = &kernel_data_array(volume_tree_nodes)[root_id];
   }
   else {
     kernel_assert(octree.next_scale > octree.scale);
@@ -640,7 +674,7 @@ ccl_device_inline bool volume_octree_advance(KernelGlobals kg,
     /* Fetch the common ancestor of the current and the next leaf nodes. */
     for (; octree.scale < octree.next_scale; octree.scale++) {
       kernel_assert(octree.node->parent != -1);
-      octree.node = &kernel_data_fetch(volume_tree_nodes, octree.node->parent);
+      octree.node = &kernel_data_array(volume_tree_nodes)[octree.node->parent];
     }
 
     /* Find the current active leaf node. */
@@ -854,6 +888,10 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
     }
   }
 
+  const bool is_progressive_octree = octree.no_overlap && octree.kroot &&
+                                     ((octree.kroot->control_flags &
+                                       KERNEL_VOLUME_OCTREE_PROGRESSIVE) != 0);
+
   while (volume_octree_advance_shadow(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
   {
@@ -864,7 +902,7 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
                                        octree.sigma.min :
                                        (octree.sigma.min * shadow_control_sigma_t);
       const float seg_len = octree.t.length();
-      if (max_range == 0.0f) {
+      if (max_range == 0.0f && !is_progressive_octree) {
         /* Exact uniform control segment (all 27 neighboring bake cells agree on min == max). */
         *throughput *= volume_color_transmittance(sigma_min_t, seg_len);
         if (reduce_max(fabs(*throughput)) < VOLUME_THROUGHPUT_EPSILON) {
@@ -884,12 +922,12 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
         }
       }
     }
-    const float sigma_c = (max_range == 0.0f) ?
+    const float sigma_c = (max_range == 0.0f && !is_progressive_octree) ?
                               0.0f :
                               (kernel_data.integrator.use_spectral_volume_majorants ?
                                    fmaxf(dot(sigma_range, volume_spectral_channel_pdf(*throughput)),
                                          1e-6f) :
-                                   max_range);
+                                   fmaxf(max_range, 1e-6f));
     *throughput *= volume_transmittance<true>(
         kg, state, ray, sd, sigma_c, octree.t, &rng_state, path_visibility, path_flag);
 
@@ -1941,7 +1979,7 @@ ccl_device void volume_integrate_step_scattering(
     KernelGlobals kg,
     const IntegratorState state,
     const ccl_private Ray *ccl_restrict ray,
-    const ccl_private OctreeTracing &octree,
+    ccl_private OctreeTracing &octree,
     const ccl_private RNGState *rng_state,
     const Spectrum sigma_max,
     ccl_private ShaderData *ccl_restrict sd,
@@ -2090,11 +2128,59 @@ ccl_device void volume_integrate_step_scattering(
     coeff.emission = zero_spectrum();
   }
 
-  /* Single shared free-flight weight computation for empty-point null, Branch B, and Standard. */
-  const Spectrum actual_majorant = is_scalar ?
-                                       make_spectrum(
-                                           fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
-                                       max(coeff.sigma_t, sigma_max);
+  /* Progressive monotonic majorant/minorant refinement (Misso et al. 2023):
+   * Whenever an evaluated sample exceeds the leaf's stored majorant (or falls below its control
+   * minorant), atomically refine the global octree node and update `octree.sigma` in registers for
+   * SUBSEQUENT steps along this ray while keeping `sigma_max` fixed for scoring THIS step
+   * (preserving exact unbiasedness at every sample). */
+  if (kernel_data.integrator.use_progressive_volume_majorants && has_shader) {
+    const Spectrum obs = max(coeff.sigma_t, coeff.emission);
+    const bool max_overshoot = reduce_min(octree.sigma.max - obs) < 0.0f;
+    const bool min_undershoot = (alpha_ctrl > 0.0f) &&
+                                (reduce_min(coeff.sigma_t - octree.sigma.min) < 0.0f);
+    if (max_overshoot || min_undershoot) {
+      const int shader_flag = kernel_data_fetch(shaders, (octree.entry.shader & SHADER_MASK)).flags;
+      const bool can_refine_node = octree.no_overlap && (octree.node != nullptr) &&
+                                   !(shader_flag & SD_HAS_LIGHT_PATH_NODE);
+      const float density_scale = can_refine_node ?
+                                      object_volume_density(kg, octree.entry.object) :
+                                      1.0f;
+      if (max_overshoot) {
+        const Spectrum target = max(octree.sigma.max, obs * 1.05f);
+        if (can_refine_node) {
+          volume_node_refine_max(octree.node,
+                                 spectrum_to_rgb(target) / fmaxf(density_scale, 1e-8f));
+        }
+        octree.sigma.max = kernel_data.integrator.use_spectral_volume_majorants ?
+                               target :
+                               make_spectrum(reduce_max(target));
+      }
+      if (min_undershoot) {
+        const Spectrum new_min = min(octree.sigma.min, max(coeff.sigma_t, zero_spectrum()));
+        if (can_refine_node) {
+          volume_node_refine_min(octree.node,
+                                 spectrum_to_rgb(new_min) / fmaxf(density_scale, 1e-8f));
+        }
+        octree.sigma.min = kernel_data.integrator.use_spectral_volume_majorants ?
+                               new_min :
+                               make_spectrum(reduce_max(new_min));
+      }
+    }
+  }
+
+  /* Single shared free-flight weight computation for empty-point null, Branch B, and Standard.
+   * Under P2.2 progressive non-bounding tracking (Misso 2023), keep `actual_majorant = sigma_max`
+   * on all normal overshoots (sigma_t <= 8 * sigma_max) so `sigma_n = sigma_max - sigma_t` is
+   * strictly unbiased, with an 8x weight-window safety floor (`0.125 * sigma_t`) capping extreme
+   * sample-0 hidden-spike fireflies while lock-free atomic-max immediately bounds samples 1..N. */
+  const Spectrum actual_majorant =
+      kernel_data.integrator.use_progressive_volume_majorants ?
+          (is_scalar ? make_spectrum(fmaxf(sigma_max_s, reduce_max(coeff.sigma_t) * 0.125f)) :
+                       select(sigma_max > 0.0f,
+                              max(sigma_max, coeff.sigma_t * 0.125f),
+                              max(coeff.sigma_t, sigma_max))) :
+          (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
+                       max(coeff.sigma_t, sigma_max));
   float sigma_mis = is_scalar ? sigma_max_s : 1.0f;
   if (is_scalar) {
     const float am = reduce_max(actual_majorant);
@@ -2222,8 +2308,10 @@ ccl_device void volume_integrate_step_scattering(
   }
 #  endif
 
-  /* Indirect scatter. */
-  const float prob_s = is_scalar ?
+  /* Indirect scatter. Use signed-safe throughput-weighted probability whenever spectral majorants
+   * are active or any channel has a negative non-bounding null coefficient (Misso 2023). */
+  const bool has_negative_null = (reduce_min(sigma_n) < 0.0f);
+  const float prob_s = (is_scalar && !has_negative_null) ?
                            volume_scatter_probability(coeff, sigma_n, result.indirect_throughput) :
                            volume_scatter_probability_spectral(
                                sigma_s_ratio, sigma_n_ratio, result.indirect_throughput);
@@ -2259,34 +2347,30 @@ ccl_device_inline void volume_equiangular_direct_scatter(
     if (vstate.use_mis) {
       /* Compute distance pdf for multiple importance sampling. */
       const Spectrum v_sigma_max = vstate.sigma_max;
-      if (volume_majorant_is_scalar(v_sigma_max)) {
-        const float sm = reduce_max(v_sigma_max);
-        float majorant;
-        const Spectrum sigma_n = volume_null_event_coefficients(coeff.sigma_t, sm, majorant);
-        if ((vstate.sample_dt != FLT_MAX) && (majorant != sm)) {
-          result.direct_throughput *= expf((sm - majorant) * vstate.sample_dt);
-        }
-        if (vstate.direct_control_prob_s >= 0.0f) {
-          vstate.distance_pdf *= vstate.direct_control_prob_s;
-        }
-        else {
-          vstate.distance_pdf *= volume_scatter_probability(
-              coeff, sigma_n, result.direct_throughput);
-        }
+      const bool is_scalar = volume_majorant_is_scalar(v_sigma_max);
+      const Spectrum actual_majorant =
+          kernel_data.integrator.use_progressive_volume_majorants ?
+              (is_scalar ? make_spectrum(
+                               fmaxf(reduce_max(v_sigma_max), reduce_max(coeff.sigma_t) * 0.125f)) :
+                           select(v_sigma_max > 0.0f,
+                                  max(v_sigma_max, coeff.sigma_t * 0.125f),
+                                  max(coeff.sigma_t, v_sigma_max))) :
+              (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), reduce_max(v_sigma_max))) :
+                           max(coeff.sigma_t, v_sigma_max));
+      const Spectrum sigma_n = actual_majorant - coeff.sigma_t;
+      if ((vstate.sample_dt != FLT_MAX) && !is_zero(actual_majorant - v_sigma_max)) {
+        result.direct_throughput *= exp((v_sigma_max - actual_majorant) * vstate.sample_dt);
+      }
+      if (vstate.direct_control_prob_s >= 0.0f) {
+        vstate.distance_pdf *= vstate.direct_control_prob_s;
+      }
+      else if (is_scalar && reduce_min(sigma_n) >= 0.0f) {
+        vstate.distance_pdf *= volume_scatter_probability(
+            coeff, sigma_n, result.direct_throughput);
       }
       else {
-        const Spectrum actual_majorant = max(coeff.sigma_t, v_sigma_max);
-        const Spectrum sigma_n = actual_majorant - coeff.sigma_t;
-        if ((vstate.sample_dt != FLT_MAX) && !is_zero(actual_majorant - v_sigma_max)) {
-          result.direct_throughput *= exp((v_sigma_max - actual_majorant) * vstate.sample_dt);
-        }
-        if (vstate.direct_control_prob_s >= 0.0f) {
-          vstate.distance_pdf *= vstate.direct_control_prob_s;
-        }
-        else {
-          vstate.distance_pdf *= volume_scatter_probability_spectral(
-              coeff.sigma_s, sigma_n, result.direct_throughput);
-        }
+        vstate.distance_pdf *= volume_scatter_probability_spectral(
+            coeff.sigma_s, sigma_n, result.direct_throughput);
       }
     }
 

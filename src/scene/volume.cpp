@@ -839,6 +839,24 @@ void VolumeManager::tag_update_algorithm()
   algorithm_modified_ = true;
 }
 
+void VolumeManager::tag_update_octree_mode()
+{
+  object_octrees_.clear();
+#ifdef WITH_OPENVDB
+  vdb_map_.clear();
+#endif
+  need_rebuild_ = true;
+}
+
+bool VolumeManager::is_procedural_volume(const Object *object, const Shader *shader)
+{
+  if (!object || !shader || is_homogeneous_volume(object, shader)) {
+    return false;
+  }
+  const Geometry *geom = object->get_geometry();
+  return geom && !geom->is_volume();
+}
+
 bool VolumeManager::is_homogeneous_volume(const Object *object, const Shader *shader)
 {
   if (!shader->has_volume || shader->has_volume_spatial_varying) {
@@ -904,7 +922,8 @@ static bool mesh_is_closed(const std::vector<openvdb::Vec3I> &triangles)
 
 openvdb::BoolGrid::ConstPtr VolumeManager::mesh_to_sdf_grid(const Mesh *mesh,
                                                             const Shader *shader,
-                                                            const float half_width)
+                                                            const float half_width,
+                                                            const int octree_depth)
 {
   const int num_verts = mesh->num_verts();
   std::vector<openvdb::Vec3f> points(num_verts);
@@ -935,7 +954,7 @@ openvdb::BoolGrid::ConstPtr VolumeManager::mesh_to_sdf_grid(const Mesh *mesh,
   /* TODO(weizhen): Should consider object instead of mesh size. */
   const float3 mesh_size = mesh->bounds.size();
   const auto vdb_voxel_size = openvdb::Vec3d(mesh_size.x, mesh_size.y, mesh_size.z) /
-                              double(1 << VOLUME_OCTREE_MAX_DEPTH);
+                              double(1 << octree_depth);
 
   auto xform = openvdb::math::Transform::createLinearTransform(1.0);
   xform->postScale(vdb_voxel_size);
@@ -1028,7 +1047,11 @@ void VolumeManager::initialize_octree(const Scene *scene, Progress &progress)
         if (dim.x > 0.0f && dim.y > 0.0f && dim.z > 0.0f) {
           const char *name = object->get_asset_name().c_str();
           progress.set_substatus(string_printf("Creating SDF grid for %s", name));
-          vdb_map_[{geom, shader}] = mesh_to_sdf_grid(mesh, shader, 1.0f);
+          const int sdf_depth = (scene->integrator->get_use_progressive_volume_majorants() &&
+                                 VolumeManager::is_procedural_volume(object, shader)) ?
+                                    VOLUME_OCTREE_PROGRESSIVE_DEPTH :
+                                    VOLUME_OCTREE_MAX_DEPTH;
+          vdb_map_[{geom, shader}] = mesh_to_sdf_grid(mesh, shader, 1.0f, sdf_depth);
         }
       }
 #else
@@ -1067,9 +1090,10 @@ int VolumeManager::num_octree_roots() const
   return num_octree_roots_;
 }
 
-void VolumeManager::build_octree(Device *device, Progress &progress)
+void VolumeManager::build_octree(Device *device, const Scene *scene, Progress &progress)
 {
   const double start_time = time_dt();
+  const bool use_progressive = scene->integrator->get_use_progressive_volume_majorants();
 
   for (auto &it : object_octrees_) {
     if (it.second->is_built()) {
@@ -1078,11 +1102,13 @@ void VolumeManager::build_octree(Device *device, Progress &progress)
 
     const Object *object = it.first.first;
     const Shader *shader = it.first.second;
+    const bool progressive_procedural = use_progressive &&
+                                        VolumeManager::is_procedural_volume(object, shader);
 #ifdef WITH_OPENVDB
     openvdb::BoolGrid::ConstPtr interior_mask = get_vdb(object->get_geometry(), shader);
-    it.second->build(device, progress, interior_mask, object, shader);
+    it.second->build(device, progress, interior_mask, object, shader, progressive_procedural);
 #else
-    it.second->build(device, progress, object, shader);
+    it.second->build(device, progress, object, shader, progressive_procedural);
 #endif
   }
 
@@ -1328,6 +1354,9 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
     kroots[root_index].translation = -root->bbox.min * scale + 1.0f;
 
     extract_volume_control_medium(scene, it.first.first, it.first.second, kroots[root_index]);
+    if (octree->is_progressive_procedural()) {
+      kroots[root_index].control_flags |= KERNEL_VOLUME_OCTREE_PROGRESSIVE;
+    }
 
     root_index++;
 
@@ -1439,7 +1468,7 @@ void VolumeManager::device_update(Device *device,
     device->const_copy_to("data", &dscene->data, sizeof(dscene->data));
 
     initialize_octree(scene, progress);
-    build_octree(device, progress);
+    build_octree(device, scene, progress);
     flatten_octree(dscene, scene);
 
     update_visualization_ = true;

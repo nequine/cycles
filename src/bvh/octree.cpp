@@ -94,10 +94,18 @@ bool Octree::should_split(std::shared_ptr<OctreeNode> &node) const
     return false;
   }
 
+  /* In progressive procedural mode, guarantee at least 8^3 spatial granularity inside the volume
+   * domain so runtime atomic-max updates on initially empty-probed regions stay localized. */
+  if (progressive_procedural_ && node->depth < 3 && !is_zero(node->sigma.max)) {
+    return true;
+  }
+
   /* The threshold is set so that ideally only one sample needs to be taken per node. Value taken
    * from "Volume Rendering for Pixar's Elemental". */
+  const int max_depth = progressive_procedural_ ? (VOLUME_OCTREE_PROGRESSIVE_DEPTH + 1) :
+                                                  VOLUME_OCTREE_MAX_DEPTH;
   return (reduce_max(node->sigma.range()) * len(bbox_size) * scale_ > 1.442f &&
-          node->depth < VOLUME_OCTREE_MAX_DEPTH);
+          node->depth < max_depth);
 }
 
 #ifdef WITH_OPENVDB
@@ -130,12 +138,16 @@ static void fill_shader_input(device_vector<KernelShaderEvalInput> &d_input,
 #ifdef WITH_OPENVDB
                               openvdb::BoolGrid::ConstPtr &interior_mask,
 #endif
-                              const int resolution)
+                              const int resolution,
+                              const bool coarse_probe,
+                              vector<uint8_t> *active_mask)
 {
   const int object_id = object->get_device_index();
-  const uint shader_id = shader->id;
+  const uint shader_id = coarse_probe ? (uint(shader->id) | VOLUME_DENSITY_EVAL_COARSE) :
+                                        uint(shader->id);
 
   KernelShaderEvalInput *d_input_data = d_input.data();
+  uint8_t *active_data = active_mask ? active_mask->data() : nullptr;
 
   const float3 voxel_size = octree->voxel_size();
   /* Dilate the voxel in case we miss features at the boundary. */
@@ -160,9 +172,15 @@ static void fill_shader_input(device_vector<KernelShaderEvalInput> &d_input,
           if (!vdb_voxel_intersect(p, p + voxel_size, interior_mask, find)) {
             d_input_data[offset * 2].object = OBJECT_NONE;
             d_input_data[offset * 2 + 1].object = SHADER_NONE;
+            if (active_data) {
+              active_data[offset] = 0;
+            }
             continue;
           }
 #endif
+          if (active_data) {
+            active_data[offset] = 1;
+          }
 
           KernelShaderEvalInput in;
           in.object = object_id;
@@ -171,7 +189,7 @@ static void fill_shader_input(device_vector<KernelShaderEvalInput> &d_input,
           in.v = p.z - pad.z;
           d_input_data[offset * 2] = in;
 
-          in.object = shader_id;
+          in.object = int(shader_id);
           in.prim = __float_as_int(padded_size.x);
           in.u = padded_size.y;
           in.v = padded_size.z;
@@ -206,6 +224,292 @@ static void read_shader_output(const device_vector<float> &d_output,
   });
 }
 
+void Octree::evaluate_volume_density_progressive(Device *device,
+                                                 Progress &progress,
+#ifdef WITH_OPENVDB
+                                                 openvdb::BoolGrid::ConstPtr &interior_mask,
+#endif
+                                                 const Object *object,
+                                                 const Shader *shader)
+{
+  /* 2-pass adaptive coarse-to-fine sparse probe for procedural volumes (Misso et al. 2023):
+   * - Pass 1 probes the domain on a coarse 32^3 grid (4 Sobol taps/cell = 131k evals).
+   * - Pass 2 refines ONLY heterogeneous boundary/transition cells to 64^3 (4 taps/cell),
+   *   skipping empty space and uniform cores completely (~100x fewer evals than 128^3 x 16).
+   * - A soft 6-face neighbor bleed (0.25x) plus a small interior exploration floor eliminates
+   *   first-sample boundary overshoot spikes without bloating empty air halos. */
+  const int coarse_res = power_of_2(VOLUME_OCTREE_PROGRESSIVE_DEPTH);      /* 32 */
+  const int fine_res = power_of_2(VOLUME_OCTREE_PROGRESSIVE_DEPTH + 1);    /* 64 */
+  const int coarse_size = coarse_res * coarse_res * coarse_res;
+  const int fine_size = fine_res * fine_res * fine_res;
+
+  const float3 bbox_size = root_->bbox.size();
+  const float3 coarse_voxel = bbox_size / float(coarse_res);
+  const float3 fine_voxel = bbox_size / float(fine_res);
+
+  resolution_ = fine_res;
+  index_to_position_scale_ = fine_voxel;
+  position_to_index_scale_ = safe_divide(one_float3(), index_to_position_scale_);
+
+  const int object_id = object->get_device_index();
+  const int coarse_shader_id = int(uint(shader->id) | VOLUME_DENSITY_EVAL_COARSE);
+  const int num_channels = 6;
+
+  /* Pass 1: Coarse 32^3 x 4 probe. */
+  vector<Extrema<float3>> coarse_sigmas(coarse_size, {zero_float3(), zero_float3()});
+  vector<uint8_t> coarse_active(coarse_size, 1);
+
+  {
+    const float3 pad = 0.2f * coarse_voxel;
+    const float3 padded_size = coarse_voxel + pad * 2.0f;
+
+    ShaderEval shader_eval(device, progress);
+    shader_eval.eval(
+        SHADER_EVAL_VOLUME_DENSITY,
+        coarse_size * 2,
+        num_channels,
+        [&](device_vector<KernelShaderEvalInput> &d_input) {
+          KernelShaderEvalInput *d_input_data = d_input.data();
+          const blocked_range3d<int> range(0, coarse_res, 8, 0, coarse_res, 8, 0, coarse_res, 8);
+          parallel_for(range, [&](const blocked_range3d<int> &r) {
+#ifdef WITH_OPENVDB
+            const auto find = openvdb::tools::FindActiveValues(interior_mask->tree());
+#endif
+            for (int z = r.cols().begin(); z < r.cols().end(); ++z) {
+              for (int y = r.rows().begin(); y < r.rows().end(); ++y) {
+                for (int x = r.pages().begin(); x < r.pages().end(); ++x) {
+                  const int offset = x + coarse_res * (y + z * coarse_res);
+                  const float3 p = bbox_min + make_float3(x, y, z) * coarse_voxel;
+#ifdef WITH_OPENVDB
+                  if (!vdb_voxel_intersect(p, p + coarse_voxel, interior_mask, find)) {
+                    d_input_data[offset * 2].object = OBJECT_NONE;
+                    d_input_data[offset * 2 + 1].object = SHADER_NONE;
+                    coarse_active[offset] = 0;
+                    continue;
+                  }
+#endif
+                  KernelShaderEvalInput in;
+                  in.object = object_id;
+                  in.prim = __float_as_int(p.x - pad.x);
+                  in.u = p.y - pad.y;
+                  in.v = p.z - pad.z;
+                  d_input_data[offset * 2] = in;
+
+                  in.object = coarse_shader_id;
+                  in.prim = __float_as_int(padded_size.x);
+                  in.u = padded_size.y;
+                  in.v = padded_size.z;
+                  d_input_data[offset * 2 + 1] = in;
+                }
+              }
+            }
+          });
+          return coarse_size;
+        },
+        [&](device_vector<float> &d_output) {
+          const float *out = d_output.data();
+          parallel_for(0, coarse_size, [&](int i) {
+            const float *src = out + i * num_channels;
+            coarse_sigmas[i].min = make_float3(src[0], src[1], src[2]);
+            coarse_sigmas[i].max = make_float3(src[3], src[4], src[5]);
+          });
+        });
+  }
+
+  if (progress.get_cancel()) {
+    return;
+  }
+
+  /* Populate fine 64^3 grid from coarse pass and collect transition cells for sparse Pass 2. */
+  sigmas_.resize(fine_size);
+  vector<uint8_t> fine_active(fine_size, 0);
+  vector<int3> refine_coords;
+  refine_coords.reserve(coarse_size);
+
+  const float coarse_diag_scale = len(coarse_voxel) * scale_;
+  auto coarse_idx = [&](int x, int y, int z) { return x + coarse_res * (y + z * coarse_res); };
+
+  for (int cz = 0; cz < coarse_res; ++cz) {
+    for (int cy = 0; cy < coarse_res; ++cy) {
+      for (int cx = 0; cx < coarse_res; ++cx) {
+        const int cidx = coarse_idx(cx, cy, cz);
+        const uint8_t act = coarse_active[cidx];
+        const Extrema<float3> cs = coarse_sigmas[cidx];
+
+        bool need_refine = false;
+        if (act) {
+          if (reduce_max(cs.range()) * coarse_diag_scale > 0.72f) {
+            need_refine = true;
+          }
+          else if (reduce_min(cs.min) == 0.0f) {
+            /* Also refine empty/boundary coarse cells directly adjacent to non-empty cells so
+             * volume silhouettes get crisp 64^3 tightness. */
+            const int dx[6] = {-1, 1, 0, 0, 0, 0};
+            const int dy[6] = {0, 0, -1, 1, 0, 0};
+            const int dz[6] = {0, 0, 0, 0, -1, 1};
+            for (int n = 0; n < 6; ++n) {
+              const int nx = cx + dx[n], ny = cy + dy[n], nz = cz + dz[n];
+              if (nx >= 0 && nx < coarse_res && ny >= 0 && ny < coarse_res && nz >= 0 &&
+                  nz < coarse_res)
+              {
+                if (reduce_max(coarse_sigmas[coarse_idx(nx, ny, nz)].max) * coarse_diag_scale >
+                    0.72f)
+                {
+                  need_refine = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        for (int fz = 0; fz < 2; ++fz) {
+          for (int fy = 0; fy < 2; ++fy) {
+            for (int fx = 0; fx < 2; ++fx) {
+              const int gx = cx * 2 + fx;
+              const int gy = cy * 2 + fy;
+              const int gz = cz * 2 + fz;
+              const int fidx = flatten_index(gx, gy, gz);
+              sigmas_[fidx] = cs;
+              fine_active[fidx] = act;
+              if (need_refine) {
+                refine_coords.push_back(make_int3(gx, gy, gz));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Pass 2: Sparse 64^3 x 4 refinement on transition/boundary cells only. */
+  const int num_refine = int(refine_coords.size());
+  if (num_refine > 0) {
+    const float3 pad = 0.2f * fine_voxel;
+    const float3 padded_size = fine_voxel + pad * 2.0f;
+
+    ShaderEval shader_eval(device, progress);
+    shader_eval.eval(
+        SHADER_EVAL_VOLUME_DENSITY,
+        num_refine * 2,
+        num_channels,
+        [&](device_vector<KernelShaderEvalInput> &d_input) {
+          KernelShaderEvalInput *d_input_data = d_input.data();
+          parallel_for(0, num_refine, [&](int i) {
+            const int3 c = refine_coords[i];
+            const float3 p = index_to_position(c.x, c.y, c.z);
+            KernelShaderEvalInput in;
+            in.object = object_id;
+            in.prim = __float_as_int(p.x - pad.x);
+            in.u = p.y - pad.y;
+            in.v = p.z - pad.z;
+            d_input_data[i * 2] = in;
+
+            in.object = coarse_shader_id;
+            in.prim = __float_as_int(padded_size.x);
+            in.u = padded_size.y;
+            in.v = padded_size.z;
+            d_input_data[i * 2 + 1] = in;
+          });
+          return num_refine;
+        },
+        [&](device_vector<float> &d_output) {
+          const float *out = d_output.data();
+          parallel_for(0, num_refine, [&](int i) {
+            const int3 c = refine_coords[i];
+            const int fidx = flatten_index(c.x, c.y, c.z);
+            const float *src = out + i * num_channels;
+            sigmas_[fidx].min = make_float3(src[0], src[1], src[2]);
+            sigmas_[fidx].max = make_float3(src[3], src[4], src[5]);
+          });
+        });
+  }
+
+  /* Separable 3x3x3 minimum erosion on sigma.min for conservative P1.3 control cores, plus a
+   * soft 6-face neighbor bleed (0.25x) and positive exploration floor on sigma.max. */
+  const int res = fine_res;
+  vector<float3> tmp_a(fine_size);
+  vector<float3> tmp_b(fine_size);
+
+  parallel_for(0, res * res, [&](int yz) {
+    const int y = yz % res;
+    const int z = yz / res;
+    const int row = res * (y + z * res);
+    for (int x = 0; x < res; ++x) {
+      float3 m = sigmas_[row + x].min;
+      if (x > 0) {
+        m = min(m, sigmas_[row + x - 1].min);
+      }
+      if (x + 1 < res) {
+        m = min(m, sigmas_[row + x + 1].min);
+      }
+      tmp_a[row + x] = m;
+    }
+  });
+  parallel_for(0, res * res, [&](int xz) {
+    const int x = xz % res;
+    const int z = xz / res;
+    const int slice = z * res * res;
+    for (int y = 0; y < res; ++y) {
+      float3 m = tmp_a[slice + y * res + x];
+      if (y > 0) {
+        m = min(m, tmp_a[slice + (y - 1) * res + x]);
+      }
+      if (y + 1 < res) {
+        m = min(m, tmp_a[slice + (y + 1) * res + x]);
+      }
+      tmp_b[slice + y * res + x] = m;
+    }
+  });
+  parallel_for(0, res * res, [&](int xy) {
+    const int x = xy % res;
+    const int y = xy / res;
+    const int col = x + res * y;
+    const int stride = res * res;
+    for (int z = 0; z < res; ++z) {
+      float3 m = tmp_b[col + z * stride];
+      if (z > 0) {
+        m = min(m, tmp_b[col + (z - 1) * stride]);
+      }
+      if (z + 1 < res) {
+        m = min(m, tmp_b[col + (z + 1) * stride]);
+      }
+      sigmas_[col + z * stride].min = m;
+    }
+  });
+
+  float global_max_sigma = 0.0f;
+  for (int i = 0; i < fine_size; ++i) {
+    global_max_sigma = fmaxf(global_max_sigma, reduce_max(sigmas_[i].max));
+    tmp_a[i] = sigmas_[i].max;
+  }
+  const float world_diag = len(bbox_size) * scale_;
+  const float floor_sigma = fmaxf(0.25f / fmaxf(world_diag, 1e-4f), 0.005f * global_max_sigma);
+  const float3 floor_v = make_float3(floor_sigma);
+
+  parallel_for(0, res * res, [&](int yz) {
+    const int y = yz % res;
+    const int z = yz / res;
+    const int row = res * (y + z * res);
+    const int stride = res * res;
+    for (int x = 0; x < res; ++x) {
+      const int idx = row + x;
+      if (fine_active[idx] == 0) {
+        sigmas_[idx].max = zero_float3();
+        continue;
+      }
+      float3 nmax = zero_float3();
+      if (x > 0) nmax = max(nmax, tmp_a[idx - 1]);
+      if (x + 1 < res) nmax = max(nmax, tmp_a[idx + 1]);
+      if (y > 0) nmax = max(nmax, tmp_a[idx - res]);
+      if (y + 1 < res) nmax = max(nmax, tmp_a[idx + res]);
+      if (z > 0) nmax = max(nmax, tmp_a[idx - stride]);
+      if (z + 1 < res) nmax = max(nmax, tmp_a[idx + stride]);
+      sigmas_[idx].max = max(max(tmp_a[idx], nmax * 0.25f), floor_v);
+    }
+  });
+}
+
 void Octree::evaluate_volume_density(Device *device,
                                      Progress &progress,
 #ifdef WITH_OPENVDB
@@ -214,6 +518,15 @@ void Octree::evaluate_volume_density(Device *device,
                                      const Object *object,
                                      const Shader *shader)
 {
+  if (progressive_procedural_ && !VolumeManager::is_homogeneous_volume(object, shader)) {
+#ifdef WITH_OPENVDB
+    evaluate_volume_density_progressive(device, progress, interior_mask, object, shader);
+#else
+    evaluate_volume_density_progressive(device, progress, object, shader);
+#endif
+    return;
+  }
+
   /* For heterogeneous volume, the grid resolution is 2^max_depth in each 3D dimension;
    * for homogeneous volume, only one grid is needed. */
   resolution_ = VolumeManager::is_homogeneous_volume(object, shader) ?
@@ -242,9 +555,9 @@ void Octree::evaluate_volume_density(Device *device,
       num_channels,
       [&](device_vector<KernelShaderEvalInput> &d_input) {
 #ifdef WITH_OPENVDB
-        fill_shader_input(d_input, this, object, shader, interior_mask, resolution_);
+        fill_shader_input(d_input, this, object, shader, interior_mask, resolution_, false, nullptr);
 #else
-        fill_shader_input(d_input, this, object, shader, resolution_);
+        fill_shader_input(d_input, this, object, shader, resolution_, false, nullptr);
 #endif
         return size;
       },
@@ -387,8 +700,12 @@ void Octree::flatten(KernelOctreeNode *knodes,
                      int &child_index) const
 {
   KernelOctreeNode &knode = knodes[current_index];
-  knode.sigma_min = node->sigma.min;
-  knode.sigma_max = node->sigma.max;
+  knode.sigma_min[0] = node->sigma.min.x;
+  knode.sigma_min[1] = node->sigma.min.y;
+  knode.sigma_min[2] = node->sigma.min.z;
+  knode.sigma_max[0] = node->sigma.max.x;
+  knode.sigma_max[1] = node->sigma.max.y;
+  knode.sigma_max[2] = node->sigma.max.z;
 
   if (auto internal_ptr = std::dynamic_pointer_cast<OctreeInternalNode>(node)) {
     knode.first_child = child_index;
@@ -421,10 +738,14 @@ void Octree::build(Device *device,
                    openvdb::BoolGrid::ConstPtr &interior_mask,
 #endif
                    const Object *object,
-                   const Shader *shader)
+                   const Shader *shader,
+                   const bool progressive_procedural)
 {
   const char *name = object->get_asset_name().c_str();
   progress.set_substatus(string_printf("Evaluating density for %s", name));
+
+  progressive_procedural_ = progressive_procedural;
+  scale_ = volume_scale(object);
 
 #ifdef WITH_OPENVDB
   evaluate_volume_density(device, progress, interior_mask, object, shader);
@@ -437,7 +758,6 @@ void Octree::build(Device *device,
 
   progress.set_substatus(string_printf("Building octree for %s", name));
 
-  scale_ = volume_scale(object);
   recursive_build(root_);
 
   task_pool_.wait_work();
@@ -452,11 +772,17 @@ Octree::Octree(const BoundBox &bbox)
   root_ = std::make_shared<OctreeNode>(bbox, 0);
   is_built_ = false;
   is_flattened_ = false;
+  progressive_procedural_ = false;
 }
 
 bool Octree::is_built() const
 {
   return is_built_;
+}
+
+bool Octree::is_progressive_procedural() const
+{
+  return progressive_procedural_;
 }
 
 int Octree::get_num_nodes() const

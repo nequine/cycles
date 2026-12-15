@@ -16,6 +16,44 @@
 #  define atomic_fetch_and_inc_uint32(p) atomic_fetch_and_add_uint32((p), 1)
 #  define atomic_fetch_and_dec_uint32(p) atomic_fetch_and_add_uint32((p), -1)
 
+static inline void atomic_max_nonneg_float(float *p, const float val)
+{
+  union {
+    uint32_t u;
+    float f;
+  } conv;
+  conv.f = val;
+  const uint32_t new_bits = conv.u;
+  uint32_t *u = (uint32_t *)p;
+  uint32_t old_bits = *u;
+  while (old_bits < new_bits) {
+    const uint32_t prev = atomic_cas_uint32(u, old_bits, new_bits);
+    if (prev == old_bits) {
+      break;
+    }
+    old_bits = prev;
+  }
+}
+
+static inline void atomic_min_nonneg_float(float *p, const float val)
+{
+  union {
+    uint32_t u;
+    float f;
+  } conv;
+  conv.f = val;
+  const uint32_t new_bits = conv.u;
+  uint32_t *u = (uint32_t *)p;
+  uint32_t old_bits = *u;
+  while (old_bits > new_bits) {
+    const uint32_t prev = atomic_cas_uint32(u, old_bits, new_bits);
+    if (prev == old_bits) {
+      break;
+    }
+    old_bits = prev;
+  }
+}
+
 #  define CCL_LOCAL_MEM_FENCE 0
 #  define ccl_barrier(flags) ((void)0)
 
@@ -47,6 +85,26 @@ ccl_device_inline float atomic_compare_and_swap_float(volatile float *dest,
   new_value.float_value = new_val;
   result.int_value = atomicCAS((unsigned int *)dest, prev_value.int_value, new_value.int_value);
   return result.float_value;
+}
+
+ccl_device_inline void atomic_max_nonneg_float(float *p, const float val)
+{
+  union {
+    unsigned int u;
+    float f;
+  } conv;
+  conv.f = val;
+  atomicMax((unsigned int *)p, conv.u);
+}
+
+ccl_device_inline void atomic_min_nonneg_float(float *p, const float val)
+{
+  union {
+    unsigned int u;
+    float f;
+  } conv;
+  conv.f = val;
+  atomicMin((unsigned int *)p, conv.u);
 }
 
 #    define atomic_store_local(p, x) (*(p) = (x))
@@ -167,6 +225,18 @@ ccl_device_inline float atomic_compare_and_swap_float(volatile ccl_global float 
 #    endif
 }
 
+ccl_device_inline void atomic_max_nonneg_float(ccl_global float *p, const float val)
+{
+  atomic_fetch_max_explicit(
+      (device metal::atomic_uint *)p, as_type<uint32_t>(val), metal::memory_order_relaxed);
+}
+
+ccl_device_inline void atomic_min_nonneg_float(ccl_global float *p, const float val)
+{
+  atomic_fetch_min_explicit(
+      (device metal::atomic_uint *)p, as_type<uint32_t>(val), metal::memory_order_relaxed);
+}
+
 #    define atomic_store(p, x) atomic_store_explicit(p, x, metal::memory_order_relaxed)
 #    define atomic_fetch(p) atomic_load_explicit(p, metal::memory_order_relaxed)
 
@@ -210,6 +280,36 @@ ccl_device_inline float atomic_compare_and_swap_float(ccl_global float *source,
       atomic(*source);
   atomic.compare_exchange_weak(old_val, new_val);
   return old_val;
+}
+
+ccl_device_inline void atomic_max_nonneg_float(ccl_global float *p, const float val)
+{
+  union {
+    unsigned int u;
+    float f;
+  } conv;
+  conv.f = val;
+  sycl::atomic_ref<unsigned int,
+                   sycl::memory_order::relaxed,
+                   sycl::memory_scope::device,
+                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
+      atomic(*(ccl_global unsigned int *)p);
+  atomic.fetch_max(conv.u);
+}
+
+ccl_device_inline void atomic_min_nonneg_float(ccl_global float *p, const float val)
+{
+  union {
+    unsigned int u;
+    float f;
+  } conv;
+  conv.f = val;
+  sycl::atomic_ref<unsigned int,
+                   sycl::memory_order::relaxed,
+                   sycl::memory_scope::device,
+                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
+      atomic(*(ccl_global unsigned int *)p);
+  atomic.fetch_min(conv.u);
 }
 
 ccl_device_inline unsigned int atomic_fetch_and_add_uint32(ccl_global unsigned int *p,
