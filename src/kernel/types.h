@@ -1683,11 +1683,28 @@ struct KernelLightTreeNode {
 };
 static_assert_align(KernelLightTreeNode, 16);
 
+enum KernelVolumeControlFlag {
+  KERNEL_VOLUME_CONTROL_NONE = 0,
+  KERNEL_VOLUME_CONTROL_VALID = (1 << 0),
+};
+
 struct KernelOctreeRoot {
   packed_float3 scale;
   int id;
   packed_float3 translation;
   int shader;
+
+  /* Control / Residual Decomposition Tracking (Kutz et al. 2017):
+   * Normalized constant extinction/scattering ratios (divided by max channel of sigma_t)
+   * and phase parameters for separable scalar-density volumes with zero emission. */
+  packed_float3 control_sigma_t;
+  int control_flags;
+  packed_float3 control_sigma_s;
+  int control_phase_type;
+  float control_phase_param1;
+  float control_phase_param_extra;
+  int pad0;
+  int pad1;
 };
 
 struct KernelOctreeNode {

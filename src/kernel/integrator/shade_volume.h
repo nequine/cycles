@@ -151,6 +151,9 @@ struct OctreeTracing {
   /* Current active leaf node. */
   ccl_global const KernelOctreeNode *node = nullptr;
 
+  /* Root of the current active octree (carries constant control medium data). */
+  ccl_global const KernelOctreeRoot *kroot = nullptr;
+
   /* Current active ray segment, typically spans from the front face to the back face of the
    * current leaf node. */
   Interval<float> t;
@@ -424,6 +427,7 @@ ccl_device bool volume_octree_setup_single(KernelGlobals kg,
   const ccl_global KernelOctreeRoot *kroot = volume_find_octree_root(kg, entry);
 
   local.node = &kernel_data_fetch(volume_tree_nodes, kroot->id);
+  local.kroot = kroot;
   local.entry = entry;
 
   /* Convert to object space. */
@@ -521,8 +525,9 @@ ccl_device_inline bool volume_octree_advance(KernelGlobals kg,
 
     /* Outside of the root node, continue tracing using the extrema of the root node. */
     octree.t = {octree.t.max, ray->tmax};
-    octree.node = &kernel_data_fetch(volume_tree_nodes,
-                                     volume_find_octree_root(kg, octree.entry)->id);
+    const int root_id = octree.kroot ? octree.kroot->id :
+                                       volume_find_octree_root(kg, octree.entry)->id;
+    octree.node = &kernel_data_fetch(volume_tree_nodes, root_id);
   }
   else {
     kernel_assert(octree.next_scale > octree.scale);
@@ -723,10 +728,53 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
     return;
   }
 
+  /* Hoist control medium eligibility check once per shadow ray segment. */
+  bool shadow_use_control = false;
+  Spectrum shadow_control_sigma_t = zero_spectrum();
+  float shadow_min_sigma_t = 0.0f;
+  if (kernel_data.integrator.use_volume_decomposition_tracking && octree.no_overlap &&
+      octree.kroot && (octree.kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID))
+  {
+    const int shader_flag = kernel_data_fetch(shaders, (octree.entry.shader & SHADER_MASK)).flags;
+    bool motion = false;
+#  ifdef __OBJECT_MOTION__
+    motion = (octree.entry.object != OBJECT_NONE) &&
+             ((kernel_data_fetch(object_flag, octree.entry.object) & SD_OBJECT_MOTION) != 0);
+#  endif
+    if (!(shader_flag & SD_HAS_LIGHT_PATH_NODE) && !motion) {
+      shadow_use_control = true;
+      shadow_control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+      shadow_min_sigma_t = reduce_min(shadow_control_sigma_t);
+    }
+  }
+
   while (volume_octree_advance_shadow(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
   {
     const float sigma = octree.sigma.range();
+    if (shadow_use_control && octree.sigma.min > 0.0f) {
+      const float tau_ctrl = octree.sigma.min * octree.t.length();
+      if (sigma == 0.0f) {
+        /* Exact uniform control segment (all 27 neighboring bake cells agree on min == max). */
+        *throughput *= volume_color_transmittance(shadow_control_sigma_t, tau_ctrl);
+        if (reduce_max(fabs(*throughput)) < VOLUME_THROUGHPUT_EPSILON) {
+          return;
+        }
+        octree.t.min = octree.t.max;
+        continue;
+      }
+      /* Conservative early-out: if even the minimum-channel lower-bound optical depth guarantees
+       * exp(-tau) * max(|throughput|) < VOLUME_THROUGHPUT_EPSILON, terminate without evaluating
+       * the volume shader. Guarded by tau > 4.0 to avoid expf() on optically thin segments. */
+      const float tau_min_ch = tau_ctrl * shadow_min_sigma_t;
+      if (tau_min_ch > 4.0f) {
+        const float max_tp = reduce_max(fabs(*throughput));
+        if (max_tp * expf(-tau_min_ch) < VOLUME_THROUGHPUT_EPSILON) {
+          *throughput = zero_spectrum();
+          return;
+        }
+      }
+    }
     *throughput *= volume_transmittance<true>(
         kg, state, ray, sd, sigma, octree.t, &rng_state, path_visibility, path_flag);
 
@@ -863,6 +911,13 @@ struct VolumeIntegrateState {
   float equiangular_pdf;
   /* Majorant density at the equiangular scatter position. Used to compute the pdf. */
   float sigma_max;
+  /* Control / Residual Decomposition Tracking compact per-ray state (12B total for GPU occupancy). */
+  uint decomp_lcg;
+  /* Control scatter probability at equiangular scatter position when decomposition tracking is
+   * active (-1.0f when using standard null scattering). Ensures exact unbiased MIS. */
+  float direct_control_prob_s;
+  /* Bit 0: eligible for decomposition tracking; Bit 1: gray control extinction (sigma_t == 1). */
+  uint8_t decomp_flags;
 
   /* Ratio tracking estimator of the volume transmittance, with MIS applied. */
   float transmittance;
@@ -932,10 +987,145 @@ ccl_device_inline void volume_equiangular_transmittance(
       kg, state, ray, sd, sigma.range(), t, rng_state, path_visibility, path_flag);
 }
 
+/* Control / Residual Decomposition Tracking (Kutz et al. 2017) helpers. */
+
+/* Initialize compact per-ray control medium flags once before stepping through the octree. */
+ccl_device_inline void volume_control_init(KernelGlobals kg,
+                                           const ccl_private OctreeTracing &octree,
+                                           const uint lcg_seed,
+                                           ccl_private VolumeIntegrateState &vstate)
+{
+  vstate.decomp_flags = 0;
+  vstate.decomp_lcg = lcg_seed ^ 0x9e3779b9u;
+
+  if (!kernel_data.integrator.use_volume_decomposition_tracking || !octree.no_overlap ||
+      !octree.kroot || !(octree.kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID))
+  {
+    return;
+  }
+
+  const int shader_flag = kernel_data_fetch(shaders, (octree.entry.shader & SHADER_MASK)).flags;
+  if (shader_flag & SD_HAS_LIGHT_PATH_NODE) {
+    return;
+  }
+
+#  ifdef __OBJECT_MOTION__
+  if (octree.entry.object != OBJECT_NONE &&
+      (kernel_data_fetch(object_flag, octree.entry.object) & SD_OBJECT_MOTION))
+  {
+    return;
+  }
+#  endif
+
+  const float3 ctrl_t = make_float3(octree.kroot->control_sigma_t);
+  const bool is_gray = (reduce_min(ctrl_t) >= 1.0f - 1e-6f);
+  vstate.decomp_flags = 1u | (is_gray ? 2u : 0u);
+}
+
+/* Return control extinction rate sigma_c for the current leaf segment (register-only, 0 mem ops). */
+ccl_device_inline float volume_control_get_sigma(const ccl_private VolumeIntegrateState &vstate,
+                                                 const ccl_private OctreeTracing &octree,
+                                                 const float sigma_max)
+{
+  if (!(vstate.decomp_flags & 1u) || octree.sigma.min <= 0.02f * sigma_max || sigma_max <= 0.0f) {
+    return 0.0f;
+  }
+
+  /* Conservative 0.95 safety factor keeps residual majorant sigma_r = sigma_max - sigma_c strictly
+   * positive so any rare bake overshoot is still sampled and corrected unbiasedly by the residual
+   * branch. */
+  return fminf(octree.sigma.min * 0.95f, sigma_max * 0.95f);
+}
+
+/* Compute scatter probability for the constant control medium (scale-invariant in sigma_c). */
+ccl_device_inline float volume_control_scatter_probability(const Spectrum control_sigma_t,
+                                                           const Spectrum control_sigma_s,
+                                                           const Spectrum throughput)
+{
+  if (reduce_add(control_sigma_s) == 0.0f) {
+    return 0.0f;
+  }
+  const Spectrum control_sigma_n = one_spectrum() - control_sigma_t;
+  const Spectrum sigma_c_eff = control_sigma_s + control_sigma_n;
+  const Spectrum albedo = safe_divide_color(control_sigma_s, control_sigma_t, 1.0f);
+  const Spectrum channel_pdf = volume_sample_channel_pdf(albedo, throughput);
+  return dot(safe_divide_color(control_sigma_s, sigma_c_eff, 0.0f), channel_pdf);
+}
+
+/* Populate phase closures directly from KernelOctreeRoot control data (zero shader evaluation). */
+ccl_device_inline void volume_control_setup_phases(const ccl_global KernelOctreeRoot *kroot,
+                                                   ccl_private ShaderVolumePhases *ccl_restrict
+                                                       phases)
+{
+  phases->num_closure = 0;
+
+  switch (kroot->control_phase_type) {
+    case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID: {
+      ccl_private HenyeyGreensteinVolume *vol = (ccl_private HenyeyGreensteinVolume *)&phases
+                                                    ->closure[0];
+      vol->weight = one_spectrum();
+      vol->sample_weight = 1.0f;
+      vol->g = kroot->control_phase_param1;
+      volume_henyey_greenstein_setup(vol);
+      phases->num_closure = 1;
+      break;
+    }
+    case CLOSURE_VOLUME_FOURNIER_FORAND_ID: {
+      ccl_private FournierForandVolume *vol = (ccl_private FournierForandVolume *)&phases
+                                                  ->closure[0];
+      vol->weight = one_spectrum();
+      vol->sample_weight = 1.0f;
+      volume_fournier_forand_setup(vol, kroot->control_phase_param_extra, kroot->control_phase_param1);
+      phases->num_closure = 1;
+      break;
+    }
+    case CLOSURE_VOLUME_RAYLEIGH_ID: {
+      ccl_private RayleighVolume *vol = (ccl_private RayleighVolume *)&phases->closure[0];
+      vol->weight = one_spectrum();
+      vol->sample_weight = 1.0f;
+      volume_rayleigh_setup(vol);
+      phases->num_closure = 1;
+      break;
+    }
+    case CLOSURE_VOLUME_DRAINE_ID: {
+      ccl_private DraineVolume *vol = (ccl_private DraineVolume *)&phases->closure[0];
+      vol->weight = one_spectrum();
+      vol->sample_weight = 1.0f;
+      vol->g = kroot->control_phase_param1;
+      vol->alpha = kroot->control_phase_param_extra;
+      volume_draine_setup(vol);
+      phases->num_closure = 1;
+      break;
+    }
+    case CLOSURE_VOLUME_MIE_ID: {
+      float g_HG, g_D, alpha, mixture;
+      phase_mie_fitted_parameters(kroot->control_phase_param1, &g_HG, &g_D, &alpha, &mixture);
+      ccl_private HenyeyGreensteinVolume *hg = (ccl_private HenyeyGreensteinVolume *)&phases
+                                                   ->closure[0];
+      hg->weight = make_spectrum(1.0f - mixture);
+      hg->sample_weight = 1.0f - mixture;
+      hg->g = g_HG;
+      volume_henyey_greenstein_setup(hg);
+
+      ccl_private DraineVolume *draine = (ccl_private DraineVolume *)&phases->closure[1];
+      draine->weight = make_spectrum(mixture);
+      draine->sample_weight = mixture;
+      draine->g = g_D;
+      draine->alpha = alpha;
+      volume_draine_setup(draine);
+      phases->num_closure = 2;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 /* Sample the next candidate indirect scatter position following exponential distribution,
  * and compute the direct throughput for equiangular sampling if using MIS.
  * Returns true if should continue advancing. */
-ccl_device_inline bool volume_indirect_scatter_advance(const ccl_private OctreeTracing &octree,
+ccl_device_inline bool volume_indirect_scatter_advance(KernelGlobals kg,
+                                                       const ccl_private OctreeTracing &octree,
                                                        const bool equiangular,
                                                        ccl_private float &residual_optical_depth,
                                                        ccl_private VolumeIntegrateState &vstate,
@@ -959,6 +1149,19 @@ ccl_device_inline bool volume_indirect_scatter_advance(const ccl_private OctreeT
     vstate.sample_dt = result.direct_t - vstate.t + vstate.dt;
     vstate.distance_pdf = vstate.transmittance * sigma_max;
     vstate.sigma_max = sigma_max;
+    if (volume_control_get_sigma(vstate, octree, sigma_max) > 0.0f) {
+      const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+      const Spectrum control_sigma_s = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_s));
+      vstate.direct_control_prob_s = (vstate.decomp_flags & 2u) ?
+                                         (is_zero(control_sigma_s) ? 0.0f : 1.0f) :
+                                         volume_control_scatter_probability(
+                                             control_sigma_t,
+                                             control_sigma_s,
+                                             result.direct_throughput);
+    }
+    else {
+      vstate.direct_control_prob_s = -1.0f;
+    }
   }
 
   /* Sampled a position outside the current voxel. */
@@ -987,8 +1190,8 @@ ccl_device_inline bool volume_integrate_advance(KernelGlobals kg,
   const bool equiangular = (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR) &&
                            vstate.use_mis;
 
-  while (
-      volume_indirect_scatter_advance(octree, equiangular, residual_optical_depth, vstate, result))
+  while (volume_indirect_scatter_advance(
+      kg, octree, equiangular, residual_optical_depth, vstate, result))
   {
     /* Advance to the next voxel if the sampled distance is beyond the current voxel. */
     if (!volume_octree_advance<false>(
@@ -1149,6 +1352,7 @@ ccl_device_inline void volume_distance_sampling_finalize(
     KernelGlobals kg,
     const IntegratorState state,
     const ccl_private Ray *ccl_restrict ray,
+    const ccl_private OctreeTracing &octree,
     ccl_private ShaderData *ccl_restrict sd,
     ccl_private VolumeIntegrateState &ccl_restrict vstate,
     ccl_private VolumeIntegrateResult &ccl_restrict result,
@@ -1226,6 +1430,32 @@ ccl_device_inline void volume_distance_sampling_finalize(
 
   if (!scatter && !sample_distance) {
     /* No scatter event sampled. */
+    return;
+  }
+
+  /* Recover the volume phase functions at the scatter position.
+   * For separable constant-control volumes, copy the analytic control phase directly without
+   * re-evaluating the volume shader. */
+  if (kernel_data.integrator.use_volume_decomposition_tracking && octree.no_overlap &&
+      octree.kroot && (octree.kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID) &&
+      octree.kroot->control_phase_type != CLOSURE_NONE_ID)
+  {
+    sd->P = ray->P + ray->D * reservoir.candidate.t;
+    sd->object = octree.entry.object;
+    sd->shader = octree.entry.shader;
+    sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
+
+    if (sample_distance) {
+      result.direct_scatter = true;
+      result.direct_t = reservoir.candidate.t;
+      volume_control_setup_phases(octree.kroot, &result.direct_phases);
+    }
+
+    if (scatter) {
+      result.indirect_scatter = true;
+      result.indirect_t = reservoir.candidate.t;
+      volume_control_setup_phases(octree.kroot, &result.indirect_phases);
+    }
     return;
   }
 
@@ -1422,9 +1652,61 @@ ccl_device_inline void volume_sample_indirect_scatter(
   }
 }
 
+/* Decide between real and null scatter events for decomposition tracking, copying constant control
+ * phase closures directly from KernelOctreeRoot without shader evaluation. */
+ccl_device_inline void volume_sample_indirect_scatter_control(
+    const ccl_global KernelOctreeRoot *kroot,
+    const float distance_pdf,
+    const float prob_s,
+    const Spectrum sigma_s,
+    ccl_private VolumeIntegrateState &ccl_restrict vstate,
+    ccl_private VolumeIntegrateResult &ccl_restrict result,
+    const uint lcg_state,
+    ccl_private VolumeSampleReservoir &reservoir)
+{
+  const float weight = vstate.transmittance * prob_s;
+  const Spectrum throughput = result.indirect_throughput * sigma_s / prob_s;
+
+  if (vstate.vspg) {
+    reservoir.add_sample(
+#  ifdef __DENOISING_FEATURES__
+        weight,
+        {vstate.emission, vstate.t, throughput, distance_pdf, vstate.albedo, lcg_state}
+#  else
+        weight, {vstate.emission, vstate.t, throughput, distance_pdf, lcg_state}
+#  endif
+    );
+  }
+  else if (!result.indirect_scatter) {
+    if (reservoir.rand <= prob_s) {
+      reservoir.rand /= prob_s;
+
+      result.indirect_scatter = true;
+      volume_control_setup_phases(kroot, &result.indirect_phases);
+      reservoir.add_sample(
+#  ifdef __DENOISING_FEATURES__
+          weight,
+          {vstate.emission, vstate.t, throughput, distance_pdf, vstate.albedo, lcg_state}
+#  else
+          weight, {vstate.emission, vstate.t, throughput, distance_pdf, lcg_state}
+#  endif
+      );
+
+      if (vstate.direct_sample_method == VOLUME_SAMPLE_DISTANCE) {
+        result.direct_scatter = true;
+        volume_control_setup_phases(kroot, &result.direct_phases);
+      }
+    }
+    else {
+      reservoir.rand = (reservoir.rand - prob_s) / (1.0f - prob_s);
+    }
+    reservoir.rand = saturatef(reservoir.rand);
+  }
+}
+
 /**
- * Integrate volume based on weighted delta tracking, from
- * [Spectral and Decomposition Tracking for Rendering Heterogeneous Volumes]
+ * Integrate volume based on weighted delta tracking and Control / Residual Decomposition Tracking,
+ * from [Spectral and Decomposition Tracking for Rendering Heterogeneous Volumes]
  * (https://disneyanimation.com/publications/spectral-and-decomposition-tracking-for-rendering-heterogeneous-volumes)
  * by Peter Kutz et. al.
  *
@@ -1433,15 +1715,20 @@ ccl_device_inline void volume_sample_indirect_scatter(
  * where T(x -> y) = exp(-sigma_max * dt) is the majorant transmittance between points x and y,
  * and p(x -> y) = sigma_max * exp(-sigma_max * dt) is the probability of sampling point y from
  * point x following exponential distribution.
- * At each recursive step, we randomly pick one of the two events proportional to their weights:
- * - If ξ < sigma_s / (sigma_s + |sigma_n|), we sample scatter event and evaluate L_s.
- * - Otherwise, no real collision happens and we continue the recursive process.
- * The emission L_e is evaluated at each step.
+ *
+ * When a leaf has a positive homogeneous control lower bound sigma_c <= sigma_min <= sigma_max
+ * on a separable constant-albedo/phase non-emissive medium, we split the collision event into:
+ * - Control collision (probability sigma_c / sigma_max): resolved analytically in registers with
+ *   ZERO volume shader evaluations or VDB lookups.
+ * - Residual collision (probability (sigma_max - sigma_c) / sigma_max): evaluates the shader and
+ *   applies unbiased signed residual weighted delta tracking on (sigma_s - sigma_s_c, sigma_n_r).
  */
 ccl_device void volume_integrate_step_scattering(
     KernelGlobals kg,
     const IntegratorState state,
     const ccl_private Ray *ccl_restrict ray,
+    const ccl_private OctreeTracing &octree,
+    const ccl_private RNGState *rng_state,
     const float sigma_max,
     ccl_private ShaderData *ccl_restrict sd,
     ccl_private VolumeIntegrateState &ccl_restrict vstate,
@@ -1452,10 +1739,199 @@ ccl_device void volume_integrate_step_scattering(
     return;
   }
 
+  kernel_assert(sigma_max != 0.0f);
+
+  const float sigma_c = volume_control_get_sigma(vstate, octree, sigma_max);
+  if (sigma_c > 0.0f) {
+    const float p_ctrl = sigma_c / sigma_max;
+    const float r_decomp = lcg_step_float(&vstate.decomp_lcg);
+
+    if (r_decomp < p_ctrl) {
+      /* Branch A: Control collision — zero shader evaluation, zero VDB lookup. */
+      const bool terminate = (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE) != 0;
+      const Spectrum control_sigma_s = terminate ?
+                                           zero_spectrum() :
+                                           rgb_to_spectrum(
+                                               make_float3(octree.kroot->control_sigma_s));
+
+      if (vstate.decomp_flags & 2u) {
+        /* Fast path for gray-extinction media (clouds, fog): sigma_t_c == sigma_c on every
+         * channel, so sigma_n_c == 0 and real scatter occurs with probability 1.0. */
+        if (reduce_add(control_sigma_s) == 0.0f) {
+          result.indirect_throughput = zero_spectrum();
+          return;
+        }
+
+#  ifdef __DENOISING_FEATURES__
+        if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
+          vstate.albedo += result.indirect_throughput * control_sigma_s;
+        }
+#  endif
+
+        sd->object = octree.entry.object;
+        sd->shader = octree.entry.shader;
+        sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
+
+        const float distance_pdf = vstate.transmittance * sigma_max;
+        if (!vstate.vspg && !result.indirect_scatter &&
+            vstate.direct_sample_method == VOLUME_SAMPLE_DISTANCE)
+        {
+          /* Direct scatter without reservoir indirection (all secondary bounces with distance
+           * sampling where both indirect and direct scatter stop the loop immediately). */
+          result.indirect_scatter = true;
+          result.indirect_t = vstate.t;
+          result.indirect_throughput *= control_sigma_s;
+          volume_control_setup_phases(octree.kroot, &result.indirect_phases);
+
+          result.direct_scatter = true;
+          result.direct_t = vstate.t;
+          result.direct_throughput = result.indirect_throughput;
+          result.direct_phases = result.indirect_phases;
+          if (vstate.use_mis) {
+            vstate.distance_pdf = distance_pdf;
+          }
+          return;
+        }
+
+        volume_sample_indirect_scatter_control(octree.kroot,
+                                               distance_pdf,
+                                               1.0f,
+                                               control_sigma_s,
+                                               vstate,
+                                               result,
+                                               sd->lcg_state,
+                                               reservoir);
+        result.indirect_throughput = zero_spectrum();
+        vstate.transmittance = 0.0f;
+        return;
+      }
+
+      /* General chromatic control medium (e.g. colored smoke): zero shader evaluation. */
+      const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+      const Spectrum sigma_n_ratio = one_spectrum() - control_sigma_t;
+      if (reduce_add(control_sigma_s) == 0.0f) {
+        result.indirect_throughput *= sigma_n_ratio;
+        return;
+      }
+
+#  ifdef __DENOISING_FEATURES__
+      if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
+        vstate.albedo += result.indirect_throughput * control_sigma_s;
+      }
+#  endif
+
+      const float prob_s = volume_control_scatter_probability(
+          control_sigma_t, control_sigma_s, result.indirect_throughput);
+      const float distance_pdf = vstate.transmittance * sigma_max * prob_s;
+
+      sd->object = octree.entry.object;
+      sd->shader = octree.entry.shader;
+      sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
+
+      if (prob_s > 0.0f) {
+        volume_sample_indirect_scatter_control(octree.kroot,
+                                               distance_pdf,
+                                               prob_s,
+                                               control_sigma_s,
+                                               vstate,
+                                               result,
+                                               sd->lcg_state,
+                                               reservoir);
+      }
+
+      const float prob_n = 1.0f - prob_s;
+      result.indirect_throughput *= safe_divide(sigma_n_ratio, prob_n);
+      vstate.transmittance *= prob_n;
+      return;
+    }
+  }
+
+  /* Unified single volume_shader_sample() call site for BOTH residual collisions (sigma_c > 0)
+   * and standard null-scattering steps (sigma_c == 0). Keeping a single call site avoids GPU
+   * warp serialization across mixed core/boundary leaves and halves inlined SVM register load. */
   sd->P = ray->P + ray->D * vstate.t;
   VolumeShaderCoefficients coeff ccl_optional_struct_init;
   const uint lcg_state = sd->lcg_state;
-  if (!volume_shader_sample(kg, state, sd, &coeff)) {
+  const bool has_shader = volume_shader_sample(kg, state, sd, &coeff);
+  if (sd->runtime_flag & SR_CACHE_MISS) {
+    return;
+  }
+
+  if (sigma_c > 0.0f) {
+    /* Branch B: Residual collision — track residual (sigma - sigma_c). */
+    const float sigma_r = sigma_max - sigma_c;
+    const bool terminate = (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE) != 0;
+    const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+    const Spectrum control_sigma_s = terminate ?
+                                         zero_spectrum() :
+                                         rgb_to_spectrum(
+                                             make_float3(octree.kroot->control_sigma_s));
+    const Spectrum sigma_t_c = sigma_c * control_sigma_t;
+    const Spectrum sigma_s_c = sigma_c * control_sigma_s;
+    const Spectrum sigma_n_c = make_spectrum(sigma_c) - sigma_t_c;
+
+    if (!has_shader) {
+      coeff.sigma_t = zero_spectrum();
+      coeff.sigma_s = zero_spectrum();
+      coeff.emission = zero_spectrum();
+    }
+
+    float majorant;
+    const Spectrum sigma_n_total = volume_null_event_coefficients(
+        coeff.sigma_t, sigma_max, majorant);
+    const Spectrum sigma_n_r = sigma_n_total - sigma_n_c;
+    const Spectrum sigma_s_r = coeff.sigma_s - sigma_s_c;
+
+    if (majorant != sigma_max) {
+      result.indirect_throughput *= expf((sigma_max - majorant) * vstate.dt) / sigma_r;
+    }
+    else {
+      result.indirect_throughput /= sigma_r;
+    }
+
+    if (reduce_add(fabs(sigma_s_r)) == 0.0f) {
+      result.indirect_throughput *= sigma_n_r;
+      return;
+    }
+
+#  ifdef __DENOISING_FEATURES__
+    if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
+      vstate.albedo += result.indirect_throughput * sigma_s_r;
+    }
+#  endif
+
+    const Spectrum abs_sigma_s_r = fabs(sigma_s_r);
+    const Spectrum abs_sigma_n_r = fabs(sigma_n_r);
+    const Spectrum abs_sigma_c = abs_sigma_s_r + abs_sigma_n_r;
+    const Spectrum albedo = safe_divide_color(control_sigma_s, control_sigma_t, 1.0f);
+    const Spectrum channel_pdf = volume_sample_channel_pdf(albedo, result.indirect_throughput);
+    const float prob_s = dot(safe_divide_color(abs_sigma_s_r, abs_sigma_c, 0.0f), channel_pdf);
+
+    const float prob_s_mis = vstate.use_mis ?
+                                 ((vstate.decomp_flags & 2u) ?
+                                      (is_zero(control_sigma_s) ? 0.0f : 1.0f) :
+                                      volume_control_scatter_probability(
+                                          control_sigma_t,
+                                          control_sigma_s,
+                                          result.indirect_throughput)) :
+                                 prob_s;
+    const float distance_pdf = vstate.transmittance * sigma_max * prob_s_mis;
+
+    if (prob_s > 0.0f) {
+      sd->object = octree.entry.object;
+      sd->shader = octree.entry.shader;
+      sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
+      volume_sample_indirect_scatter_control(
+          octree.kroot, distance_pdf, prob_s, sigma_s_r, vstate, result, lcg_state, reservoir);
+    }
+
+    const float prob_n = 1.0f - prob_s;
+    result.indirect_throughput *= safe_divide(sigma_n_r, prob_n);
+    vstate.transmittance *= prob_n;
+    return;
+  }
+
+  if (!has_shader) {
     return;
   }
 
@@ -1543,7 +2019,12 @@ ccl_device_inline void volume_equiangular_direct_scatter(
       if ((vstate.sample_dt != FLT_MAX) && (majorant != vstate.sigma_max)) {
         result.direct_throughput *= expf((vstate.sigma_max - majorant) * vstate.sample_dt);
       }
-      vstate.distance_pdf *= volume_scatter_probability(coeff, sigma_n, result.direct_throughput);
+      if (vstate.direct_control_prob_s >= 0.0f) {
+        vstate.distance_pdf *= vstate.direct_control_prob_s;
+      }
+      else {
+        vstate.distance_pdf *= volume_scatter_probability(coeff, sigma_n, result.direct_throughput);
+      }
     }
 
     result.direct_throughput *= safe_divide(coeff.sigma_s, vstate.equiangular_pdf);
@@ -1638,6 +2119,7 @@ ccl_device_inline void volume_integrate_state_init(KernelGlobals kg,
   vstate.distance_pdf = 0.0f;
   vstate.equiangular_pdf = 0.0f;
   vstate.sigma_max = 0.0f;
+  vstate.direct_control_prob_s = -1.0f;
   vstate.transmittance = 1.0f;
   vstate.t = tmin;
   vstate.optical_depth = 0.0f;
@@ -1873,6 +2355,9 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
   vstate.optical_depth = octree.sigma.max * octree.t.length();
   volume_scatter_probability_heterogeneous(kg, state, render_buffer, vstate);
 
+  /* Hoist control medium flags once per ray segment. */
+  volume_control_init(kg, octree, sd->lcg_state, vstate);
+
   /* Initialize reservoir for sampling scatter position. */
   VolumeSampleReservoir reservoir = path_state_rng_1D(kg, &rng_state, PRNG_VOLUME_RESERVOIR);
 
@@ -1886,14 +2371,15 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree, vstate, result))
   {
     const float sigma_max = octree.sigma.max * vstate.majorant_scale;
-    volume_integrate_step_scattering(kg, state, ray, sigma_max, sd, vstate, result, reservoir);
+    volume_integrate_step_scattering(
+        kg, state, ray, octree, &rng_state, sigma_max, sd, vstate, result, reservoir);
 
     if (volume_integrate_should_stop(result)) {
       break;
     }
   }
 
-  volume_distance_sampling_finalize(kg, state, ray, sd, vstate, result, reservoir);
+  volume_distance_sampling_finalize(kg, state, ray, octree, sd, vstate, result, reservoir);
   volume_equiangular_direct_scatter(kg, state, ray, sd, vstate, result);
 }
 

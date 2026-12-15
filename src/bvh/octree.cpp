@@ -249,6 +249,69 @@ void Octree::evaluate_volume_density(Device *device,
       [&](device_vector<float> &d_output) {
         read_shader_output(d_output, this, num_channels, resolution_, sigmas_);
       });
+
+  /* Separable 3x3x3 minimum erosion on sigma.min for heterogeneous volumes.
+   * Each cell is estimated from 16 Sobol samples; taking the minimum across the 27-cell
+   * neighborhood (432 samples spanning all faces/edges/corners) makes sigma.min a tight,
+   * conservative lower bound for Control/Residual Decomposition Tracking, virtually eliminating
+   * negative residual weights near sharp density gradients. */
+  if (resolution_ > 1) {
+    const int res = resolution_;
+    vector<float> tmp_a(size);
+    vector<float> tmp_b(size);
+
+    /* X pass. */
+    parallel_for(0, res * res, [&](int yz) {
+      const int y = yz % res;
+      const int z = yz / res;
+      const int row = res * (y + z * res);
+      for (int x = 0; x < res; ++x) {
+        float m = sigmas_[row + x].min;
+        if (x > 0) {
+          m = min(m, sigmas_[row + x - 1].min);
+        }
+        if (x + 1 < res) {
+          m = min(m, sigmas_[row + x + 1].min);
+        }
+        tmp_a[row + x] = m;
+      }
+    });
+
+    /* Y pass. */
+    parallel_for(0, res * res, [&](int xz) {
+      const int x = xz % res;
+      const int z = xz / res;
+      const int slice = z * res * res;
+      for (int y = 0; y < res; ++y) {
+        float m = tmp_a[slice + y * res + x];
+        if (y > 0) {
+          m = min(m, tmp_a[slice + (y - 1) * res + x]);
+        }
+        if (y + 1 < res) {
+          m = min(m, tmp_a[slice + (y + 1) * res + x]);
+        }
+        tmp_b[slice + y * res + x] = m;
+      }
+    });
+
+    /* Z pass. */
+    parallel_for(0, res * res, [&](int xy) {
+      const int x = xy % res;
+      const int y = xy / res;
+      const int col = x + res * y;
+      const int stride = res * res;
+      for (int z = 0; z < res; ++z) {
+        float m = tmp_b[col + z * stride];
+        if (z > 0) {
+          m = min(m, tmp_b[col + (z - 1) * stride]);
+        }
+        if (z + 1 < res) {
+          m = min(m, tmp_b[col + (z + 1) * stride]);
+        }
+        sigmas_[col + z * stride].min = m;
+      }
+    });
+  }
 }
 
 float Octree::volume_scale(const Object *object) const

@@ -11,6 +11,8 @@
 #include "scene/light.h"
 #include "scene/object.h"
 #include "scene/scene.h"
+#include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
 
 #ifdef WITH_OPENVDB
 #  include <openvdb/tools/GridTransformer.h>
@@ -1124,6 +1126,172 @@ void VolumeManager::update_root_indices(DeviceScene *dscene, const Scene *scene)
   dscene->volume_tree_root_ids.copy_to_device();
 }
 
+/* Extract constant control medium properties (normalized extinction/scattering ratios and phase
+ * function) for separable scalar-density volumes with zero emission so that Control/Residual
+ * Decomposition Tracking (Kutz et al. 2017) can resolve control collisions without shader evals. */
+static void extract_volume_control_medium(const Scene *scene,
+                                          const Object *object,
+                                          const Shader *shader,
+                                          KernelOctreeRoot &kroot)
+{
+  kroot.control_sigma_t = zero_float3();
+  kroot.control_flags = KERNEL_VOLUME_CONTROL_NONE;
+  kroot.control_sigma_s = zero_float3();
+  kroot.control_phase_type = CLOSURE_NONE_ID;
+  kroot.control_phase_param1 = 0.0f;
+  kroot.control_phase_param_extra = 0.0f;
+  kroot.pad0 = 0;
+  kroot.pad1 = 0;
+
+  if (!scene || !object || !shader || !shader->graph) {
+    return;
+  }
+
+  if (scene->shader_manager && scene->shader_manager->use_osl()) {
+    return;
+  }
+
+  if (shader->has_light_path_node || VolumeManager::is_homogeneous_volume(object, shader)) {
+    return;
+  }
+
+  OutputNode *output = shader->graph->output();
+  const ShaderInput *vol_in = output ? output->input("Volume") : nullptr;
+  if (!vol_in || !vol_in->link) {
+    return;
+  }
+
+  ShaderNode *node = vol_in->link->parent;
+  if (!node) {
+    return;
+  }
+
+  auto extract_phase = [&](ScatterVolumeNode *sn,
+                           int &phase_type,
+                           float &param1,
+                           float &param_extra) -> bool {
+    const ClosureType phase = sn->get_phase();
+    switch (phase) {
+      case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID:
+        if (sn->input("Anisotropy")->link) {
+          return false;
+        }
+        phase_type = phase;
+        param1 = sn->get_anisotropy();
+        param_extra = 0.0f;
+        return true;
+      case CLOSURE_VOLUME_FOURNIER_FORAND_ID:
+        if (sn->input("IOR")->link || sn->input("Backscatter")->link) {
+          return false;
+        }
+        phase_type = phase;
+        param1 = sn->get_IOR();
+        param_extra = sn->get_backscatter();
+        return true;
+      case CLOSURE_VOLUME_RAYLEIGH_ID:
+        phase_type = phase;
+        param1 = 0.0f;
+        param_extra = 0.0f;
+        return true;
+      case CLOSURE_VOLUME_DRAINE_ID:
+        if (sn->input("Anisotropy")->link || sn->input("Alpha")->link) {
+          return false;
+        }
+        phase_type = phase;
+        param1 = sn->get_anisotropy();
+        param_extra = sn->get_alpha();
+        return true;
+      case CLOSURE_VOLUME_MIE_ID:
+        if (sn->input("Diameter")->link) {
+          return false;
+        }
+        phase_type = phase;
+        param1 = sn->get_diameter();
+        param_extra = 0.0f;
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  float3 sigma_s = zero_float3();
+  float3 sigma_t = zero_float3();
+  int phase_type = CLOSURE_NONE_ID;
+  float param1 = 0.0f;
+  float param_extra = 0.0f;
+
+  if (node->type == PrincipledVolumeNode::get_node_type()) {
+    auto *pv = static_cast<PrincipledVolumeNode *>(node);
+
+    /* Require constant color, absorption color, phase, and strictly zero emission/blackbody. */
+    if (pv->input("Color")->link || pv->input("Absorption Color")->link ||
+        pv->input("Emission Strength")->link || pv->input("Blackbody Intensity")->link)
+    {
+      return;
+    }
+    if (pv->get_emission_strength() > 0.0f || pv->get_blackbody_intensity() > 0.0f) {
+      return;
+    }
+
+    /* Reject if a color voxel attribute exists on this geometry (spatially varying albedo). */
+    const ustring color_attr = pv->get_color_attribute();
+    if (!color_attr.empty() && object->get_geometry()) {
+      for (const Attribute &attr : object->get_geometry()->attributes.attributes) {
+        if (attr.name == color_attr) {
+          return;
+        }
+      }
+    }
+
+    if (!extract_phase(pv, phase_type, param1, param_extra)) {
+      return;
+    }
+
+    /* Match svm_node_principled_volume extinction/scattering formula exactly. */
+    const float3 color = max(pv->get_color(), zero_float3());
+    const float3 abs_col = max(sqrt(max(pv->get_absorption_color(), zero_float3())), zero_float3());
+    const float3 absorption = max(one_float3() - color, zero_float3()) *
+                              max(one_float3() - abs_col, zero_float3());
+    sigma_s = color;
+    sigma_t = color + absorption;
+  }
+  else if (node->type == ScatterVolumeNode::get_node_type()) {
+    auto *sv = static_cast<ScatterVolumeNode *>(node);
+    if (sv->input("Color")->link) {
+      return;
+    }
+    if (!extract_phase(sv, phase_type, param1, param_extra)) {
+      return;
+    }
+    sigma_s = max(sv->get_color(), zero_float3());
+    sigma_t = sigma_s;
+  }
+  else if (node->type == AbsorptionVolumeNode::get_node_type()) {
+    auto *av = static_cast<AbsorptionVolumeNode *>(node);
+    if (av->input("Color")->link) {
+      return;
+    }
+    sigma_s = zero_float3();
+    sigma_t = max(one_float3() - av->get_color(), zero_float3());
+    phase_type = CLOSURE_NONE_ID;
+  }
+  else {
+    return;
+  }
+
+  const float max_t = reduce_max(sigma_t);
+  if (!(max_t > 0.0f)) {
+    return;
+  }
+
+  kroot.control_sigma_t = sigma_t / max_t;
+  kroot.control_sigma_s = sigma_s / max_t;
+  kroot.control_phase_type = is_zero(sigma_s) ? CLOSURE_NONE_ID : phase_type;
+  kroot.control_phase_param1 = param1;
+  kroot.control_phase_param_extra = param_extra;
+  kroot.control_flags = KERNEL_VOLUME_CONTROL_VALID;
+}
+
 void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) const
 {
   if (object_octrees_.empty()) {
@@ -1158,6 +1326,8 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
     const float3 scale = 1.0f / root->bbox.size();
     kroots[root_index].scale = scale;
     kroots[root_index].translation = -root->bbox.min * scale + 1.0f;
+
+    extract_volume_control_medium(scene, it.first.first, it.first.second, kroots[root_index]);
 
     root_index++;
 
