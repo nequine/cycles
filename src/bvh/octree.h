@@ -34,8 +34,8 @@ struct OctreeNode {
   /* Depth of the node in the octree. */
   int depth;
 
-  /* Minimal and maximal volume density inside the node. */
-  Extrema<float> sigma = {0.0f, 0.0f};
+  /* Minimal and maximal per-channel volume density inside the node. */
+  Extrema<float3> sigma = {zero_float3(), zero_float3()};
 
   OctreeNode() : bbox(BoundBox::empty), depth(0) {}
   OctreeNode(BoundBox bbox_, int depth_) : bbox(bbox_), depth(depth_) {}
@@ -91,11 +91,11 @@ class Octree {
   /* The bounding box of the octree is divided into a regular grid with the same resolution in each
    * dimension. */
   int resolution_;
-  /* Extrema of volume densities in the grid. */
-  vector<Extrema<float>> sigmas_;
+  /* Extrema of per-channel volume densities in the grid. */
+  vector<Extrema<float3>> sigmas_;
   /* Compute the extrema of all the `sigmas_` in a coordinate bounding box defined by `index_min`
    * and `index_max`. */
-  Extrema<float> get_extrema(const int3 index_min, const int3 index_max) const;
+  Extrema<float3> get_extrema(const int3 index_min, const int3 index_max) const;
   /* Randomly sample positions inside the grid to evaluate the shader for the density. */
 #ifdef WITH_OPENVDB
   void evaluate_volume_density(

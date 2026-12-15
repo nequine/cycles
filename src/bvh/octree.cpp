@@ -25,14 +25,15 @@ __forceinline int Octree::flatten_index(int x, int y, int z) const
   return x + resolution_ * (y + z * resolution_);
 }
 
-Extrema<float> Octree::get_extrema(const int3 index_min, const int3 index_max) const
+Extrema<float3> Octree::get_extrema(const int3 index_min, const int3 index_max) const
 {
   const blocked_range3d<int> range(
       index_min.x, index_max.x, 32, index_min.y, index_max.y, 32, index_min.z, index_max.z, 32);
 
-  const Extrema<float> identity = {FLT_MAX, -FLT_MAX};
+  const Extrema<float3> identity = {make_float3(FLT_MAX), make_float3(-FLT_MAX)};
 
-  auto reduction_func = [&](const blocked_range3d<int> &r, Extrema<float> init) -> Extrema<float> {
+  auto reduction_func = [&](const blocked_range3d<int> &r,
+                            Extrema<float3> init) -> Extrema<float3> {
     for (int z = r.cols().begin(); z < r.cols().end(); ++z) {
       for (int y = r.rows().begin(); y < r.rows().end(); ++y) {
         for (int x = r.pages().begin(); x < r.pages().end(); ++x) {
@@ -43,7 +44,7 @@ Extrema<float> Octree::get_extrema(const int3 index_min, const int3 index_max) c
     return init;
   };
 
-  auto join_func = [](Extrema<float> a, Extrema<float> b) -> Extrema<float> {
+  auto join_func = [](Extrema<float3> a, Extrema<float3> b) -> Extrema<float3> {
     return merge(a, b);
   };
 
@@ -95,7 +96,7 @@ bool Octree::should_split(std::shared_ptr<OctreeNode> &node) const
 
   /* The threshold is set so that ideally only one sample needs to be taken per node. Value taken
    * from "Volume Rendering for Pixar's Elemental". */
-  return (node->sigma.range() * len(bbox_size) * scale_ > 1.442f &&
+  return (reduce_max(node->sigma.range()) * len(bbox_size) * scale_ > 1.442f &&
           node->depth < VOLUME_OCTREE_MAX_DEPTH);
 }
 
@@ -186,7 +187,7 @@ static void read_shader_output(const device_vector<float> &d_output,
                                const Octree *octree,
                                const int num_channels,
                                const int resolution,
-                               vector<Extrema<float>> &sigmas)
+                               vector<Extrema<float3>> &sigmas)
 {
   const float *d_output_data = d_output.data();
   const blocked_range3d<int> range(0, resolution, 32, 0, resolution, 32, 0, resolution, 32);
@@ -196,8 +197,9 @@ static void read_shader_output(const device_vector<float> &d_output,
       for (int y = r.rows().begin(); y < r.rows().end(); ++y) {
         for (int x = r.pages().begin(); x < r.pages().end(); ++x) {
           const int index = octree->flatten_index(x, y, z);
-          sigmas[index].min = d_output_data[index * num_channels + 0];
-          sigmas[index].max = d_output_data[index * num_channels + 1];
+          const float *src = d_output_data + index * num_channels;
+          sigmas[index].min = make_float3(src[0], src[1], src[2]);
+          sigmas[index].max = make_float3(src[3], src[4], src[5]);
         }
       }
     }
@@ -224,10 +226,10 @@ void Octree::evaluate_volume_density(Device *device,
   /* TODO(weizhen): maybe lower the resolution depending on the object size. */
   const int size = resolution_ * resolution_ * resolution_;
   sigmas_.resize(size);
-  parallel_for(0, size, [&](int i) { sigmas_[i] = {0.0f, 0.0f}; });
+  parallel_for(0, size, [&](int i) { sigmas_[i] = {zero_float3(), zero_float3()}; });
 
-  /* Min and max. */
-  const int num_channels = 2;
+  /* Per-channel RGB min and max. */
+  const int num_channels = 6;
 
   /* Need the size of two `KernelShaderEvalInput`s per voxel for evaluating the shader. */
   const int num_inputs = size * 2;
@@ -257,8 +259,8 @@ void Octree::evaluate_volume_density(Device *device,
    * negative residual weights near sharp density gradients. */
   if (resolution_ > 1) {
     const int res = resolution_;
-    vector<float> tmp_a(size);
-    vector<float> tmp_b(size);
+    vector<float3> tmp_a(size);
+    vector<float3> tmp_b(size);
 
     /* X pass. */
     parallel_for(0, res * res, [&](int yz) {
@@ -266,7 +268,7 @@ void Octree::evaluate_volume_density(Device *device,
       const int z = yz / res;
       const int row = res * (y + z * res);
       for (int x = 0; x < res; ++x) {
-        float m = sigmas_[row + x].min;
+        float3 m = sigmas_[row + x].min;
         if (x > 0) {
           m = min(m, sigmas_[row + x - 1].min);
         }
@@ -283,7 +285,7 @@ void Octree::evaluate_volume_density(Device *device,
       const int z = xz / res;
       const int slice = z * res * res;
       for (int y = 0; y < res; ++y) {
-        float m = tmp_a[slice + y * res + x];
+        float3 m = tmp_a[slice + y * res + x];
         if (y > 0) {
           m = min(m, tmp_a[slice + (y - 1) * res + x]);
         }
@@ -301,7 +303,7 @@ void Octree::evaluate_volume_density(Device *device,
       const int col = x + res * y;
       const int stride = res * res;
       for (int z = 0; z < res; ++z) {
-        float m = tmp_b[col + z * stride];
+        float3 m = tmp_b[col + z * stride];
         if (z > 0) {
           m = min(m, tmp_b[col + (z - 1) * stride]);
         }
@@ -385,7 +387,8 @@ void Octree::flatten(KernelOctreeNode *knodes,
                      int &child_index) const
 {
   KernelOctreeNode &knode = knodes[current_index];
-  knode.sigma = node->sigma;
+  knode.sigma_min = node->sigma.min;
+  knode.sigma_max = node->sigma.max;
 
   if (auto internal_ptr = std::dynamic_pointer_cast<OctreeInternalNode>(node)) {
     knode.first_child = child_index;

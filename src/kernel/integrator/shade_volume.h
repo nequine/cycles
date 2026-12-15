@@ -180,8 +180,8 @@ struct OctreeTracing {
   /* Whether multiple volumes overlap in the ray segment. */
   bool no_overlap = false;
 
-  /* Maximum and minimum of the densities in the current segment. */
-  Extrema<float> sigma = 0.0f;
+  /* Maximum and minimum per-channel extinction/emission in the current segment. */
+  Extrema<Spectrum> sigma = {zero_spectrum(), zero_spectrum()};
 
   ccl_device_inline_method OctreeTracing(const float tmin)
   {
@@ -286,6 +286,101 @@ struct OctreeTracing {
   }
 };
 
+/* Unpack per-channel density extrema from a flattened octree node. */
+ccl_device_inline Extrema<Spectrum> volume_node_get_sigma(const ccl_global KernelOctreeNode *knode)
+{
+  return {rgb_to_spectrum(make_float3(knode->sigma_min)),
+          rgb_to_spectrum(make_float3(knode->sigma_max))};
+}
+
+/* Returns true when all spectral channels share the same majorant (zero overhead fast path). */
+ccl_device_inline bool volume_majorant_is_scalar(const Spectrum sigma_max)
+{
+  const float hi = reduce_max(sigma_max);
+  const float lo = reduce_min(sigma_max);
+  return (hi - lo) <= 1e-6f * hi;
+}
+
+/* Throughput-weighted spectral channel selection PDF p_c = |beta_c| / sum_k |beta_k|
+ * (Miller et al. 2019). Preserves exact multi-voxel telescoping across octree boundaries. */
+ccl_device_inline Spectrum volume_spectral_channel_pdf(const Spectrum throughput)
+{
+  const Spectrum w = fabs(throughput);
+  const float sum = reduce_add(w);
+  if ((1.0f - sum) < 1.0f) {
+    return w / sum;
+  }
+  return make_spectrum(1.0f / SPECTRUM_CHANNELS);
+}
+
+/* Sample hero channel majorant rate according to `p_ch` directly in registers (avoids dynamic
+ * stack indexing on GPU), never selecting a zero-probability channel. */
+ccl_device_inline float volume_spectral_sample_sigma(const Spectrum sigma_max,
+                                                     const Spectrum p_ch,
+                                                     const float r)
+{
+  if (r < p_ch.x) {
+    return sigma_max.x;
+  }
+  if (r < p_ch.x + p_ch.y) {
+    return sigma_max.y;
+  }
+  return (p_ch.z > 0.0f) ? sigma_max.z : ((p_ch.y > 0.0f) ? sigma_max.y : sigma_max.x);
+}
+
+/* Compute log-sum-exp stabilized spectral voxel-exit weight:
+ *   w_exit[c] = exp(-sigma_max[c] * dt) / sum_k(p_ch[k] * exp(-sigma_max[k] * dt))
+ * and optional mixture hazard rate sigma_mis = p_mix(dt) / P_mix(dt) for Equiangular MIS. */
+ccl_device_inline Spectrum volume_spectral_exit_weight(const Spectrum sigma_max,
+                                                       const Spectrum p_ch,
+                                                       const float dt,
+                                                       const bool compute_mis,
+                                                       ccl_private float &sigma_mis)
+{
+  const Spectrum tau = sigma_max * dt;
+  const float mu = reduce_min(select(p_ch > 0.0f, tau, make_spectrum(FLT_MAX)));
+  const Spectrum e = select(p_ch > 0.0f, exp(-max(tau - mu, zero_spectrum())), zero_spectrum());
+  const float P_mix = dot(p_ch, e);
+  if (compute_mis) {
+    sigma_mis = safe_divide(dot(p_ch, sigma_max * e), P_mix);
+  }
+  return safe_divide(e, P_mix);
+}
+
+/* Compute log-sum-exp stabilized dimensionless spectral collision weight:
+ *   W_coll[c] = actual_majorant[c] * exp(-actual_majorant[c] * dt) / p_mix(dt)
+ * where p_mix(dt) = sum_k(p_ch[k] * sigma_max[k] * exp(-sigma_max[k] * dt)),
+ * plus optional mixture hazard rate sigma_mis = p_mix(dt) / P_mix(dt) for Equiangular MIS. */
+ccl_device_inline Spectrum volume_spectral_collision_weight(const Spectrum sigma_max,
+                                                            const Spectrum actual_majorant,
+                                                            const Spectrum p_ch,
+                                                            const float dt,
+                                                            const bool compute_mis,
+                                                            ccl_private float &sigma_mis)
+{
+  const Spectrum tau_m = sigma_max * dt;
+  const Spectrum active_m = p_ch * sigma_max;
+  const float mu = reduce_min(select(active_m > 0.0f, tau_m, make_spectrum(FLT_MAX)));
+  const Spectrum e_m = select(
+      active_m > 0.0f, exp(-max(tau_m - mu, zero_spectrum())), zero_spectrum());
+  const float D_mix = dot(p_ch, sigma_max * e_m);
+  if (compute_mis) {
+    const Spectrum e_zero = select(
+        p_ch > 0.0f, make_spectrum(expf(fminf(mu, 80.0f))), zero_spectrum());
+    const float P_mix = dot(p_ch, select(active_m > 0.0f, e_m, e_zero));
+    sigma_mis = fmaxf(safe_divide(D_mix, P_mix), FLT_MIN);
+  }
+  Spectrum e_a = e_m;
+  if (!is_zero(actual_majorant - sigma_max)) {
+    const Spectrum tau_a = actual_majorant * dt;
+    const Spectrum exp_a = select(sigma_max > 0.0f,
+                                  max(tau_a - mu, zero_spectrum()),
+                                  max(tau_a - mu, make_spectrum(-20.0f)));
+    e_a = select((p_ch * actual_majorant) > 0.0f, exp(-exp_a), zero_spectrum());
+  }
+  return safe_divide(actual_majorant * e_a, D_mix);
+}
+
 /* Check if an octree node is leaf node. */
 ccl_device_inline bool volume_node_is_leaf(const ccl_global KernelOctreeNode *knode)
 {
@@ -305,19 +400,20 @@ ccl_device void volume_voxel_get(KernelGlobals kg, ccl_private OctreeTracing &oc
 /* If there exists a Light Path Node, it could affect the density evaluation at runtime.
  * Randomly sample a few points on the ray to estimate the extrema. */
 template<const bool shadow, typename IntegratorGenericState>
-ccl_device_noinline Extrema<float> volume_estimate_extrema(KernelGlobals kg,
-                                                           const ccl_private Ray *ccl_restrict ray,
-                                                           ccl_private ShaderData *ccl_restrict sd,
-                                                           const IntegratorGenericState state,
-                                                           const ccl_private RNGState *rng_state,
-                                                           const PathRayVisibility path_visibility,
-                                                           const uint32_t path_flag,
+ccl_device_noinline Extrema<Spectrum> volume_estimate_extrema(
+    KernelGlobals kg,
+    const ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    const IntegratorGenericState state,
+    const ccl_private RNGState *rng_state,
+    const PathRayVisibility path_visibility,
+    const uint32_t path_flag,
 /* Work around apparent HIP compiler bug. */
 #  ifdef __KERNEL_HIP__
-                                                           const ccl_private OctreeTracing &octree
+    const ccl_private OctreeTracing &octree
 #  else
-                                                           const Interval<float> t,
-                                                           const VolumeStack entry
+    const Interval<float> t,
+    const VolumeStack entry
 #  endif
 )
 {
@@ -335,7 +431,7 @@ ccl_device_noinline Extrema<float> volume_estimate_extrema(KernelGlobals kg,
   /* Do not allocate closures. */
   sd->num_closure_left = 0;
 
-  Extrema<float> extrema = {FLT_MAX, -FLT_MAX};
+  Extrema<Spectrum> extrema = {make_spectrum(FLT_MAX), make_spectrum(-FLT_MAX)};
   for (int i = 0; i < samples; i++) {
     const float shade_t = t.min + (shade_offset + i) * step_size;
     sd->P = ray->P + ray->D * shade_t;
@@ -346,46 +442,55 @@ ccl_device_noinline Extrema<float> volume_estimate_extrema(KernelGlobals kg,
     volume_shader_eval_entry<shadow, KERNEL_FEATURE_NODE_MASK_VOLUME>(
         kg, state, sd, entry, path_visibility, path_flag);
 
-    const float sigma = reduce_max(sd->closure_transparent_extinction);
-    const float emission = reduce_max(sd->closure_emission_background);
+    const Spectrum sigma = sd->closure_transparent_extinction;
+    const Spectrum emission = sd->closure_emission_background;
 
-    extrema = merge(extrema, fmaxf(sigma, emission));
+    extrema = merge(extrema, max(sigma, emission));
   }
 
   if (!homogeneous) {
     /* Slightly increase the majorant in case the estimation is not accurate. */
-    extrema.max = fmaxf(0.5f, extrema.max * 1.5f);
+    extrema.max = max(make_spectrum(0.5f), extrema.max * 1.5f);
   }
 
   return extrema;
 }
 
-/* Given an octree node, compute it's extrema.
+/* Given an octree node, compute its per-channel extrema.
  * In most common cases, the extrema are already stored in the node, but if the shader contains
  * a light path node, we need to evaluate the densities on the fly. */
 template<const bool shadow, typename IntegratorGenericState>
-ccl_device_inline Extrema<float> volume_object_get_extrema(KernelGlobals kg,
-                                                           const ccl_private Ray *ccl_restrict ray,
-                                                           ccl_private ShaderData *ccl_restrict sd,
-                                                           const IntegratorGenericState state,
-                                                           const ccl_private OctreeTracing &octree,
-                                                           const ccl_private RNGState *rng_state,
-                                                           const PathRayVisibility path_visibility,
-                                                           const uint32_t path_flag)
+ccl_device_inline Extrema<Spectrum> volume_object_get_extrema(
+    KernelGlobals kg,
+    const ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    const IntegratorGenericState state,
+    const ccl_private OctreeTracing &octree,
+    const ccl_private RNGState *rng_state,
+    const PathRayVisibility path_visibility,
+    const uint32_t path_flag)
 {
   const int shader_flag = kernel_data_fetch(shaders, (octree.entry.shader & SHADER_MASK)).flags;
+  Extrema<Spectrum> extrema;
   if ((path_visibility & PATH_RAY_VISIBILITY_CAMERA) || !(shader_flag & SD_HAS_LIGHT_PATH_NODE)) {
     /* Use the baked volume density extrema. */
-    return octree.node->sigma * object_volume_density(kg, octree.entry.object);
+    const float density_scale = object_volume_density(kg, octree.entry.object);
+    extrema = volume_node_get_sigma(octree.node) * make_spectrum(density_scale);
+  }
+  else {
+#  ifdef __KERNEL_HIP__
+    extrema = volume_estimate_extrema<shadow>(
+        kg, ray, sd, state, rng_state, path_visibility, path_flag, octree);
+#  else
+    extrema = volume_estimate_extrema<shadow>(
+        kg, ray, sd, state, rng_state, path_visibility, path_flag, octree.t, octree.entry);
+#  endif
   }
 
-#  ifdef __KERNEL_HIP__
-  return volume_estimate_extrema<shadow>(
-      kg, ray, sd, state, rng_state, path_visibility, path_flag, octree);
-#  else
-  return volume_estimate_extrema<shadow>(
-      kg, ray, sd, state, rng_state, path_visibility, path_flag, octree.t, octree.entry);
-#  endif
+  if (!kernel_data.integrator.use_spectral_volume_majorants) {
+    return {make_spectrum(reduce_max(extrema.min)), make_spectrum(reduce_max(extrema.max))};
+  }
+  return extrema;
 }
 
 /* Find the octree root node in the kernel array that corresponds to the volume stack entry. */
@@ -574,10 +679,13 @@ ccl_device_inline bool volume_octree_advance_shadow(KernelGlobals kg,
   /* Advance random number offset. */
   rng_state->rng_offset += PRNG_BOUNCE_NUM;
 
-  Extrema<float> sigma = octree.t.is_empty() ? Extrema<float>(FLT_MAX, -FLT_MAX) : octree.sigma;
+  Extrema<Spectrum> sigma = octree.t.is_empty() ?
+                                Extrema<Spectrum>(make_spectrum(FLT_MAX),
+                                                  make_spectrum(-FLT_MAX)) :
+                                octree.sigma;
   const float tmin = octree.t.min;
 
-  while (octree.t.is_empty() || sigma.range() * octree.t.length() < 1.0f) {
+  while (octree.t.is_empty() || reduce_max(sigma.range()) * octree.t.length() < 1.0f) {
     if (!volume_octree_advance<true>(
             kg, ray, sd, state, rng_state, path_visibility, path_flag, octree))
     {
@@ -731,7 +839,6 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
   /* Hoist control medium eligibility check once per shadow ray segment. */
   bool shadow_use_control = false;
   Spectrum shadow_control_sigma_t = zero_spectrum();
-  float shadow_min_sigma_t = 0.0f;
   if (kernel_data.integrator.use_volume_decomposition_tracking && octree.no_overlap &&
       octree.kroot && (octree.kroot->control_flags & KERNEL_VOLUME_CONTROL_VALID))
   {
@@ -744,39 +851,47 @@ ccl_device void volume_shadow_null_scattering(KernelGlobals kg,
     if (!(shader_flag & SD_HAS_LIGHT_PATH_NODE) && !motion) {
       shadow_use_control = true;
       shadow_control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
-      shadow_min_sigma_t = reduce_min(shadow_control_sigma_t);
     }
   }
 
   while (volume_octree_advance_shadow(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
   {
-    const float sigma = octree.sigma.range();
-    if (shadow_use_control && octree.sigma.min > 0.0f) {
-      const float tau_ctrl = octree.sigma.min * octree.t.length();
-      if (sigma == 0.0f) {
+    const Spectrum sigma_range = octree.sigma.range();
+    const float max_range = reduce_max(sigma_range);
+    if (shadow_use_control && !is_zero(octree.sigma.min)) {
+      const Spectrum sigma_min_t = kernel_data.integrator.use_spectral_volume_majorants ?
+                                       octree.sigma.min :
+                                       (octree.sigma.min * shadow_control_sigma_t);
+      const float seg_len = octree.t.length();
+      if (max_range == 0.0f) {
         /* Exact uniform control segment (all 27 neighboring bake cells agree on min == max). */
-        *throughput *= volume_color_transmittance(shadow_control_sigma_t, tau_ctrl);
+        *throughput *= volume_color_transmittance(sigma_min_t, seg_len);
         if (reduce_max(fabs(*throughput)) < VOLUME_THROUGHPUT_EPSILON) {
           return;
         }
         octree.t.min = octree.t.max;
         continue;
       }
-      /* Conservative early-out: if even the minimum-channel lower-bound optical depth guarantees
-       * exp(-tau) * max(|throughput|) < VOLUME_THROUGHPUT_EPSILON, terminate without evaluating
-       * the volume shader. Guarded by tau > 4.0 to avoid expf() on optically thin segments. */
-      const float tau_min_ch = tau_ctrl * shadow_min_sigma_t;
-      if (tau_min_ch > 4.0f) {
-        const float max_tp = reduce_max(fabs(*throughput));
-        if (max_tp * expf(-tau_min_ch) < VOLUME_THROUGHPUT_EPSILON) {
+      /* Conservative per-channel early-out: if lower-bound optical depth guarantees
+       * max_c(|throughput_c| * exp(-tau_min_c)) < VOLUME_THROUGHPUT_EPSILON, terminate without
+       * evaluating the volume shader. Guarded by max(tau_min) > 4.0 to skip exp() on thin cells. */
+      const Spectrum tau_min = sigma_min_t * seg_len;
+      if (reduce_max(tau_min) > 4.0f) {
+        if (reduce_max(fabs(*throughput) * exp(-tau_min)) < VOLUME_THROUGHPUT_EPSILON) {
           *throughput = zero_spectrum();
           return;
         }
       }
     }
+    const float sigma_c = (max_range == 0.0f) ?
+                              0.0f :
+                              (kernel_data.integrator.use_spectral_volume_majorants ?
+                                   fmaxf(dot(sigma_range, volume_spectral_channel_pdf(*throughput)),
+                                         1e-6f) :
+                                   max_range);
     *throughput *= volume_transmittance<true>(
-        kg, state, ray, sd, sigma, octree.t, &rng_state, path_visibility, path_flag);
+        kg, state, ray, sd, sigma_c, octree.t, &rng_state, path_visibility, path_flag);
 
     if (reduce_max(fabs(*throughput)) < VOLUME_THROUGHPUT_EPSILON) {
       return;
@@ -909,8 +1024,10 @@ struct VolumeIntegrateState {
   float distance_pdf;
   /* Probability of sampling the scatter position using equiangular sampling. */
   float equiangular_pdf;
-  /* Majorant density at the equiangular scatter position. Used to compute the pdf. */
-  float sigma_max;
+  /* Per-channel majorant at the equiangular scatter position. Used to compute the pdf. */
+  PackedSpectrum sigma_max;
+  /* Channel selection PDF p_ch used to sample the current spectral free-flight step. */
+  PackedSpectrum step_p_ch;
   /* Control / Residual Decomposition Tracking compact per-ray state (12B total for GPU occupancy). */
   uint decomp_lcg;
   /* Control scatter probability at equiangular scatter position when decomposition tracking is
@@ -957,7 +1074,7 @@ ccl_device_inline void volume_equiangular_transmittance(
     KernelGlobals kg,
     const IntegratorState state,
     const ccl_private Ray *ccl_restrict ray,
-    const ccl_private Extrema<float> &sigma,
+    const ccl_private Extrema<Spectrum> &sigma,
     const ccl_private Interval<float> &interval,
     ccl_private ShaderData *ccl_restrict sd,
     const ccl_private RNGState *rng_state,
@@ -984,7 +1101,7 @@ ccl_device_inline void volume_equiangular_transmittance(
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   result.direct_throughput *= volume_transmittance<false>(
-      kg, state, ray, sd, sigma.range(), t, rng_state, path_visibility, path_flag);
+      kg, state, ray, sd, reduce_max(sigma.range()), t, rng_state, path_visibility, path_flag);
 }
 
 /* Control / Residual Decomposition Tracking (Kutz et al. 2017) helpers. */
@@ -1022,19 +1139,41 @@ ccl_device_inline void volume_control_init(KernelGlobals kg,
   vstate.decomp_flags = 1u | (is_gray ? 2u : 0u);
 }
 
-/* Return control extinction rate sigma_c for the current leaf segment (register-only, 0 mem ops). */
+/* Return scalar control extinction rate sigma_c for the current leaf segment (scalar majorant
+ * fast path: neutral media or spectral majorants disabled). */
 ccl_device_inline float volume_control_get_sigma(const ccl_private VolumeIntegrateState &vstate,
                                                  const ccl_private OctreeTracing &octree,
                                                  const float sigma_max)
 {
-  if (!(vstate.decomp_flags & 1u) || octree.sigma.min <= 0.02f * sigma_max || sigma_max <= 0.0f) {
+  const float sigma_min = reduce_max(octree.sigma.min);
+  if (!(vstate.decomp_flags & 1u) || sigma_min <= 0.02f * sigma_max || sigma_max <= 0.0f) {
     return 0.0f;
   }
 
   /* Conservative 0.95 safety factor keeps residual majorant sigma_r = sigma_max - sigma_c strictly
    * positive so any rare bake overshoot is still sampled and corrected unbiasedly by the residual
    * branch. */
-  return fminf(octree.sigma.min * 0.95f, sigma_max * 0.95f);
+  return fminf(sigma_min * 0.95f, sigma_max * 0.95f);
+}
+
+/* Return control fraction alpha_ctrl in [0, 0.95] such that alpha_ctrl * sigma_max <= 0.95 *
+ * octree.sigma.min on every active channel. Register-only SIMD (no stack indexing on GPU). */
+ccl_device_inline float volume_control_get_alpha(const ccl_private VolumeIntegrateState &vstate,
+                                                 const ccl_private OctreeTracing &octree,
+                                                 const Spectrum sigma_max)
+{
+  if (!(vstate.decomp_flags & 1u)) {
+    return 0.0f;
+  }
+
+  const Spectrum ratios = select(sigma_max > 0.0f,
+                                 safe_divide_color(octree.sigma.min, sigma_max, 1.0f),
+                                 make_spectrum(2.0f));
+  const float min_ratio = reduce_min(ratios);
+  if (min_ratio > 1.0f || min_ratio <= 0.02f) {
+    return 0.0f;
+  }
+  return fminf(min_ratio * 0.95f, 0.95f);
 }
 
 /* Compute scatter probability for the constant control medium (scale-invariant in sigma_c). */
@@ -1121,9 +1260,10 @@ ccl_device_inline void volume_control_setup_phases(const ccl_global KernelOctree
   }
 }
 
-/* Sample the next candidate indirect scatter position following exponential distribution,
- * and compute the direct throughput for equiangular sampling if using MIS.
- * Returns true if should continue advancing. */
+/* Sample the next candidate indirect scatter position following exponential distribution (scalar
+ * fast path when all channels share one majorant, or Miller 2019 throughput-weighted spectral
+ * mixture sampling when RGB majorants differ), and compute the direct throughput for equiangular
+ * sampling if using MIS. Returns true if should continue advancing to the next voxel. */
 ccl_device_inline bool volume_indirect_scatter_advance(KernelGlobals kg,
                                                        const ccl_private OctreeTracing &octree,
                                                        const bool equiangular,
@@ -1131,41 +1271,101 @@ ccl_device_inline bool volume_indirect_scatter_advance(KernelGlobals kg,
                                                        ccl_private VolumeIntegrateState &vstate,
                                                        ccl_private VolumeIntegrateResult &result)
 {
-  const float sigma_max = octree.sigma.max * vstate.majorant_scale;
-  residual_optical_depth = (octree.t.max - vstate.t) * sigma_max;
-  if (sigma_max == 0.0f) {
+  const Spectrum sigma_max = octree.sigma.max * vstate.majorant_scale;
+  if (is_zero(sigma_max)) {
+    residual_optical_depth = 0.0f;
     return true;
   }
 
-  vstate.dt = sample_exponential_distribution(vstate.rscatter, sigma_max);
-  vstate.t += vstate.dt;
-
+  const float t_prev = vstate.t;
   const bool segment_has_equiangular = equiangular && octree.t.contains(result.direct_t);
+
+  if (volume_majorant_is_scalar(sigma_max)) {
+    const float sm = reduce_max(sigma_max);
+    residual_optical_depth = (octree.t.max - t_prev) * sm;
+
+    vstate.dt = sample_exponential_distribution(vstate.rscatter, sm);
+    vstate.t = t_prev + vstate.dt;
+
+    if (segment_has_equiangular && vstate.t > result.direct_t && !result.direct_scatter) {
+      /* Stepped beyond the equiangular scatter position, compute direct throughput. */
+      result.direct_scatter = true;
+      result.direct_throughput = result.indirect_throughput * vstate.transmittance *
+                                 vstate.direct_rr_scale;
+      vstate.sample_dt = result.direct_t - t_prev;
+      vstate.distance_pdf = vstate.transmittance * sm;
+      vstate.sigma_max = make_spectrum(sm);
+      if (volume_control_get_sigma(vstate, octree, sm) > 0.0f) {
+        const Spectrum control_sigma_t = rgb_to_spectrum(
+            make_float3(octree.kroot->control_sigma_t));
+        const Spectrum control_sigma_s = rgb_to_spectrum(
+            make_float3(octree.kroot->control_sigma_s));
+        vstate.direct_control_prob_s = (vstate.decomp_flags & 2u) ?
+                                           (is_zero(control_sigma_s) ? 0.0f : 1.0f) :
+                                           volume_control_scatter_probability(
+                                               control_sigma_t,
+                                               control_sigma_s,
+                                               result.direct_throughput);
+      }
+      else {
+        vstate.direct_control_prob_s = -1.0f;
+      }
+    }
+
+    /* Sampled a position outside the current voxel. */
+    return vstate.t > octree.t.max;
+  }
+
+  /* Throughput-weighted spectral majorant distance sampling (Miller et al. 2019). */
+  const Spectrum p_ch = volume_spectral_channel_pdf(result.indirect_throughput);
+  const float r_ch = lcg_step_float(&vstate.decomp_lcg);
+  const float sigma_h = volume_spectral_sample_sigma(sigma_max, p_ch, r_ch);
+
+  if (sigma_h > 0.0f) {
+    residual_optical_depth = (octree.t.max - t_prev) * sigma_h;
+    vstate.dt = sample_exponential_distribution(vstate.rscatter, sigma_h);
+    vstate.t = t_prev + vstate.dt;
+  }
+  else {
+    residual_optical_depth = 0.0f;
+    vstate.dt = FLT_MAX;
+    vstate.t = FLT_MAX;
+  }
+
   if (segment_has_equiangular && vstate.t > result.direct_t && !result.direct_scatter) {
-    /* Stepped beyond the equiangular scatter position, compute direct throughput. */
+    /* Stepped beyond the equiangular scatter position: apply exact spectral survival weight and
+     * mixture hazard rate BEFORE mutating indirect_throughput for any voxel exit. */
+    const float delta_t = result.direct_t - t_prev;
+    float sigma_mis = 0.0f;
+    const Spectrum w_direct = volume_spectral_exit_weight(
+        sigma_max, p_ch, delta_t, true, sigma_mis);
     result.direct_scatter = true;
-    result.direct_throughput = result.indirect_throughput * vstate.transmittance *
-                               vstate.direct_rr_scale;
-    vstate.sample_dt = result.direct_t - vstate.t + vstate.dt;
-    vstate.distance_pdf = vstate.transmittance * sigma_max;
+    result.direct_throughput = result.indirect_throughput * w_direct *
+                               (vstate.transmittance * vstate.direct_rr_scale);
+    vstate.sample_dt = delta_t;
+    vstate.distance_pdf = vstate.transmittance * sigma_mis;
     vstate.sigma_max = sigma_max;
-    if (volume_control_get_sigma(vstate, octree, sigma_max) > 0.0f) {
-      const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+    if (volume_control_get_alpha(vstate, octree, sigma_max) > 0.0f) {
       const Spectrum control_sigma_s = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_s));
-      vstate.direct_control_prob_s = (vstate.decomp_flags & 2u) ?
-                                         (is_zero(control_sigma_s) ? 0.0f : 1.0f) :
-                                         volume_control_scatter_probability(
-                                             control_sigma_t,
-                                             control_sigma_s,
-                                             result.direct_throughput);
+      vstate.direct_control_prob_s = is_zero(control_sigma_s) ? 0.0f : 1.0f;
     }
     else {
       vstate.direct_control_prob_s = -1.0f;
     }
   }
 
-  /* Sampled a position outside the current voxel. */
-  return vstate.t > octree.t.max;
+  if (vstate.t > octree.t.max) {
+    /* Exited voxel without colliding: apply exact spectral survival weight (telescopes with zero
+     * variance growth across arbitrarily many octree voxel boundaries). */
+    const float exit_dt = octree.t.max - t_prev;
+    float unused_mis = 0.0f;
+    result.indirect_throughput *= volume_spectral_exit_weight(
+        sigma_max, p_ch, exit_dt, false, unused_mis);
+    return true;
+  }
+
+  vstate.step_p_ch = p_ch;
+  return false;
 }
 
 /** Advance to the next candidate indirect scatter position, and compute the direct throughput. */
@@ -1200,7 +1400,8 @@ ccl_device_inline bool volume_integrate_advance(KernelGlobals kg,
       return false;
     }
 
-    vstate.optical_depth += octree.sigma.max * octree.t.length();
+    const Spectrum opt_p_ch = volume_spectral_channel_pdf(result.indirect_throughput);
+    vstate.optical_depth += dot(octree.sigma.max, opt_p_ch) * octree.t.length();
     vstate.t = octree.t.min;
     volume_equiangular_transmittance(
         kg, state, ray, octree.sigma, octree.t, sd, rng_state, vstate, result);
@@ -1571,7 +1772,8 @@ ccl_device_inline Spectrum volume_null_event_coefficients(const Spectrum sigma_t
   return make_spectrum(majorant) - sigma_t;
 }
 
-/* The probability of sampling real scattering event at each candidate point of delta tracking. */
+/* The probability of sampling real scattering event at each candidate point of delta tracking
+ * (scalar majorant fast path). */
 ccl_device_inline float volume_scatter_probability(
     const ccl_private VolumeShaderCoefficients &coeff,
     const Spectrum sigma_n,
@@ -1587,12 +1789,24 @@ ccl_device_inline float volume_scatter_probability(
   const Spectrum albedo = safe_divide_color(coeff.sigma_s, coeff.sigma_t, 1.0f);
 
   /* Assign weights per channel to pick scattering event based on throughput and single
-   * scattering albedo.  */
-  /* TODO(weizhen): currently the sample distance is the same for each color channel, revisit
-   * the MIS weight when we use Spectral Majorant. */
+   * scattering albedo. */
   const Spectrum channel_pdf = volume_sample_channel_pdf(albedo, throughput);
 
-  return dot(coeff.sigma_s / sigma_c, channel_pdf);
+  return dot(safe_divide_color(coeff.sigma_s, sigma_c, 0.0f), channel_pdf);
+}
+
+/* Optimal throughput-weighted scatter probability P_s = W_s / (W_s + W_n) for spectral
+ * null-scattering (Miller et al. 2019). Strictly positive whenever any active channel can scatter,
+ * strictly < 1 whenever any active channel has non-zero null weight, and scale-invariant in
+ * `throughput` for exact Equiangular MIS unity. */
+ccl_device_inline float volume_scatter_probability_spectral(const Spectrum sigma_s,
+                                                            const Spectrum sigma_n,
+                                                            const Spectrum throughput)
+{
+  const float w_s = reduce_add(fabs(throughput * sigma_s));
+  const float w_n = reduce_add(fabs(throughput * sigma_n));
+  const float w_tot = w_s + w_n;
+  return (w_tot > 0.0f) ? (w_s / w_tot) : 0.0f;
 }
 
 /* Decide between real and null scatter events at the current position. */
@@ -1729,7 +1943,7 @@ ccl_device void volume_integrate_step_scattering(
     const ccl_private Ray *ccl_restrict ray,
     const ccl_private OctreeTracing &octree,
     const ccl_private RNGState *rng_state,
-    const float sigma_max,
+    const Spectrum sigma_max,
     ccl_private ShaderData *ccl_restrict sd,
     ccl_private VolumeIntegrateState &ccl_restrict vstate,
     ccl_private VolumeIntegrateResult &ccl_restrict result,
@@ -1739,116 +1953,126 @@ ccl_device void volume_integrate_step_scattering(
     return;
   }
 
-  kernel_assert(sigma_max != 0.0f);
+  kernel_assert(!is_zero(sigma_max));
 
-  const float sigma_c = volume_control_get_sigma(vstate, octree, sigma_max);
-  if (sigma_c > 0.0f) {
-    const float p_ctrl = sigma_c / sigma_max;
-    const float r_decomp = lcg_step_float(&vstate.decomp_lcg);
+  const bool is_scalar = volume_majorant_is_scalar(sigma_max);
+  const float sigma_max_s = reduce_max(sigma_max);
+  const float alpha_ctrl = is_scalar ?
+                               (volume_control_get_sigma(vstate, octree, sigma_max_s) /
+                                sigma_max_s) :
+                               volume_control_get_alpha(vstate, octree, sigma_max);
 
-    if (r_decomp < p_ctrl) {
-      /* Branch A: Control collision — zero shader evaluation, zero VDB lookup. */
-      const bool terminate = (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE) != 0;
-      const Spectrum control_sigma_s = terminate ?
-                                           zero_spectrum() :
-                                           rgb_to_spectrum(
-                                               make_float3(octree.kroot->control_sigma_s));
+  if (alpha_ctrl > 0.0f && lcg_step_float(&vstate.decomp_lcg) < alpha_ctrl) {
+    /* Branch A: Control collision — zero shader evaluation, zero VDB lookup.
+     * Under spectral majorants (or gray scalar media), sigma_t_c = alpha_ctrl * sigma_max matches
+     * all RGB channels so sigma_n_c == 0 and real scatter occurs immediately with prob_s = 1. */
+    const bool terminate = (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE) != 0;
+    const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
+    const Spectrum control_sigma_s = terminate ?
+                                         zero_spectrum() :
+                                         rgb_to_spectrum(
+                                             make_float3(octree.kroot->control_sigma_s));
+    const bool zero_null_ctrl = (!is_scalar) || ((vstate.decomp_flags & 2u) != 0u);
 
-      if (vstate.decomp_flags & 2u) {
-        /* Fast path for gray-extinction media (clouds, fog): sigma_t_c == sigma_c on every
-         * channel, so sigma_n_c == 0 and real scatter occurs with probability 1.0. */
-        if (reduce_add(control_sigma_s) == 0.0f) {
-          result.indirect_throughput = zero_spectrum();
-          return;
-        }
+    float sigma_mis = is_scalar ? sigma_max_s : 1.0f;
+    if (!is_scalar) {
+      result.indirect_throughput *= volume_spectral_collision_weight(
+          sigma_max, sigma_max, vstate.step_p_ch, vstate.dt, vstate.use_mis, sigma_mis);
+    }
 
-#  ifdef __DENOISING_FEATURES__
-        if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
-          vstate.albedo += result.indirect_throughput * control_sigma_s;
-        }
-#  endif
-
-        sd->object = octree.entry.object;
-        sd->shader = octree.entry.shader;
-        sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
-
-        const float distance_pdf = vstate.transmittance * sigma_max;
-        if (!vstate.vspg && !result.indirect_scatter &&
-            vstate.direct_sample_method == VOLUME_SAMPLE_DISTANCE)
-        {
-          /* Direct scatter without reservoir indirection (all secondary bounces with distance
-           * sampling where both indirect and direct scatter stop the loop immediately). */
-          result.indirect_scatter = true;
-          result.indirect_t = vstate.t;
-          result.indirect_throughput *= control_sigma_s;
-          volume_control_setup_phases(octree.kroot, &result.indirect_phases);
-
-          result.direct_scatter = true;
-          result.direct_t = vstate.t;
-          result.direct_throughput = result.indirect_throughput;
-          result.direct_phases = result.indirect_phases;
-          if (vstate.use_mis) {
-            vstate.distance_pdf = distance_pdf;
-          }
-          return;
-        }
-
-        volume_sample_indirect_scatter_control(octree.kroot,
-                                               distance_pdf,
-                                               1.0f,
-                                               control_sigma_s,
-                                               vstate,
-                                               result,
-                                               sd->lcg_state,
-                                               reservoir);
+    if (zero_null_ctrl) {
+      const Spectrum scatter_ratio = is_scalar ?
+                                         control_sigma_s :
+                                         safe_divide_color(control_sigma_s, control_sigma_t, 0.0f);
+      if (reduce_add(scatter_ratio) == 0.0f) {
         result.indirect_throughput = zero_spectrum();
         vstate.transmittance = 0.0f;
         return;
       }
 
-      /* General chromatic control medium (e.g. colored smoke): zero shader evaluation. */
-      const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
-      const Spectrum sigma_n_ratio = one_spectrum() - control_sigma_t;
-      if (reduce_add(control_sigma_s) == 0.0f) {
-        result.indirect_throughput *= sigma_n_ratio;
-        return;
-      }
-
 #  ifdef __DENOISING_FEATURES__
       if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
-        vstate.albedo += result.indirect_throughput * control_sigma_s;
+        vstate.albedo += result.indirect_throughput * scatter_ratio;
       }
 #  endif
-
-      const float prob_s = volume_control_scatter_probability(
-          control_sigma_t, control_sigma_s, result.indirect_throughput);
-      const float distance_pdf = vstate.transmittance * sigma_max * prob_s;
 
       sd->object = octree.entry.object;
       sd->shader = octree.entry.shader;
       sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
 
-      if (prob_s > 0.0f) {
-        volume_sample_indirect_scatter_control(octree.kroot,
-                                               distance_pdf,
-                                               prob_s,
-                                               control_sigma_s,
-                                               vstate,
-                                               result,
-                                               sd->lcg_state,
-                                               reservoir);
+      const float distance_pdf = vstate.transmittance * sigma_mis;
+      if (!vstate.vspg && !result.indirect_scatter &&
+          vstate.direct_sample_method == VOLUME_SAMPLE_DISTANCE)
+      {
+        result.indirect_scatter = true;
+        result.indirect_t = vstate.t;
+        result.indirect_throughput *= scatter_ratio;
+        volume_control_setup_phases(octree.kroot, &result.indirect_phases);
+
+        result.direct_scatter = true;
+        result.direct_t = vstate.t;
+        result.direct_throughput = result.indirect_throughput;
+        result.direct_phases = result.indirect_phases;
+        if (vstate.use_mis) {
+          vstate.distance_pdf = distance_pdf;
+        }
+        return;
       }
 
-      const float prob_n = 1.0f - prob_s;
-      result.indirect_throughput *= safe_divide(sigma_n_ratio, prob_n);
-      vstate.transmittance *= prob_n;
+      volume_sample_indirect_scatter_control(octree.kroot,
+                                             distance_pdf,
+                                             1.0f,
+                                             scatter_ratio,
+                                             vstate,
+                                             result,
+                                             sd->lcg_state,
+                                             reservoir);
+      result.indirect_throughput = zero_spectrum();
+      vstate.transmittance = 0.0f;
       return;
     }
+
+    /* Scalar-majorant chromatic control medium (only when spectral majorants are disabled). */
+    const Spectrum sigma_n_ratio = one_spectrum() - control_sigma_t;
+    if (reduce_add(control_sigma_s) == 0.0f) {
+      result.indirect_throughput *= sigma_n_ratio;
+      return;
+    }
+
+#  ifdef __DENOISING_FEATURES__
+    if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
+      vstate.albedo += result.indirect_throughput * control_sigma_s;
+    }
+#  endif
+
+    const float prob_s = volume_control_scatter_probability(
+        control_sigma_t, control_sigma_s, result.indirect_throughput);
+    const float distance_pdf = vstate.transmittance * sigma_mis * prob_s;
+
+    sd->object = octree.entry.object;
+    sd->shader = octree.entry.shader;
+    sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
+
+    if (prob_s > 0.0f) {
+      volume_sample_indirect_scatter_control(octree.kroot,
+                                             distance_pdf,
+                                             prob_s,
+                                             control_sigma_s,
+                                             vstate,
+                                             result,
+                                             sd->lcg_state,
+                                             reservoir);
+    }
+
+    const float prob_n = 1.0f - prob_s;
+    result.indirect_throughput *= safe_divide(sigma_n_ratio, prob_n);
+    vstate.transmittance *= prob_n;
+    return;
   }
 
-  /* Unified single volume_shader_sample() call site for BOTH residual collisions (sigma_c > 0)
-   * and standard null-scattering steps (sigma_c == 0). Keeping a single call site avoids GPU
-   * warp serialization across mixed core/boundary leaves and halves inlined SVM register load. */
+  /* Unified single volume_shader_sample() call site for ALL non-control collisions (scalar and
+   * spectral, residual and standard). Keeping a single call site avoids GPU warp serialization
+   * across mixed core/boundary leaves and halves inlined SVM register load. */
   sd->P = ray->P + ray->D * vstate.t;
   VolumeShaderCoefficients coeff ccl_optional_struct_init;
   const uint lcg_state = sd->lcg_state;
@@ -1857,139 +2081,160 @@ ccl_device void volume_integrate_step_scattering(
     return;
   }
 
-  if (sigma_c > 0.0f) {
-    /* Branch B: Residual collision — track residual (sigma - sigma_c). */
-    const float sigma_r = sigma_max - sigma_c;
+  if (!has_shader) {
+    if (alpha_ctrl == 0.0f && is_scalar) {
+      return;
+    }
+    coeff.sigma_t = zero_spectrum();
+    coeff.sigma_s = zero_spectrum();
+    coeff.emission = zero_spectrum();
+  }
+
+  /* Single shared free-flight weight computation for empty-point null, Branch B, and Standard. */
+  const Spectrum actual_majorant = is_scalar ?
+                                       make_spectrum(
+                                           fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
+                                       max(coeff.sigma_t, sigma_max);
+  float sigma_mis = is_scalar ? sigma_max_s : 1.0f;
+  if (is_scalar) {
+    const float am = reduce_max(actual_majorant);
+    if (am != sigma_max_s) {
+      result.indirect_throughput *= am * expf((sigma_max_s - am) * vstate.dt) / sigma_max_s;
+    }
+  }
+  else {
+    result.indirect_throughput *= volume_spectral_collision_weight(
+        sigma_max,
+        actual_majorant,
+        vstate.step_p_ch,
+        vstate.dt,
+        has_shader && vstate.use_mis,
+        sigma_mis);
+  }
+
+  if (alpha_ctrl == 0.0f && !has_shader) {
+    return;
+  }
+
+  if (alpha_ctrl > 0.0f) {
+    /* Branch B: Residual collision (unified scalar + spectral). */
     const bool terminate = (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE) != 0;
     const Spectrum control_sigma_t = rgb_to_spectrum(make_float3(octree.kroot->control_sigma_t));
     const Spectrum control_sigma_s = terminate ?
                                          zero_spectrum() :
                                          rgb_to_spectrum(
                                              make_float3(octree.kroot->control_sigma_s));
-    const Spectrum sigma_t_c = sigma_c * control_sigma_t;
-    const Spectrum sigma_s_c = sigma_c * control_sigma_s;
-    const Spectrum sigma_n_c = make_spectrum(sigma_c) - sigma_t_c;
 
-    if (!has_shader) {
-      coeff.sigma_t = zero_spectrum();
-      coeff.sigma_s = zero_spectrum();
-      coeff.emission = zero_spectrum();
-    }
+    result.indirect_throughput /= (1.0f - alpha_ctrl);
 
-    float majorant;
-    const Spectrum sigma_n_total = volume_null_event_coefficients(
-        coeff.sigma_t, sigma_max, majorant);
-    const Spectrum sigma_n_r = sigma_n_total - sigma_n_c;
+    const Spectrum sigma_s_c = is_scalar ?
+                                   ((alpha_ctrl * sigma_max_s) * control_sigma_s) :
+                                   ((alpha_ctrl * sigma_max) *
+                                    safe_divide_color(control_sigma_s, control_sigma_t, 0.0f));
+    const Spectrum sigma_n_c = is_scalar ?
+                                   ((alpha_ctrl * sigma_max_s) *
+                                    (one_spectrum() - control_sigma_t)) :
+                                   zero_spectrum();
+    const Spectrum sigma_n_r = (actual_majorant - coeff.sigma_t) - sigma_n_c;
     const Spectrum sigma_s_r = coeff.sigma_s - sigma_s_c;
 
-    if (majorant != sigma_max) {
-      result.indirect_throughput *= expf((sigma_max - majorant) * vstate.dt) / sigma_r;
-    }
-    else {
-      result.indirect_throughput /= sigma_r;
-    }
-
+    const Spectrum sigma_n_r_ratio = safe_divide_color(sigma_n_r, actual_majorant, 0.0f);
     if (reduce_add(fabs(sigma_s_r)) == 0.0f) {
-      result.indirect_throughput *= sigma_n_r;
+      result.indirect_throughput *= sigma_n_r_ratio;
       return;
     }
 
+    const Spectrum sigma_s_r_ratio = safe_divide_color(sigma_s_r, actual_majorant, 0.0f);
+
 #  ifdef __DENOISING_FEATURES__
     if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
-      vstate.albedo += result.indirect_throughput * sigma_s_r;
+      vstate.albedo += result.indirect_throughput * sigma_s_r_ratio;
     }
 #  endif
 
-    const Spectrum abs_sigma_s_r = fabs(sigma_s_r);
-    const Spectrum abs_sigma_n_r = fabs(sigma_n_r);
-    const Spectrum abs_sigma_c = abs_sigma_s_r + abs_sigma_n_r;
-    const Spectrum albedo = safe_divide_color(control_sigma_s, control_sigma_t, 1.0f);
-    const Spectrum channel_pdf = volume_sample_channel_pdf(albedo, result.indirect_throughput);
-    const float prob_s = dot(safe_divide_color(abs_sigma_s_r, abs_sigma_c, 0.0f), channel_pdf);
-
-    const float prob_s_mis = vstate.use_mis ?
-                                 ((vstate.decomp_flags & 2u) ?
-                                      (is_zero(control_sigma_s) ? 0.0f : 1.0f) :
-                                      volume_control_scatter_probability(
-                                          control_sigma_t,
-                                          control_sigma_s,
-                                          result.indirect_throughput)) :
-                                 prob_s;
-    const float distance_pdf = vstate.transmittance * sigma_max * prob_s_mis;
+    float prob_s;
+    float prob_s_mis;
+    if (is_scalar) {
+      const Spectrum abs_s = fabs(sigma_s_r_ratio);
+      const Spectrum abs_n = fabs(sigma_n_r_ratio);
+      const Spectrum albedo = safe_divide_color(control_sigma_s, control_sigma_t, 1.0f);
+      const Spectrum channel_pdf = volume_sample_channel_pdf(albedo, result.indirect_throughput);
+      prob_s = dot(safe_divide_color(abs_s, abs_s + abs_n, 0.0f), channel_pdf);
+      prob_s_mis = vstate.use_mis ? ((vstate.decomp_flags & 2u) ?
+                                         (is_zero(control_sigma_s) ? 0.0f : 1.0f) :
+                                         volume_control_scatter_probability(
+                                             control_sigma_t,
+                                             control_sigma_s,
+                                             result.indirect_throughput)) :
+                                    prob_s;
+    }
+    else {
+      prob_s = volume_scatter_probability_spectral(
+          sigma_s_r_ratio, sigma_n_r_ratio, result.indirect_throughput);
+      prob_s_mis = vstate.use_mis ? (is_zero(control_sigma_s) ? 0.0f : 1.0f) : prob_s;
+    }
+    const float distance_pdf = vstate.transmittance * sigma_mis * prob_s_mis;
 
     if (prob_s > 0.0f) {
       sd->object = octree.entry.object;
       sd->shader = octree.entry.shader;
       sd->runtime_flag |= (SR_SCATTER | SR_EXTINCTION);
-      volume_sample_indirect_scatter_control(
-          octree.kroot, distance_pdf, prob_s, sigma_s_r, vstate, result, lcg_state, reservoir);
+      volume_sample_indirect_scatter_control(octree.kroot,
+                                             distance_pdf,
+                                             prob_s,
+                                             sigma_s_r_ratio,
+                                             vstate,
+                                             result,
+                                             lcg_state,
+                                             reservoir);
     }
 
     const float prob_n = 1.0f - prob_s;
-    result.indirect_throughput *= safe_divide(sigma_n_r, prob_n);
+    result.indirect_throughput *= safe_divide(sigma_n_r_ratio, prob_n);
     vstate.transmittance *= prob_n;
     return;
   }
 
-  if (!has_shader) {
-    return;
-  }
-
-  kernel_assert(sigma_max != 0.0f);
-
-  /* Null scattering coefficients. */
-  float majorant;
-  const Spectrum sigma_n = volume_null_event_coefficients(coeff.sigma_t, sigma_max, majorant);
-  if (majorant != sigma_max) {
-    /* Standard null scattering uses the majorant as the rate parameter for distance sampling, thus
-     * the MC estimator is
-     *   <L> = T(t) / p(t) * (L_e + sigma_s * L_s + sigma_n * L)
-     *       = 1 / majorant * (L_e + sigma_s * L_s + sigma_n * L).
-     * If we use another rate parameter sigma for distance sampling, the equation becomes
-     *   <L> = T(t) / p(t) * (L_e + sigma_s * L_s + sigma_n * L)
-     *       = exp(-majorant * t) / sigma * exp(-sigma * t ) * (L_e + sigma_s * L_s + sigma_n *L),
-     * there is a scaling of majorant / sigma * exp(-(majorant - sigma) * t).
-     * NOTE: this is not really unbiased, because the scaling is only applied when we sample an
-     * event inside the segment, but in practice, if the majorant is reasonable, this doesn't
-     * happen too often and shouldn't affect the result much. */
-    result.indirect_throughput *= expf((sigma_max - majorant) * vstate.dt) / sigma_max;
-  }
-  else {
-    result.indirect_throughput /= majorant;
-  }
+  /* Standard null-scattering step (scalar fast path + Miller 2019 spectral path). */
+  const Spectrum sigma_n = actual_majorant - coeff.sigma_t;
 
   /* Emission. */
   if (sd->runtime_flag & SR_EMISSION) {
-    /* Emission = inv_sigma * (L_e + sigma_n * (inv_sigma * (L_e + sigma_n * ···))). */
-    vstate.emission += result.indirect_throughput * coeff.emission;
+    const Spectrum emission_ratio = safe_divide_color(coeff.emission, actual_majorant, 0.0f);
+    vstate.emission += result.indirect_throughput * emission_ratio;
     if (!result.indirect_scatter) {
-      /* Record emission until scatter position. */
       guiding_record_volume_emission(kg, state, coeff.emission);
     }
   }
 
+  const Spectrum sigma_n_ratio = safe_divide_color(sigma_n, actual_majorant, 0.0f);
   if (reduce_add(coeff.sigma_s) == 0.0f) {
-    /* Absorption only. Deterministically choose null scattering and estimate the transmittance
-     * of the current ray segment. */
-    result.indirect_throughput *= sigma_n;
+    /* Absorption only. Deterministically choose null scattering. */
+    result.indirect_throughput *= sigma_n_ratio;
     return;
   }
 
+  const Spectrum sigma_s_ratio = safe_divide_color(coeff.sigma_s, actual_majorant, 0.0f);
+
 #  ifdef __DENOISING_FEATURES__
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
-    /* Albedo = inv_sigma * (sigma_s + sigma_n * (inv_sigma * (sigma_s + sigma_n * ···))). */
-    vstate.albedo += result.indirect_throughput * coeff.sigma_s;
+    vstate.albedo += result.indirect_throughput * sigma_s_ratio;
   }
 #  endif
 
   /* Indirect scatter. */
-  const float prob_s = volume_scatter_probability(coeff, sigma_n, result.indirect_throughput);
-  volume_sample_indirect_scatter(
-      sigma_max, prob_s, coeff.sigma_s, sd, vstate, result, lcg_state, reservoir);
+  const float prob_s = is_scalar ?
+                           volume_scatter_probability(coeff, sigma_n, result.indirect_throughput) :
+                           volume_scatter_probability_spectral(
+                               sigma_s_ratio, sigma_n_ratio, result.indirect_throughput);
+  if (prob_s > 0.0f) {
+    volume_sample_indirect_scatter(
+        sigma_mis, prob_s, sigma_s_ratio, sd, vstate, result, lcg_state, reservoir);
+  }
 
   /* Null scattering. Accumulate weight and continue. */
   const float prob_n = 1.0f - prob_s;
-  result.indirect_throughput *= safe_divide(sigma_n, prob_n);
+  result.indirect_throughput *= safe_divide(sigma_n_ratio, prob_n);
   vstate.transmittance *= prob_n;
 }
 
@@ -2013,17 +2258,35 @@ ccl_device_inline void volume_equiangular_direct_scatter(
 
     if (vstate.use_mis) {
       /* Compute distance pdf for multiple importance sampling. */
-      float majorant;
-      const Spectrum sigma_n = volume_null_event_coefficients(
-          coeff.sigma_t, vstate.sigma_max, majorant);
-      if ((vstate.sample_dt != FLT_MAX) && (majorant != vstate.sigma_max)) {
-        result.direct_throughput *= expf((vstate.sigma_max - majorant) * vstate.sample_dt);
-      }
-      if (vstate.direct_control_prob_s >= 0.0f) {
-        vstate.distance_pdf *= vstate.direct_control_prob_s;
+      const Spectrum v_sigma_max = vstate.sigma_max;
+      if (volume_majorant_is_scalar(v_sigma_max)) {
+        const float sm = reduce_max(v_sigma_max);
+        float majorant;
+        const Spectrum sigma_n = volume_null_event_coefficients(coeff.sigma_t, sm, majorant);
+        if ((vstate.sample_dt != FLT_MAX) && (majorant != sm)) {
+          result.direct_throughput *= expf((sm - majorant) * vstate.sample_dt);
+        }
+        if (vstate.direct_control_prob_s >= 0.0f) {
+          vstate.distance_pdf *= vstate.direct_control_prob_s;
+        }
+        else {
+          vstate.distance_pdf *= volume_scatter_probability(
+              coeff, sigma_n, result.direct_throughput);
+        }
       }
       else {
-        vstate.distance_pdf *= volume_scatter_probability(coeff, sigma_n, result.direct_throughput);
+        const Spectrum actual_majorant = max(coeff.sigma_t, v_sigma_max);
+        const Spectrum sigma_n = actual_majorant - coeff.sigma_t;
+        if ((vstate.sample_dt != FLT_MAX) && !is_zero(actual_majorant - v_sigma_max)) {
+          result.direct_throughput *= exp((v_sigma_max - actual_majorant) * vstate.sample_dt);
+        }
+        if (vstate.direct_control_prob_s >= 0.0f) {
+          vstate.distance_pdf *= vstate.direct_control_prob_s;
+        }
+        else {
+          vstate.distance_pdf *= volume_scatter_probability_spectral(
+              coeff.sigma_s, sigma_n, result.direct_throughput);
+        }
       }
     }
 
@@ -2118,7 +2381,8 @@ ccl_device_inline void volume_integrate_state_init(KernelGlobals kg,
 
   vstate.distance_pdf = 0.0f;
   vstate.equiangular_pdf = 0.0f;
-  vstate.sigma_max = 0.0f;
+  vstate.sigma_max = zero_spectrum();
+  vstate.step_p_ch = make_spectrum(1.0f / SPECTRUM_CHANNELS);
   vstate.direct_control_prob_s = -1.0f;
   vstate.transmittance = 1.0f;
   vstate.t = tmin;
@@ -2352,7 +2616,8 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
   }
 
   /* Prepare struct for guiding. */
-  vstate.optical_depth = octree.sigma.max * octree.t.length();
+  const Spectrum opt_p_ch = volume_spectral_channel_pdf(result.indirect_throughput);
+  vstate.optical_depth = dot(octree.sigma.max, opt_p_ch) * octree.t.length();
   volume_scatter_probability_heterogeneous(kg, state, render_buffer, vstate);
 
   /* Hoist control medium flags once per ray segment. */
@@ -2370,7 +2635,7 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
   while (volume_integrate_advance(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree, vstate, result))
   {
-    const float sigma_max = octree.sigma.max * vstate.majorant_scale;
+    const Spectrum sigma_max = octree.sigma.max * vstate.majorant_scale;
     volume_integrate_step_scattering(
         kg, state, ray, octree, &rng_state, sigma_max, sd, vstate, result, reservoir);
 

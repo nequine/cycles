@@ -187,7 +187,7 @@ ccl_device void kernel_volume_density_evaluate(KernelGlobals kg,
   const VolumeStack entry = {sd.object, shader};
 
   const float3 voxel_size = make_float3(__int_as_float(in.prim), in.u, in.v);
-  Extrema<float> extrema = {FLT_MAX, -FLT_MAX};
+  Extrema<float3> extrema = {make_float3(FLT_MAX), make_float3(-FLT_MAX)};
   /* For heterogeneous volume, we take 16 samples per grid;
    * for homogeneous volume, only 1 sample is needed. */
   const int num_samples = volume_is_homogeneous(kg, entry) ? 1 : 16;
@@ -223,16 +223,22 @@ ccl_device void kernel_volume_density_evaluate(KernelGlobals kg,
       *cache_miss = true;
     }
 
-    const float sigma = reduce_max(sd.closure_transparent_extinction);
-    const float emission = reduce_max(sd.closure_emission_background);
+    const float3 sigma = spectrum_to_rgb(sd.closure_transparent_extinction);
+    const float3 emission = spectrum_to_rgb(sd.closure_emission_background);
 
-    extrema = merge(extrema, fmaxf(sigma, emission));
+    extrema = merge(extrema, max(sigma, emission));
   }
 
-  /* Write output. */
+  /* Write output (per-channel min and max, 6 floats per voxel). */
   const float scale = object_volume_density(kg, sd.object);
-  output[offset * 2 + 0] = extrema.min / scale;
-  output[offset * 2 + 1] = extrema.max / scale;
+  const float3 smin = extrema.min / scale;
+  const float3 smax = extrema.max / scale;
+  output[offset * 6 + 0] = smin.x;
+  output[offset * 6 + 1] = smin.y;
+  output[offset * 6 + 2] = smin.z;
+  output[offset * 6 + 3] = smax.x;
+  output[offset * 6 + 4] = smax.y;
+  output[offset * 6 + 5] = smax.z;
 #endif
 }
 

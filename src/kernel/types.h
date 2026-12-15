@@ -1715,10 +1715,9 @@ struct KernelOctreeNode {
    * node are stored in contiguous memory. */
   int first_child;
 
-  /* Minimal and maximal volume density inside the node. */
-  /* TODO(weizhen): we can make sigma Spectral for better accuracy. Since only root and leaf nodes
-   * need sigma, we can introduce `KernelOctreeInnerNode` to reduce the size of the struct. */
-  Extrema<float> sigma;
+  /* Per-channel minimal and maximal volume extinction/emission inside the node (32B total). */
+  packed_float3 sigma_min;
+  packed_float3 sigma_max;
 };
 
 struct KernelLightTreeEmitter {
