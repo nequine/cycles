@@ -958,6 +958,119 @@ static void run_test_adrrs_backpressure_and_weight_window_unbiasedness()
   }
 }
 
+static void run_test_adrrs_lobe_aware_continuity_and_mixed_unbiasedness()
+{
+  /* 1. Continuous GGX alpha validity ramp (0 below roughness 0.20, 1 above 0.50, monotonic). */
+  TEST_EXPECT_NEAR(adrrs_alpha_cache_validity(0.0f), 0.0f, 1.0e-6f);
+  TEST_EXPECT_NEAR(adrrs_alpha_cache_validity(0.000625f), 0.0f, 1.0e-6f); /* r=0.025 chrome */
+  TEST_EXPECT_NEAR(adrrs_alpha_cache_validity(0.0064f), 0.0f, 1.0e-6f);   /* r=0.08 floor */
+  TEST_EXPECT_NEAR(adrrs_alpha_cache_validity(0.04f), 0.0f, 1.0e-6f);     /* r=0.20 */
+  const float mid_v = adrrs_alpha_cache_validity(0.1225f);                /* r=0.35 */
+  TEST_EXPECT_TRUE(mid_v > 0.35f && mid_v < 0.45f);
+  TEST_EXPECT_NEAR(adrrs_alpha_cache_validity(0.25f), 1.0f, 1.0e-6f); /* r=0.50 */
+  TEST_EXPECT_NEAR(adrrs_alpha_cache_validity(1.0f), 1.0f, 1.0e-6f);  /* diffuse */
+
+  /* 2. Continuous cell confidence ramp (0 untrained / <=4 samples, 1 at >=32 samples). */
+  TEST_EXPECT_NEAR(adrrs_cell_confidence(false, 100.0f), 0.0f, 1.0e-6f);
+  TEST_EXPECT_NEAR(adrrs_cell_confidence(true, 4.0f), 0.0f, 1.0e-6f);
+  TEST_EXPECT_NEAR(adrrs_cell_confidence(true, 18.0f), 0.5f, 1.0e-6f);
+  TEST_EXPECT_NEAR(adrrs_cell_confidence(true, 32.0f), 1.0f, 1.0e-6f);
+
+  /* 3. Indirect clamping survival floor prevents 6.67x over-amplification of high-tp rays. */
+  TEST_EXPECT_NEAR(adrrs_min_survival_floor(0.95f, false), ADRRS_RR_MIN_SURVIVAL, 1.0e-6f);
+  TEST_EXPECT_NEAR(adrrs_min_survival_floor(0.95f, true), ADRRS_RR_CLAMPED_MIN_SURVIVAL_CAP, 1.0e-6f);
+  TEST_EXPECT_NEAR(adrrs_min_survival_floor(0.20f, true), ADRRS_RR_MIN_SURVIVAL, 1.0e-6f);
+
+  /* 4. Closure analysis across pure diffuse, mixed 95%-diffuse + 5%-clearcoat, chrome, glass,
+   *    and backfacing surfaces. */
+  {
+    ShaderData sd = {};
+    sd.runtime_flag = 0;
+    sd.num_closure = 1;
+    sd.closure[0].type = CLOSURE_BSDF_DIFFUSE_ID;
+    sd.closure[0].weight = make_spectrum(0.5f);
+    sd.closure[0].sample_weight = 0.5f;
+    const ADRRSSurfaceInfo diff = adrrs_analyze_surface_closures(&sd);
+    TEST_EXPECT_NEAR(diff.rough_weight_frac, 1.0f, 1.0e-5f);
+    TEST_EXPECT_TRUE(!diff.has_sharp_or_trans);
+
+    /* Mixed 95% dark diffuse + 5% mirror clearcoat: still flags has_sharp_or_trans so RR is
+     * deferred until post-BSDF (protecting the 5% clearcoat lobe from 6.67x fireflies). */
+    sd.num_closure = 2;
+    sd.closure[0].type = CLOSURE_BSDF_DIFFUSE_ID;
+    sd.closure[0].weight = make_spectrum(0.10f);
+    sd.closure[0].sample_weight = 0.95f;
+    MicrofacetBsdf *coat = (MicrofacetBsdf *)&sd.closure[1];
+    coat->type = CLOSURE_BSDF_MICROFACET_GGX_ID;
+    coat->weight = make_spectrum(0.05f);
+    coat->sample_weight = 0.05f;
+    coat->alpha_x = 0.0004f; /* roughness = 0.02 */
+    coat->alpha_y = 0.0004f;
+    const ADRRSSurfaceInfo mixed = adrrs_analyze_surface_closures(&sd);
+    TEST_EXPECT_NEAR(mixed.rough_weight_frac, 0.95f, 1.0e-4f);
+    TEST_EXPECT_TRUE(mixed.has_sharp_or_trans);
+
+    /* Pure glass transmission or backfacing exit: rough_weight_frac == 0. */
+    sd.num_closure = 1;
+    MicrofacetBsdf *glass = (MicrofacetBsdf *)&sd.closure[0];
+    glass->type = CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID;
+    glass->weight = make_spectrum(0.96f);
+    glass->sample_weight = 0.96f;
+    glass->alpha_x = 0.0009f;
+    glass->alpha_y = 0.0009f;
+    const ADRRSSurfaceInfo glass_info = adrrs_analyze_surface_closures(&sd);
+    TEST_EXPECT_NEAR(glass_info.rough_weight_frac, 0.0f, 1.0e-5f);
+    TEST_EXPECT_TRUE(glass_info.has_sharp_or_trans);
+
+    sd.closure[0].type = CLOSURE_BSDF_DIFFUSE_ID;
+    sd.runtime_flag = SR_BACKFACING;
+    const ADRRSSurfaceInfo back_info = adrrs_analyze_surface_closures(&sd);
+    TEST_EXPECT_NEAR(back_info.rough_weight_frac, 0.0f, 1.0e-5f);
+    TEST_EXPECT_TRUE(back_info.has_sharp_or_trans);
+  }
+
+  /* 5. Mixed-lobe post-BSDF RR unbiasedness & variance protection vs naive pre-NEE RR:
+   *    95% dark diffuse (L=0.05) + 5% bright clearcoat highlight (L=80.0), p_tp=0.95, p_adj=0.15.
+   *    Exact E = 0.95*0.05 + 0.05*80.0 = 4.0475. Post-BSDF lobe-aware RR must be strictly
+   *    unbiased AND achieve >5x lower variance than naive pre-NEE RR on the bright coat! */
+  {
+    constexpr int kN = 100000;
+    const double exact_E = 0.95 * 0.05 + 0.05 * 80.0;
+    const float p_tp = 0.95f;
+    const float p_adj = 0.15f;
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    double sum_lobe = 0.0, sq_lobe = 0.0;
+    double sum_naive = 0.0, sq_naive = 0.0;
+    for (int i = 0; i < kN; ++i) {
+      const bool picked_coat = (u01(rng) < 0.05f);
+      const double rad = picked_coat ? 80.0 : 0.05;
+      const float u_rr = u01(rng);
+
+      /* Lobe-aware post-BSDF RR: coat uses p_tp (lobe_rough=0), diffuse uses p_adj (lobe_rough=1). */
+      const float p_lobe = adrrs_blend_survival_prob(p_tp, p_adj, picked_coat ? 0.0f : 1.0f);
+      const double v_lobe = (u_rr < p_lobe) ? (rad / (double)p_lobe) : 0.0;
+      sum_lobe += v_lobe;
+      sq_lobe += v_lobe * v_lobe;
+
+      /* Naive pre-NEE RR: kills both lobes with p_adj=0.15. */
+      const double v_naive = (u_rr < p_adj) ? (rad / (double)p_adj) : 0.0;
+      sum_naive += v_naive;
+      sq_naive += v_naive * v_naive;
+    }
+
+    const double mean_lobe = sum_lobe / kN;
+    const double var_lobe = std::max(0.0, sq_lobe / kN - mean_lobe * mean_lobe);
+    const double se_lobe = std::sqrt(var_lobe / kN);
+    const double mean_naive = sum_naive / kN;
+    const double var_naive = std::max(0.0, sq_naive / kN - mean_naive * mean_naive);
+
+    TEST_EXPECT_TRUE(std::fabs(mean_lobe - exact_E) < 3.5 * se_lobe + 1.0e-3);
+    TEST_EXPECT_TRUE(var_naive > 5.0 * var_lobe);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -998,6 +1111,11 @@ TEST(IntegratorGuidingStandalone, ADRRSBackpressureAndWeightWindowUnbiasedness)
 {
   run_test_adrrs_backpressure_and_weight_window_unbiasedness();
 }
+
+TEST(IntegratorGuidingStandalone, ADRRSLobeAwareContinuityAndMixedUnbiasedness)
+{
+  run_test_adrrs_lobe_aware_continuity_and_mixed_unbiasedness();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -1013,6 +1131,7 @@ int main()
   ccl::run_test_light_tree_vis_sample_pdf_symmetry();
   ccl::run_test_adrrs_gpu_pool_saturation_and_rollback();
   ccl::run_test_adrrs_backpressure_and_weight_window_unbiasedness();
+  ccl::run_test_adrrs_lobe_aware_continuity_and_mixed_unbiasedness();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

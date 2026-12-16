@@ -729,8 +729,12 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     IntegratorState state,
     ccl_private ShaderData *sd,
     const ccl_private RNGState *rng_state,
-    const ccl_private GuidingSurfaceDist *guiding_dist = nullptr)
+    const ccl_private GuidingSurfaceDist *guiding_dist = nullptr,
+    ccl_private float *out_sampled_alpha = nullptr)
 {
+  if (out_sampled_alpha != nullptr) {
+    *out_sampled_alpha = 0.0f;
+  }
   /* Sample BSDF or BSSRDF. */
   if (!(sd->runtime_flag & (SR_BSDF | SR_BSSRDF))) {
     return LABEL_NONE;
@@ -870,6 +874,10 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
                                 bsdf_eta,
                                 label,
                                 sd->ray_length);
+
+  if (out_sampled_alpha != nullptr) {
+    *out_sampled_alpha = sqrtf(fmaxf(bsdf_sampled_roughness.x * bsdf_sampled_roughness.y, 0.0f));
+  }
 
   return label;
 }
@@ -1221,8 +1229,14 @@ ccl_device int integrate_surface(KernelGlobals kg,
       }
 #  endif
 
-      const int branch_label = integrate_surface_bsdf_bssrdf_bounce(
-          kg, target_state, &sd, &branch_rng, guiding_dist_ptr);
+      float sampled_alpha = 0.0f;
+      int branch_label = integrate_surface_bsdf_bssrdf_bounce(
+          kg, target_state, &sd, &branch_rng, guiding_dist_ptr, &sampled_alpha);
+
+      if (split_i == 0 && adrrs.defer_rr_post_bsdf) {
+        branch_label = adrrs_apply_post_bsdf_rr(
+            kg, state, &sd, &rng_state, &adrrs, branch_label, sampled_alpha);
+      }
 
       if (split_i > 0) {
         /* Only split_i == 0 splats radiance back into this vertex's GuidingWriteStats so

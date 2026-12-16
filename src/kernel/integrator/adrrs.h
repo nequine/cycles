@@ -35,13 +35,29 @@ CCL_NAMESPACE_BEGIN
 #define ADRRS_WW_LOW 0.25f
 #define ADRRS_WW_HIGH 1.80f
 #define ADRRS_RR_MIN_SURVIVAL 0.15f
+#define ADRRS_RR_CLAMPED_MIN_SURVIVAL_CAP 0.35f
 #define ADRRS_MIN_REF_ENERGY 1.0e-3f
+#define ADRRS_MIN_REF_SAMPLES 8.0f
 #define ADRRS_MIN_SPLIT_SAMPLES 16.0f
+#define ADRRS_CONF_SAMPLES_MIN 4.0f
+#define ADRRS_CONF_SAMPLES_FULL 32.0f
+#define ADRRS_ALPHA_SHARP 0.04f /* GGX alpha (roughness ~ 0.20): below this, cache validity = 0 */
+#define ADRRS_ALPHA_ROUGH 0.25f /* GGX alpha (roughness ~ 0.50): above this, cache validity = 1 */
 #define ADRRS_MAX_SPLIT_FACTOR 4
 
 struct ADRRSDecision {
-  int num_splits;      /* 0 = RR terminated; 1 = normal; 2..8 = split */
-  float rr_inv_weight; /* 1 / p_surv on RR survival, else 1.0f */
+  int num_splits;      /* 0 = RR terminated; 1 = normal; 2..4 = split */
+  float rr_inv_weight; /* 1 / p_surv on pre-NEE RR survival, else 1.0f */
+  bool defer_rr_post_bsdf;
+  float post_bsdf_p_tp;
+  float post_bsdf_p_adj;
+  float post_bsdf_cell_conf;
+};
+
+struct ADRRSSurfaceInfo {
+  float albedo;
+  float rough_weight_frac;
+  bool has_sharp_or_trans;
 };
 
 /* Independent 32-bit RNG decorrelation for split branch k >= 1.
@@ -101,17 +117,110 @@ ccl_device_inline int adrrs_alloc_from_path_pool_atomic(ccl_global int *next_ptr
   return requested;
 }
 
+/* Continuous cache validity in [0, 1] for a microfacet GGX alpha = sqrt(alpha_x * alpha_y).
+ * Below ADRRS_ALPHA_SHARP (roughness ~ 0.20), the narrow specular lobe probes a tiny solid angle
+ * whose radiance can exceed the hemispherical irradiance cache by orders of magnitude -> 0.
+ * Above ADRRS_ALPHA_ROUGH (roughness ~ 0.50), the broad lobe integrates the hemisphere -> 1. */
+ccl_device_forceinline float adrrs_alpha_cache_validity(const float alpha)
+{
+  return saturatef((alpha - ADRRS_ALPHA_SHARP) / (ADRRS_ALPHA_ROUGH - ADRRS_ALPHA_SHARP));
+}
+
+/* Continuous confidence ramp in [0, 1] as a cell accumulates samples (avoids hard jump at
+ * GUIDING_CELL_FLAG_TRAINED when sample count is still noisy). */
+ccl_device_forceinline float adrrs_cell_confidence(const bool cell_trained,
+                                                   const float cell_samples)
+{
+  if (!cell_trained) {
+    return 0.0f;
+  }
+  return saturatef((cell_samples - ADRRS_CONF_SAMPLES_MIN) /
+                   (ADRRS_CONF_SAMPLES_FULL - ADRRS_CONF_SAMPLES_MIN));
+}
+
+/* Minimum survival floor that respects indirect sample clamping: when indirect clamping is active,
+ * overly aggressive RR (e.g. p_surv = 0.15 -> 6.67x boost) pushes surviving high-throughput rays
+ * into the clamp ceiling and causes energy loss. Bounding min_surv smoothly by p_tp prevents
+ * high-throughput rays from over-amplifying into the clamp while dark low-throughput paths still
+ * terminate down to ADRRS_RR_MIN_SURVIVAL. */
+ccl_device_forceinline float adrrs_min_survival_floor(const float p_tp, const bool has_indirect_clamp)
+{
+  if (!has_indirect_clamp) {
+    return ADRRS_RR_MIN_SURVIVAL;
+  }
+  return fmaxf(ADRRS_RR_MIN_SURVIVAL, fminf(p_tp * 0.5f, ADRRS_RR_CLAMPED_MIN_SURVIVAL_CAP));
+}
+
+/* Blend standard throughput RR (p_tp) and adjoint irradiance RR (p_adj) by continuous effective
+ * confidence eff_conf = cell_conf * lobe_rough in [0, 1]. */
+ccl_device_forceinline float adrrs_blend_survival_prob(const float p_tp,
+                                                       const float p_adj,
+                                                       const float eff_conf)
+{
+  return clamp(mix(p_tp, p_adj, saturatef(eff_conf)), 0.0f, 1.0f);
+}
+
+/* Analyze surface closures for albedo, continuous rough-cache weight fraction, and presence of
+ * any sharp specular / clearcoat / transmissive / BSSRDF / backfacing lobe. */
+ccl_device_forceinline ADRRSSurfaceInfo adrrs_analyze_surface_closures(
+    const ccl_private ShaderData *sd)
+{
+  ADRRSSurfaceInfo info = {0.0f, 0.0f, false};
+  float albedo_sum = 0.0f;
+  float total_sw = 0.0f;
+  float rough_sw = 0.0f;
+  const bool backfacing = (sd->runtime_flag & SR_BACKFACING) != 0;
+
+  for (int i = 0; i < sd->num_closure; ++i) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (!CLOSURE_IS_BSDF_OR_BSSRDF(sc->type) || CLOSURE_IS_BSDF_TRANSPARENT(sc->type) ||
+        CLOSURE_IS_RAY_PORTAL(sc->type))
+    {
+      continue;
+    }
+    const float sw = sc->sample_weight;
+    if (CLOSURE_IS_BSSRDF(sc->type)) {
+      total_sw += sw;
+      if (sw > 1.0e-6f) {
+        info.has_sharp_or_trans = true;
+      }
+      continue;
+    }
+
+    albedo_sum += fabsf(average(sc->weight));
+    total_sw += sw;
+
+    const bool is_trans = backfacing || CLOSURE_IS_BSDF_TRANSMISSION(sc->type) ||
+                          CLOSURE_IS_GLASS(sc->type);
+    float validity = 0.0f;
+    if (!is_trans) {
+      if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
+        validity = 1.0f;
+      }
+      else {
+        const float r2 = bsdf_get_specular_roughness_squared(sc);
+        const float alpha = sqrtf(fmaxf(r2, 0.0f));
+        validity = adrrs_alpha_cache_validity(alpha);
+      }
+    }
+    rough_sw += sw * validity;
+    if (validity < 0.99f && sw > 1.0e-6f) {
+      info.has_sharp_or_trans = true;
+    }
+  }
+
+  info.albedo = clamp(albedo_sum, 0.0f, 1.0f);
+  info.rough_weight_frac = (total_sw > 1.0e-8f) ? saturatef(rough_sw / total_sw) : 0.0f;
+  if (backfacing) {
+    info.has_sharp_or_trans = true;
+  }
+  return info;
+}
+
 /* Estimate scalar BSDF reflectance albedo in [0, 1] for non-transparent closures. */
 ccl_device_forceinline float adrrs_surface_albedo_estimate(const ccl_private ShaderData *sd)
 {
-  float albedo_sum = 0.0f;
-  for (int i = 0; i < sd->num_closure; ++i) {
-    const ccl_private ShaderClosure *sc = &sd->closure[i];
-    if (CLOSURE_IS_BSDF(sc->type) && !CLOSURE_IS_BSDF_TRANSPARENT(sc->type)) {
-      albedo_sum += fabsf(average(sc->weight));
-    }
-  }
-  return clamp(albedo_sum, 0.0f, 1.0f);
+  return adrrs_analyze_surface_closures(sd).albedo;
 }
 
 /* Pure weight-window evaluator (also callable directly from standalone unit tests). */
@@ -121,7 +230,7 @@ ccl_device_forceinline ADRRSDecision adrrs_decide_from_ratio(const float ratio,
                                                              const bool allow_split,
                                                              const float rand_u)
 {
-  ADRRSDecision out = {1, 1.0f};
+  ADRRSDecision out = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
   if (bounce <= 0) {
     return out;
   }
@@ -156,16 +265,17 @@ ccl_device_forceinline ADRRSDecision adrrs_decide_from_ratio(const float ratio,
   return out;
 }
 
-/* Stage 1 (Pre-NEE): Lock adrrs_ref_energy on first trained non-delta hit and evaluate Adjoint
- * Russian Roulette BEFORE vMF product guiding and NEE shadow rays so low-contribution paths
- * terminate cheaply. Also computes desired continuation split count for Stage 2 (Post-NEE). */
+/* Stage 1 (Pre-NEE): Lock adrrs_ref_energy on the first confident rough/diffuse hit along the
+ * path, evaluate pre-NEE Adjoint RR on purely rough/cache-safe vertices, defer lobe-aware RR to
+ * post-BSDF whenever sharp/clearcoat/transmissive lobes are present, and compute desired split
+ * count for Stage 2. */
 ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
     KernelGlobals kg,
     IntegratorState state,
     const ccl_private ShaderData *sd,
     const ccl_private RNGState *rng_state)
 {
-  ADRRSDecision out = {1, 1.0f};
+  ADRRSDecision out = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
 #if defined(__KERNEL_GUIDING__)
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
       !kernel_data.integrator.use_guiding)
@@ -178,11 +288,24 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
     return out;
   }
 
+#  ifdef __VOLUME__
+  /* Mirror path_state_continuation_probability(): when inside a volume or world atmosphere,
+   * intersect_closest already ran standard throughput RR — never double-RR. */
+  const bool in_volume = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) ?
+                             (INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, shader) !=
+                              SHADER_NONE) :
+                             false;
+  if (in_volume) {
+    return out;
+  }
+#  endif
+
   const int bounce = INTEGRATOR_STATE(state, path, bounce);
   const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
   const float avg_tp = average(fabs(throughput));
   const bool has_non_delta_bsdf = (sd->runtime_flag & SR_BSDF_HAS_EVAL) != 0;
-  const float albedo = has_non_delta_bsdf ? adrrs_surface_albedo_estimate(sd) : 0.0f;
+  const ADRRSSurfaceInfo surf = has_non_delta_bsdf ? adrrs_analyze_surface_closures(sd) :
+                                                     ADRRSSurfaceInfo{0.0f, 0.0f, true};
 
   float ref_E = INTEGRATOR_STATE(state, guiding, adrrs_ref_energy);
   const uint32_t handle = INTEGRATOR_STATE(state, guiding, current_cell_idx);
@@ -204,10 +327,14 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
     }
   }
 
-  /* Lock reference energy on the first non-delta trained surface hit along the path. */
+  /* Defer locking reference energy past sharp specular/glass primary hits until the first
+   * confident rough/diffuse hit along the path (so camera rays through windows/mirrors anchor
+   * ref_E to the actual diffuse scene behind them). */
   if (ref_E <= 0.0f) {
-    if (cell_trained && has_non_delta_bsdf && albedo > 1.0e-4f) {
-      const float C_est = avg_tp * fmaxf(albedo, 0.10f) * cell_irr;
+    if (cell_trained && cell_samples >= ADRRS_MIN_REF_SAMPLES && has_non_delta_bsdf &&
+        surf.albedo > 1.0e-4f && surf.rough_weight_frac >= 0.5f)
+    {
+      const float C_est = avg_tp * fmaxf(surf.albedo, 0.10f) * cell_irr;
       INTEGRATOR_STATE_WRITE(state, guiding, adrrs_ref_energy) = fmaxf(C_est,
                                                                        ADRRS_MIN_REF_ENERGY);
     }
@@ -219,45 +346,85 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
     return out;
   }
 
-  /* If current hit landed on an untrained/invalid cell or pure delta surface while ADRRS
-   * deferred intersect_closest RR, fall back cleanly to standard Cycles throughput RR. */
+  const float unguided_scale = INTEGRATOR_STATE(state, path, unguided_throughput);
+  const float p_tp = min(sqrtf(reduce_max(fabs(throughput * unguided_scale))), 1.0f);
+  const float cell_conf = adrrs_cell_confidence(cell_trained, cell_samples);
+  const bool do_rr_bounce = (bounce > kernel_data.integrator.min_bounce);
+
+  /* Untrained cell or pure delta surface while ADRRS deferred intersect_closest RR:
+   * fall back cleanly to standard Cycles throughput RR. */
   if (!cell_trained || !has_non_delta_bsdf) {
-    if (bounce > kernel_data.integrator.min_bounce) {
-      const float unguided_scale = INTEGRATOR_STATE(state, path, unguided_throughput);
-      const float p_surv = min(sqrtf(reduce_max(fabs(throughput * unguided_scale))), 1.0f);
-      if (p_surv < 1.0f) {
-        const float u_rr = path_state_rng_1D(kg, rng_state, PRNG_SURFACE_ADRRS);
-        if (p_surv <= 0.0f || u_rr >= p_surv) {
-          out.num_splits = 0;
-          out.rr_inv_weight = 0.0f;
-        }
-        else {
-          out.num_splits = 1;
-          out.rr_inv_weight = 1.0f / p_surv;
-        }
+    if (do_rr_bounce && p_tp < 1.0f) {
+      const float u_rr = path_state_rng_1D(kg, rng_state, PRNG_SURFACE_ADRRS);
+      if (p_tp <= 0.0f || u_rr >= p_tp) {
+        out.num_splits = 0;
+        out.rr_inv_weight = 0.0f;
+      }
+      else {
+        out.num_splits = 1;
+        out.rr_inv_weight = 1.0f / p_tp;
       }
     }
     return out;
   }
 
-  const float C_est = avg_tp * fmaxf(albedo, 0.10f) * cell_irr;
+  const float C_est = avg_tp * fmaxf(surf.albedo, 0.10f) * cell_irr;
   const float ratio = C_est / ref_E;
 
-  /* Only split in cells with active directional contrast (never in uniform/KL-gated cells)
-   * and at bounces 1..2 (up to 4x at bounce 1, 2x at bounce 2). */
+  const bool has_indirect_clamp = (kernel_data.integrator.sample_clamp_indirect < FLT_MAX);
+  const float min_surv = adrrs_min_survival_floor(p_tp, has_indirect_clamp);
+  const float p_adj = (ratio < ADRRS_WW_LOW) ?
+                          clamp(sqrtf(fmaxf(ratio / ADRRS_WW_CENTER, 0.0f)), min_surv, 1.0f) :
+                          1.0f;
+
+  /* Only split on predominantly rough cells with active directional contrast (never in
+   * uniform/KL-gated cells or pure chrome/glass) at bounces 1..2. */
   const bool allow_split =
       !cell_gated_off && !kernel_data.integrator.has_shadow_catcher &&
       !(sd->runtime_flag & (SR_BSSRDF | SR_RAY_PORTAL | SR_TRANSPARENT)) &&
       !(path_flag & (PATH_RAY_TERMINATE_AFTER_TRANSPARENT | PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) &&
-      (bounce <= 2) && (bounce + 1 < kernel_data.integrator.max_bounce) &&
+      (surf.rough_weight_frac >= 0.5f) && (bounce <= 2) &&
+      (bounce + 1 < kernel_data.integrator.max_bounce) &&
       (cell_samples >= ADRRS_MIN_SPLIT_SAMPLES);
 
-  const float u_rr = (ratio < ADRRS_WW_LOW) ?
-                         path_state_rng_1D(kg, rng_state, PRNG_SURFACE_ADRRS) :
-                         0.0f;
+  if (allow_split && ratio > ADRRS_WW_HIGH) {
+    const int depth_cap = (bounce == 1) ? ADRRS_MAX_SPLIT_FACTOR : 2;
+    const int desired = (int)floorf(ratio / ADRRS_WW_CENTER + 0.5f);
+    out.num_splits = clamp(desired, 2, depth_cap);
+    out.rr_inv_weight = 1.0f;
+    return out;
+  }
 
-  return adrrs_decide_from_ratio(
-      ratio, bounce, kernel_data.integrator.min_bounce, allow_split, u_rr);
+  if (!do_rr_bounce) {
+    return out;
+  }
+
+  /* Mixed-lobe or sharp/transmissive vertex: defer RR until after BSDF sampling so we know
+   * which exact lobe was chosen (clearcoat/specular/transmission stays on standard throughput RR,
+   * while diffuse/rough branches get full continuous Adjoint RR). */
+  if (surf.has_sharp_or_trans) {
+    out.defer_rr_post_bsdf = true;
+    out.post_bsdf_p_tp = p_tp;
+    out.post_bsdf_p_adj = p_adj;
+    out.post_bsdf_cell_conf = cell_conf;
+    return out;
+  }
+
+  /* Purely rough/diffuse cache-safe vertex: evaluate continuous pre-NEE RR before guiding/NEE. */
+  const float p_surv = adrrs_blend_survival_prob(p_tp, p_adj, cell_conf);
+  if (p_surv < 1.0f) {
+    const float u_rr = path_state_rng_1D(kg, rng_state, PRNG_SURFACE_ADRRS);
+    if (p_surv <= 0.0f || u_rr >= p_surv) {
+      out.num_splits = 0;
+      out.rr_inv_weight = 0.0f;
+    }
+    else {
+      out.num_splits = 1;
+      out.rr_inv_weight = 1.0f / p_surv;
+    }
+  }
+
+  return out;
 #else
   (void)kg;
   (void)state;
@@ -265,6 +432,58 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
   (void)rng_state;
   return out;
 #endif
+}
+
+/* Stage 2b (Post-BSDF RR for mixed/sharp/transmissive vertices): given the exact sampled lobe
+ * label and microfacet alpha, compute continuous survival probability and Russian-roulette the
+ * indirect continuation branch (leaving NEE untouched and strictly unbiased). */
+ccl_device_inline int adrrs_apply_post_bsdf_rr(KernelGlobals kg,
+                                               IntegratorState state,
+                                               const ccl_private ShaderData *sd,
+                                               const ccl_private RNGState *rng_state,
+                                               const ccl_private ADRRSDecision *adrrs,
+                                               const int branch_label,
+                                               const float sampled_alpha)
+{
+#if defined(__KERNEL_GUIDING__)
+  if (!adrrs->defer_rr_post_bsdf || branch_label == LABEL_NONE ||
+      (branch_label & (LABEL_TRANSPARENT | LABEL_SUBSURFACE_SCATTER)))
+  {
+    return branch_label;
+  }
+
+  float lobe_rough = 0.0f;
+  if (!(branch_label & (LABEL_TRANSMIT | LABEL_SINGULAR)) &&
+      !(sd->runtime_flag & SR_BACKFACING))
+  {
+    if (branch_label & LABEL_DIFFUSE) {
+      lobe_rough = 1.0f;
+    }
+    else {
+      lobe_rough = adrrs_alpha_cache_validity(sampled_alpha);
+    }
+  }
+
+  const float p_surv = adrrs_blend_survival_prob(
+      adrrs->post_bsdf_p_tp, adrrs->post_bsdf_p_adj, adrrs->post_bsdf_cell_conf * lobe_rough);
+  if (p_surv < 1.0f) {
+    const float u_rr = path_state_rng_1D(kg, rng_state, PRNG_SURFACE_ADRRS);
+    if (p_surv <= 0.0f || u_rr >= p_surv) {
+      return LABEL_NONE;
+    }
+    const float inv_p = 1.0f / p_surv;
+    INTEGRATOR_STATE_WRITE(state, path, throughput) *= inv_p;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) *= inv_p;
+  }
+#else
+  (void)kg;
+  (void)state;
+  (void)sd;
+  (void)rng_state;
+  (void)adrrs;
+  (void)sampled_alpha;
+#endif
+  return branch_label;
 }
 
 #ifndef __KERNEL_GPU__
