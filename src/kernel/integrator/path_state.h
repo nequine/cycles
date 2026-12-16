@@ -75,6 +75,7 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, guiding, prev_wi_oct) = 0u;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, adrrs_ref_energy) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
     INTEGRATOR_STATE_WRITE(state, guiding, sample_surface_guiding_rand) = 0.5f;
     INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = 0.0f;
@@ -308,6 +309,18 @@ ccl_device_inline float path_state_continuation_probability(KernelGlobals kg,
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       kernel_data.integrator.use_guiding)
   {
+    /* When ADRRS has locked a reference indirect energy for this path, defer non-transparent,
+     * non-volume surface Russian Roulette to shade_surface so newly split high-importance
+     * branches are evaluated against adjoint irradiance rather than blind throughput RR. */
+    const bool in_volume = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) ?
+                               (INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, shader) !=
+                                SHADER_NONE) :
+                               false;
+    if (!in_volume && !(path_flag & (PATH_RAY_TRANSPARENT | PATH_RAY_SHADOW_CATCHER_PASS)) &&
+        INTEGRATOR_STATE(state, guiding, adrrs_ref_energy) > 0.0f)
+    {
+      return (reduce_max(fabs(throughput)) > 1.0e-7f) ? 1.0f : 0.0f;
+    }
     throughput *= INTEGRATOR_STATE(state, path, unguided_throughput);
   }
 #endif

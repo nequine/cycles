@@ -111,6 +111,8 @@ class PathTraceWorkGPU : public PathTraceWork {
   void enqueue_adaptive_sampling_filter_y();
 
   bool has_shadow_catcher() const;
+  bool has_adrrs_splitting() const;
+  bool can_split_main_paths() const;
 
   /* Count how many currently scheduled paths can still split. */
   int shadow_catcher_count_possible_splits();

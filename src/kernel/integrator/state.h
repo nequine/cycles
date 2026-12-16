@@ -66,6 +66,75 @@ struct IntegratorShadowStateCPU {
 #undef KERNEL_STRUCT_END_ARRAY
 };
 
+#ifndef __KERNEL_GPU__
+#  define ADRRS_CPU_SPLIT_STACK_SIZE 16
+
+/* Compact L1-resident DFS stack entry for CPU ADRRS path splitting. */
+struct IntegratorSplitBranchCPU {
+  /* Path state */
+  uint32_t render_pixel_index;
+  uint32_t sample;
+  uint16_t bounce;
+  uint16_t transparent_bounce;
+  uint16_t diffuse_bounce;
+  uint16_t glossy_bounce;
+  uint16_t transmission_bounce;
+  uint16_t volume_bounce;
+  uint16_t volume_bounds_bounce;
+  uint16_t portal_bounce;
+  uint16_t queued_kernel;
+  uint32_t rng_pixel;
+  uint16_t rng_offset;
+  uint8_t visibility;
+  uint32_t flag;
+  uint8_t mnee;
+  float optical_depth;
+  float mis_ray_pdf;
+  int mis_ray_object;
+  packed_float3 mis_origin_n;
+  float min_ray_pdf;
+  float continuation_probability;
+  PackedSpectrum throughput;
+  float unguided_throughput;
+  PackedSpectrum pass_diffuse_weight;
+  PackedSpectrum pass_glossy_weight;
+  PackedSpectrum denoising_feature_throughput;
+
+  /* Ray state */
+  packed_float3 ray_P;
+  packed_float3 ray_D;
+  float ray_tmin;
+  float ray_tmax;
+  float ray_dP;
+  float ray_dD;
+  float ray_time;
+  float ray_previous_dt;
+
+  /* Last intersection for self-intersection skipping & light intersection */
+  int isect_prim;
+  int isect_object;
+  int isect_instance;
+  int isect_type;
+
+  /* Spatial-hash guiding & ADRRS state */
+  uint32_t guiding_current_cell_idx;
+  uint32_t guiding_prev_cell_idx;
+  uint32_t guiding_prev_wi_oct;
+  float guiding_prev_hit_dist;
+  float guiding_prev_trans_over_pdf;
+  float guiding_adrrs_ref_energy;
+
+  /* Shadow linking state */
+  int shadow_link_last_isect_prim;
+  int shadow_link_last_isect_object;
+
+  /* Active volume stack prefix (copied up to SHADER_NONE sentinel) */
+  int volume_stack_object[MAX_VOLUME_STACK_SIZE];
+  int volume_stack_shader[MAX_VOLUME_STACK_SIZE];
+  int volume_stack_count;
+};
+#endif
+
 struct IntegratorStateCPU {
 #define KERNEL_STRUCT_BEGIN(name) struct {
 #define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) struct {
@@ -91,6 +160,10 @@ struct IntegratorStateCPU {
 
   IntegratorShadowStateCPU shadow;
   IntegratorShadowStateCPU ao;
+#ifndef __KERNEL_GPU__
+  IntegratorSplitBranchCPU split_stack[ADRRS_CPU_SPLIT_STACK_SIZE];
+  int split_stack_top;
+#endif
 };
 
 /* Path Queue
@@ -210,6 +283,10 @@ struct IntegratorStateGPU {
 
   /* Divisor used to partition active indices by locality when sorting by material. */
   uint sort_partition_divisor;
+
+  /* Maximum number of main path states in SoA pool (bounds GPU ADRRS atomic splitting).
+   * Must remain after sort_partition_divisor so MetalDevice::const_copy_to treats it as scalar. */
+  int max_num_paths;
 };
 
 /* Abstraction

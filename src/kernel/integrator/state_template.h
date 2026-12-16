@@ -154,12 +154,14 @@ KERNEL_STRUCT_MEMBER(guiding,
                      path_segment,
                      KERNEL_FEATURE_PATH_GUIDING)
 #endif
-/* Cross-platform spatial-hash guiding state (20B + 6B, 0B when guiding is off). */
+/* Cross-platform spatial-hash guiding state (24B + 6B, 0B when guiding is off). */
 KERNEL_STRUCT_MEMBER(guiding, uint32_t, current_cell_idx, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, uint32_t, prev_cell_idx, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, uint32_t, prev_wi_oct, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, float, prev_hit_dist, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, float, prev_trans_over_pdf, KERNEL_FEATURE_PATH_GUIDING)
+/* Barrier-frozen reference indirect energy locked at first non-delta trained cell hit (ADRRS). */
+KERNEL_STRUCT_MEMBER(guiding, float, adrrs_ref_energy, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, bool, use_surface_guiding, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding,
                      FloatCompressedOnGPU,

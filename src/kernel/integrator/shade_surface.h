@@ -16,6 +16,7 @@
 #include "kernel/geom/motion_triangle.h"
 #include "kernel/geom/triangle.h"
 
+#include "kernel/integrator/adrrs.h"
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/shadow_linking.h"
 #include "kernel/integrator/subsurface.h"
@@ -1094,6 +1095,16 @@ ccl_device int integrate_surface(KernelGlobals kg,
     path_state_rng_load(state, &rng_state);
 
 #if defined(__KERNEL_GUIDING__)
+    /* Stage 1 (Pre-NEE ADRRS): lock reference energy on bounce 0 and terminate low-importance
+     * bounce >= 1 paths BEFORE vMF guiding setup and NEE shadow rays to avoid wasted work. */
+    const ADRRSDecision adrrs = adrrs_evaluate_surface_continuation(kg, state, &sd, &rng_state);
+    if (adrrs.num_splits == 0) {
+      return LABEL_NONE;
+    }
+    if (adrrs.rr_inv_weight != 1.0f) {
+      INTEGRATOR_STATE_WRITE(state, path, throughput) *= adrrs.rr_inv_weight;
+    }
+
     GuidingSurfaceDist guiding_dist;
     guiding_dist.valid = false;
     guiding_dist.alpha = 0.0f;
@@ -1114,6 +1125,11 @@ ccl_device int integrate_surface(KernelGlobals kg,
     const ShaderEvalResult result = integrate_surface_direct_light<node_feature_mask>(
         kg, state, &sd, &rng_state, guiding_dist_ptr);
     if (result == SHADER_EVAL_CACHE_MISS) {
+#if defined(__KERNEL_GUIDING__)
+      if (adrrs.rr_inv_weight != 1.0f) {
+        INTEGRATOR_STATE_WRITE(state, path, throughput) /= adrrs.rr_inv_weight;
+      }
+#endif
       return LABEL_CACHE_MISS;
     }
 
@@ -1126,8 +1142,139 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #endif
 
     PROFILING_EVENT(PROFILING_SHADE_SURFACE_INDIRECT_LIGHT);
+#if defined(__KERNEL_GUIDING__)
+    /* Stage 2 (Post-NEE ADRRS): execute bounded BSDF continuation splitting if ratio > WW_HIGH. */
+    int actual_splits = 1;
+#  if defined(__KERNEL_GPU__)
+    int gpu_split_base = 0;
+    if (adrrs.num_splits > 1) {
+      const int granted = adrrs_alloc_from_path_pool_atomic(
+          &kernel_integrator_state.next_main_path_index[0],
+          kernel_integrator_state.max_num_paths,
+          adrrs.num_splits - 1,
+          &gpu_split_base);
+      actual_splits = 1 + granted;
+    }
+#  else
+    IntegratorSplitBranchCPU adrrs_pre_bounce;
+    if (adrrs.num_splits > 1) {
+      const int avail = ADRRS_CPU_SPLIT_STACK_SIZE - state->split_stack_top;
+      const int granted = min(adrrs.num_splits - 1, max(avail, 0));
+      actual_splits = 1 + granted;
+    }
+#  endif
+
+    const uint32_t parent_rng_pixel = rng_state.rng_pixel;
+    const int parent_bounce = INTEGRATOR_STATE(state, path, bounce);
+    const float parent_guiding_rand =
+        (guiding_dist_ptr != nullptr) ?
+            float(INTEGRATOR_STATE(state, guiding, sample_surface_guiding_rand)) :
+            0.5f;
+    if (actual_splits > 1) {
+      const float inv_splits = 1.0f / (float)actual_splits;
+      INTEGRATOR_STATE_WRITE(state, path, throughput) *= inv_splits;
+#  ifdef __DENOISING_FEATURES__
+      if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
+        const Spectrum dft = INTEGRATOR_STATE(state, path, denoising_feature_throughput);
+        INTEGRATOR_STATE_WRITE(state, path, denoising_feature_throughput) = dft * inv_splits;
+      }
+#  endif
+#  ifndef __KERNEL_GPU__
+      adrrs_snapshot_cpu_state(kg, state, &adrrs_pre_bounce);
+#  endif
+    }
+
+    /* Single integrate_surface_bsdf_bssrdf_bounce() call site for both normal and split
+     * continuations so Metal AGX does not duplicate BSDF sampling codegen. */
+    for (int split_i = actual_splits - 1; split_i >= 0; --split_i) {
+      IntegratorState target_state = state;
+      RNGState branch_rng = rng_state;
+
+      if (split_i > 0) {
+        branch_rng.rng_pixel = adrrs_branch_rng_pixel(
+            parent_rng_pixel, split_i, parent_bounce, rng_state.rng_offset);
+#  if defined(__KERNEL_GPU__)
+        target_state = gpu_split_base + (split_i - 1);
+        integrator_state_copy_only(kg, target_state, state);
+#  else
+        if (split_i < actual_splits - 1) {
+          adrrs_restore_cpu_state(kg, state, &adrrs_pre_bounce);
+        }
+#  endif
+        INTEGRATOR_STATE_WRITE(target_state, path, rng_pixel) = branch_rng.rng_pixel;
+        INTEGRATOR_STATE_WRITE(target_state, path, flag) &= ~PATH_RAY_VOLUME_PRIMARY_TRANSMIT;
+#  ifdef __MNEE__
+        INTEGRATOR_STATE_WRITE(target_state, path, mnee) &= ~PATH_MNEE_SAMPLED;
+#  endif
+        if (guiding_dist_ptr != nullptr) {
+          INTEGRATOR_STATE_WRITE(target_state, guiding, sample_surface_guiding_rand) =
+              path_state_rng_1D(kg, &branch_rng, PRNG_SURFACE_BSDF_GUIDING);
+        }
+      }
+#  ifndef __KERNEL_GPU__
+      else if (actual_splits > 1) {
+        adrrs_restore_cpu_state(kg, state, &adrrs_pre_bounce);
+        if (guiding_dist_ptr != nullptr) {
+          INTEGRATOR_STATE_WRITE(state, guiding, sample_surface_guiding_rand) =
+              parent_guiding_rand;
+        }
+      }
+#  endif
+
+      const int branch_label = integrate_surface_bsdf_bssrdf_bounce(
+          kg, target_state, &sd, &branch_rng, guiding_dist_ptr);
+
+      if (split_i > 0) {
+        /* Only split_i == 0 splats radiance back into this vertex's GuidingWriteStats so
+         * num_queries:splat remains 1:1 (zero irradiance inflation feedback), while prev_cell_idx
+         * stays intact for exact P3.2 Light-Tree forward-MIS visibility parity. */
+        INTEGRATOR_STATE_WRITE(target_state, guiding, prev_trans_over_pdf) = 0.0f;
+
+#  ifdef __VOLUME__
+        if (branch_label & LABEL_TRANSMIT) {
+          volume_stack_enter_exit<false>(kg, target_state, &sd);
+        }
+#  endif
+
+        DeviceKernel child_kernel = DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST;
+        if (branch_label == LABEL_NONE) {
+          child_kernel = (DeviceKernel)0;
+        }
+#  ifdef __SHADOW_LINKING__
+        else if ((branch_label & (LABEL_TRANSPARENT | LABEL_SUBSURFACE_SCATTER)) == 0 &&
+                 shadow_linking_scene_need_shadow_ray(kg))
+        {
+          child_kernel = DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT;
+        }
+#  endif
+        else if (INTEGRATOR_STATE(target_state, path, flag) & PATH_RAY_SUBSURFACE) {
+          child_kernel = DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE;
+        }
+
+#  if defined(__KERNEL_GPU__)
+        if (child_kernel != (DeviceKernel)0) {
+          integrator_path_init(target_state, child_kernel);
+        }
+        else {
+          INTEGRATOR_STATE_WRITE(target_state, path, queued_kernel) = 0;
+        }
+#  else
+        if (child_kernel != (DeviceKernel)0) {
+          INTEGRATOR_STATE_WRITE(target_state, path, queued_kernel) = (uint16_t)child_kernel;
+          adrrs_snapshot_cpu_state(
+              kg, target_state, &state->split_stack[state->split_stack_top++]);
+        }
+#  endif
+      }
+      else {
+        continue_path_label = branch_label;
+      }
+    }
+    (void)parent_guiding_rand;
+#else
     continue_path_label = integrate_surface_bsdf_bssrdf_bounce(
         kg, state, &sd, &rng_state, guiding_dist_ptr);
+#endif
 #ifdef __VOLUME__
   }
   else {

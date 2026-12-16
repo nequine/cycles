@@ -39,6 +39,7 @@
 #include "kernel/closure/bsdf_microfacet.h"
 #include "kernel/closure/bsdf.h"
 #include "kernel/integrator/guiding.h"
+#include "kernel/integrator/adrrs.h"
 #include "kernel/light/tree.h"
 
 CCL_NAMESPACE_BEGIN
@@ -698,6 +699,265 @@ static void run_test_adversarial_defensive_ris_unbiasedness()
   }
 }
 
+static void run_test_adrrs_gpu_pool_saturation_and_rollback()
+{
+  /* 8-thread contention hammer on adrrs_alloc_from_path_pool_atomic:
+   * Start at 100 with capacity 500 (400 available slots). Each thread fires 200 requests of
+   * varying sizes (1..7). Must grant exactly 400 unique slots in [100, 500) with zero overlaps,
+   * zero OOB indices, and exact rollback to next_idx == 500. */
+  int next_idx = 100;
+  constexpr int kMaxPaths = 500;
+  std::vector<std::atomic<int>> slot_claims(kMaxPaths);
+  for (auto &c : slot_claims) {
+    c.store(0, std::memory_order_relaxed);
+  }
+  std::atomic<int> total_granted{0};
+  std::atomic<int> oob_errors{0};
+
+  std::vector<std::thread> pool;
+  for (int t = 0; t < 8; ++t) {
+    pool.emplace_back([&, t]() {
+      for (int i = 0; i < 200; ++i) {
+        const int req = 1 + ((t * 3 + i) % 7);
+        int base = -1;
+        const int g = adrrs_alloc_from_path_pool_atomic(&next_idx, kMaxPaths, req, &base);
+        if (g < 0 || g > req) {
+          oob_errors.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        if (g > 0) {
+          if (base < 100 || base + g > kMaxPaths) {
+            oob_errors.fetch_add(1, std::memory_order_relaxed);
+          }
+          else {
+            for (int k = 0; k < g; ++k) {
+              slot_claims[base + k].fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+          total_granted.fetch_add(g, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto &th : pool) {
+    th.join();
+  }
+
+  TEST_EXPECT_TRUE(oob_errors.load() == 0);
+  TEST_EXPECT_TRUE(total_granted.load() == kMaxPaths - 100);
+  TEST_EXPECT_TRUE(next_idx == kMaxPaths);
+  for (int i = 0; i < 100; ++i) {
+    TEST_EXPECT_TRUE(slot_claims[i].load() == 0);
+  }
+  for (int i = 100; i < kMaxPaths; ++i) {
+    TEST_EXPECT_TRUE(slot_claims[i].load() == 1);
+  }
+}
+
+static void run_test_adrrs_backpressure_and_weight_window_unbiasedness()
+{
+  /* High-contrast 3-bounce Markov light transport model:
+   * - Start at dark room (state 0, ref_E = 0.05).
+   * - Bounce transitions:
+   *     from state 0: p=0.15 -> bright sunlit vestibule (state 1, emit=0.2, future E=2.0),
+   *                   p=0.85 -> dark corner (state 2, emit=0.01, future E=0.01).
+   *     from state 1: albedo=0.7, emit=2.0 on terminal bounce or p=0.4 stay in state 1 / p=0.6 state 2.
+   *     from state 2: albedo=0.7, emit=0.01.
+   * Compute exact analytical expectation for depth <= 3 by dynamic programming, then verify
+   * 3-sigma Monte Carlo unbiasedness under:
+   *   (A) Starved 2-slot CPU DFS stack
+   *   (B) Tight 88-slot GPU wavefront pool with mid-wave compaction (87.5% / 62.5% trigger). */
+  constexpr double p_bright = 0.15;
+  constexpr double albedo = 0.70;
+  constexpr double emit_b = 2.0;
+  constexpr double emit_d = 0.01;
+  constexpr int kMaxDepth = 3;
+
+  /* Exact DP: V(state, depth_left) for continuation AFTER bounce 0. */
+  auto exact_V = [&](auto &&self, int st, int rem) -> double {
+    const double e = (st == 1) ? emit_b : emit_d;
+    if (rem <= 0) {
+      return e;
+    }
+    const double p1 = (st == 1) ? 0.40 : 0.15;
+    return e + albedo * (p1 * self(self, 1, rem - 1) + (1.0 - p1) * self(self, 2, rem - 1));
+  };
+  const double exact_E = albedo * (p_bright * exact_V(exact_V, 1, kMaxDepth - 1) +
+                                   (1.0 - p_bright) * exact_V(exact_V, 2, kMaxDepth - 1));
+  const double est_E_bright = exact_V(exact_V, 1, kMaxDepth - 2);
+  const double est_E_dark = exact_V(exact_V, 2, kMaxDepth - 2);
+  const float ref_E = (float)exact_E;
+
+  /* (A) Starved 2-slot CPU DFS stack unbiasedness + variance reduction check. */
+  {
+    constexpr int kStarvedStack = 2;
+    constexpr int kN = 120000;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    struct Node {
+      int st;
+      int bounce;
+      float tp;
+    };
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    int split_events = 0;
+    int rr_kills = 0;
+
+    for (int s = 0; s < kN; ++s) {
+      Node stack[kStarvedStack + 1];
+      int top = 0;
+      const int st1 = (u01(rng) < (float)p_bright) ? 1 : 2;
+      stack[top++] = {st1, 1, (float)albedo};
+      double path_val = 0.0;
+
+      while (top > 0) {
+        Node cur = stack[--top];
+        const double emit = (cur.st == 1) ? emit_b : emit_d;
+        path_val += (double)cur.tp * emit;
+        if (cur.bounce >= kMaxDepth) {
+          continue;
+        }
+        const float cell_E = (cur.st == 1) ? (float)est_E_bright : (float)est_E_dark;
+        const float ratio = (cur.tp * (float)albedo * cell_E) / ref_E;
+        const ADRRSDecision dec = adrrs_decide_from_ratio(
+            ratio, cur.bounce, 1, true, u01(rng));
+        if (dec.num_splits == 0) {
+          rr_kills++;
+          continue;
+        }
+        float next_tp = cur.tp * dec.rr_inv_weight;
+        const int avail = kStarvedStack - top;
+        const int actual_splits = 1 + std::min(dec.num_splits - 1, std::max(avail, 0));
+        if (actual_splits > 1) {
+          split_events++;
+        }
+        next_tp /= (float)actual_splits;
+        const float p1 = (cur.st == 1) ? 0.40f : 0.15f;
+        for (int k = 0; k < actual_splits; ++k) {
+          const int nxt = (u01(rng) < p1) ? 1 : 2;
+          stack[top++] = {nxt, cur.bounce + 1, next_tp * (float)albedo};
+        }
+      }
+      sum += path_val;
+      sum_sq += path_val * path_val;
+    }
+
+    const double mean = sum / kN;
+    const double var = std::max(0.0, sum_sq / kN - mean * mean);
+    const double se = std::sqrt(var / kN);
+    TEST_EXPECT_TRUE(split_events > 1000);
+    TEST_EXPECT_TRUE(rr_kills > 1000);
+    TEST_EXPECT_TRUE(std::fabs(mean - exact_E) < 3.5 * se + 1.0e-4);
+  }
+
+  /* (B) Tight 88-slot GPU wavefront pool with mid-wave hole compaction (87.5% / 62.5%). */
+  {
+    constexpr int kPoolMax = 88;
+    constexpr int kTileBatch = 66; /* 75% fill -> 25% headroom */
+    constexpr int kNumWaves = 1200;
+    std::mt19937 rng(7777);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    struct GPUPath {
+      bool active{false};
+      int st{0};
+      int bounce{0};
+      float tp{0.0f};
+    };
+
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    int compactions = 0;
+
+    for (int w = 0; w < kNumWaves; ++w) {
+      std::vector<GPUPath> pool(kPoolMax);
+      int next_main = kTileBatch;
+      int high_water = kTileBatch;
+      for (int i = 0; i < kTileBatch; ++i) {
+        pool[i] = {true, (u01(rng) < (float)p_bright) ? 1 : 2, 1, (float)albedo};
+      }
+      double wave_val = 0.0;
+
+      for (;;) {
+        int active_count = 0;
+        for (int i = 0; i < high_water; ++i) {
+          if (pool[i].active) {
+            active_count++;
+          }
+        }
+        if (active_count == 0) {
+          break;
+        }
+        /* Mid-wave compaction trigger identical to PathTraceWorkGPU. */
+        if (high_water > (kPoolMax * 7) / 8 && active_count < (kPoolMax * 5) / 8) {
+          int dst = 0;
+          for (int i = 0; i < high_water; ++i) {
+            if (pool[i].active) {
+              if (dst != i) {
+                pool[dst] = pool[i];
+                pool[i].active = false;
+              }
+              dst++;
+            }
+          }
+          high_water = dst;
+          next_main = dst;
+          compactions++;
+        }
+
+        const int scan_end = high_water;
+        for (int i = 0; i < scan_end; ++i) {
+          if (!pool[i].active) {
+            continue;
+          }
+          GPUPath cur = pool[i];
+          const double emit = (cur.st == 1) ? emit_b : emit_d;
+          wave_val += (double)cur.tp * emit;
+          if (cur.bounce >= kMaxDepth) {
+            pool[i].active = false;
+            continue;
+          }
+          const float cell_E = (cur.st == 1) ? (float)est_E_bright : (float)est_E_dark;
+          const float ratio = (cur.tp * (float)albedo * cell_E) / ref_E;
+          const ADRRSDecision dec = adrrs_decide_from_ratio(
+              ratio, cur.bounce, 1, true, u01(rng));
+          if (dec.num_splits == 0) {
+            pool[i].active = false;
+            continue;
+          }
+          int base = 0;
+          const int granted = (dec.num_splits > 1) ?
+                                  adrrs_alloc_from_path_pool_atomic(
+                                      &next_main, kPoolMax, dec.num_splits - 1, &base) :
+                                  0;
+          const int actual_splits = 1 + granted;
+          const float next_tp = (cur.tp * dec.rr_inv_weight) / (float)actual_splits;
+          const float p1 = (cur.st == 1) ? 0.40f : 0.15f;
+          for (int k = 1; k < actual_splits; ++k) {
+            TEST_EXPECT_TRUE(base + (k - 1) < kPoolMax);
+            pool[base + (k - 1)] = {
+                true, (u01(rng) < p1) ? 1 : 2, cur.bounce + 1, next_tp * (float)albedo};
+          }
+          pool[i] = {true, (u01(rng) < p1) ? 1 : 2, cur.bounce + 1, next_tp * (float)albedo};
+        }
+        high_water = std::max(high_water, std::min(next_main, kPoolMax));
+      }
+
+      const double batch_mean = wave_val / (double)kTileBatch;
+      sum += batch_mean;
+      sum_sq += batch_mean * batch_mean;
+    }
+
+    const double mean = sum / kNumWaves;
+    const double var = std::max(0.0, sum_sq / kNumWaves - mean * mean);
+    const double se = std::sqrt(var / kNumWaves);
+    TEST_EXPECT_TRUE(compactions > 0);
+    TEST_EXPECT_TRUE(std::fabs(mean - exact_E) < 3.5 * se + 1.0e-4);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -728,6 +988,16 @@ TEST(IntegratorGuidingStandalone, LightTreeVisSamplePDFSymmetry)
 {
   run_test_light_tree_vis_sample_pdf_symmetry();
 }
+
+TEST(IntegratorGuidingStandalone, ADRRSGPUPoolSaturationAndRollback)
+{
+  run_test_adrrs_gpu_pool_saturation_and_rollback();
+}
+
+TEST(IntegratorGuidingStandalone, ADRRSBackpressureAndWeightWindowUnbiasedness)
+{
+  run_test_adrrs_backpressure_and_weight_window_unbiasedness();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -741,6 +1011,8 @@ int main()
   ccl::run_test_adversarial_defensive_ris_unbiasedness();
   ccl::run_test_light_tree_vis_cas_and_cluster_codes();
   ccl::run_test_light_tree_vis_sample_pdf_symmetry();
+  ccl::run_test_adrrs_gpu_pool_saturation_and_rollback();
+  ccl::run_test_adrrs_backpressure_and_weight_window_unbiasedness();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

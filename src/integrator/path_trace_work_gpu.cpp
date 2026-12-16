@@ -140,6 +140,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
       kernel_features, integrator_state_soa_volume_stack_size_);
 
   max_num_paths_ = queue_->num_concurrent_states(single_state_size);
+  integrator_state_gpu_.max_num_paths = max_num_paths_;
 
   /* A 1:4 busy:total ratio was found to give good performance, independent of the
    * total state count. This is the number of states which keeps the device occupied
@@ -311,7 +312,7 @@ void PathTraceWorkGPU::alloc_integrator_path_split()
 
   if (integrator_next_main_path_index_.size() == 0) {
     integrator_next_main_path_index_.alloc(1);
-    integrator_next_shadow_path_index_.data()[0] = 0;
+    integrator_next_main_path_index_.data()[0] = 0;
     integrator_next_main_path_index_.zero_to_device();
 
     integrator_state_gpu_.next_main_path_index =
@@ -343,6 +344,14 @@ bool PathTraceWorkGPU::update_queue_counter_and_cache()
 
   if (!queue_->synchronize()) {
     return false;
+  }
+
+  /* Reflect GPU ADRRS split high-water mark so downstream active-index scans and compaction
+   * cover every split main path allocated in the preceding shade_surface wave. */
+  if (has_adrrs_splitting()) {
+    max_active_main_path_index_ = max(
+        max_active_main_path_index_,
+        min(integrator_next_main_path_index_.data()[0], max_num_paths_));
   }
 
   /* Update image cache if needed. */
@@ -471,9 +480,16 @@ void PathTraceWorkGPU::enqueue_reset()
   }
 
   /* No active paths, reset to zero to avoid unnecessary work and exceeding
-   * new max number of paths if it changed. */
+   * new max number of paths if it changed.
+   * NOTE: Do NOT enqueue queue_->zero_to_device(integrator_next_main_path_index_) here!
+   * On Apple Silicon UMA, copy_to_device() is a no-op, so an enqueued GPU blit zero would
+   * execute AFTER enqueue_work_tiles() writes num_paths on the host and wipe next_main_path_index
+   * back to 0 right before SHADE_SURFACE splits! Host-side zero is safe since the queue is idle. */
   max_active_main_path_index_ = 0;
   draining_subsurface_ = false;
+  if (integrator_next_main_path_index_.size() != 0) {
+    integrator_next_main_path_index_.data()[0] = 0;
+  }
 }
 
 bool PathTraceWorkGPU::enqueue_path_iteration()
@@ -488,6 +504,20 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
 
   if (num_active_paths == 0) {
     return false;
+  }
+
+  /* Mid-wave hole reclamation for GPU ADRRS splitting: whenever the main-path high-water mark
+   * exceeds 87.5% of the pool while active main paths sit below 62.5%, compact active paths
+   * in-place and reset next_main_path_index so subsequent splits stay unthrottled. */
+  if (has_adrrs_splitting()) {
+    const int num_active_main = num_active_main_paths_paths();
+    if (max_active_main_path_index_ > (max_num_paths_ * 7) / 8 &&
+        num_active_main < (max_num_paths_ * 5) / 8)
+    {
+      compact_main_paths(num_active_main);
+      integrator_next_main_path_index_.data()[0] = max_active_main_path_index_;
+      queue_->copy_to_device(integrator_next_main_path_index_);
+    }
   }
 
   /* Find kernel to execute, with max number of queued paths.
@@ -572,6 +602,14 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
   /* Update next shadow path index for kernels that can add shadow paths. */
   if (kernel_creates_shadow_paths(kernel)) {
     queue_->copy_from_device(integrator_next_shadow_path_index_);
+  }
+
+  /* Update next main path index after surface shading when ADRRS splitting is enabled
+   * (piggybacks on the immediate update_queue_counter_and_cache() synchronization). */
+  if (has_adrrs_splitting() && (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE ||
+                                kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE))
+  {
+    queue_->copy_from_device(integrator_next_main_path_index_);
   }
 
   return true;
@@ -928,6 +966,11 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
                                num_active_paths + num_new_paths - num_scheduled_possible_split);
     num_predicted_splits += num_scheduled_possible_split + num_new_paths;
   }
+  else if (has_adrrs_splitting()) {
+    /* Reserve 25% of the main-path pool as atomic splitting headroom for GPU ADRRS. */
+    const int adrrs_headroom = max_num_paths_ / 4;
+    max_num_camera_paths = max(num_active_paths, max_num_paths_ - adrrs_headroom);
+  }
 
   /* Schedule when we're out of paths or there are too few paths to keep the
    * device occupied. */
@@ -961,7 +1004,7 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
    * known maximum path index, which makes computing active index arrays slow. */
   compact_main_paths(num_active_paths);
 
-  if (has_shadow_catcher()) {
+  if (can_split_main_paths()) {
     integrator_next_main_path_index_.data()[0] = num_paths;
     queue_->copy_to_device(integrator_next_main_path_index_);
   }
@@ -1376,6 +1419,18 @@ bool PathTraceWorkGPU::zero_render_buffers()
 bool PathTraceWorkGPU::has_shadow_catcher() const
 {
   return device_scene_->data.integrator.has_shadow_catcher;
+}
+
+bool PathTraceWorkGPU::has_adrrs_splitting() const
+{
+  return (device_scene_->data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+         device_scene_->data.integrator.use_guiding && !has_shadow_catcher() &&
+         !device_scene_->data.bake.use;
+}
+
+bool PathTraceWorkGPU::can_split_main_paths() const
+{
+  return has_shadow_catcher() || has_adrrs_splitting();
 }
 
 int PathTraceWorkGPU::shadow_catcher_count_possible_splits()

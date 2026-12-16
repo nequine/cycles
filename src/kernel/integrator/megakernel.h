@@ -23,6 +23,10 @@ ccl_device void integrator_megakernel(KernelGlobals kg,
                                       IntegratorState state,
                                       ccl_global float *ccl_restrict render_buffer)
 {
+#if !defined(__KERNEL_GPU__) && defined(__KERNEL_GUIDING__)
+  state->split_stack_top = 0;
+  for (;;) {
+#endif
   /* Each kernel indicates the next kernel to execute, so here we simply
    * have to check what that kernel is and execute it. */
   while (true) {
@@ -116,6 +120,13 @@ ccl_device void integrator_megakernel(KernelGlobals kg,
 
     break;
   }
+#if !defined(__KERNEL_GPU__) && defined(__KERNEL_GUIDING__)
+    if (state->split_stack_top <= 0) {
+      break;
+    }
+    adrrs_pop_cpu_split_branch(kg, state);
+  }
+#endif
 }
 
 CCL_NAMESPACE_END

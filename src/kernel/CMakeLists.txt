@@ -183,6 +183,7 @@ set(SRC_KERNEL_FILM_HEADERS
 )
 
 set(SRC_KERNEL_INTEGRATOR_HEADERS
+  integrator/adrrs.h
   integrator/displacement_shader.h
   integrator/init_from_bake.h
   integrator/init_from_camera.h

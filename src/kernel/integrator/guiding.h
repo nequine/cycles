@@ -1283,11 +1283,12 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
     return;
   }
 
-  /* Reconstruct prior sufficient statistics from current lobes (if trained) and blend with wave. */
-  const float old_total_w = was_trained ? (eff_old_n * fmaxf(cell->irradiance_est * M_PI_F, 1.0e-4f)) :
-                                          0.0f;
+  /* Reconstruct prior sufficient statistics from current lobes (if trained) and blend with wave.
+   * Use avg_splat_w (exact lobe_sum_w units) rather than irradiance_est so adding direct NEE to
+   * irradiance_est for ADRRS total-radiance reference never inflates directional EM priors. */
   const float avg_splat_w = (wave_splats > 0u) ? (wave_sum_w / (float)wave_splats) :
-                                                 fmaxf(cell->irradiance_est, 1.0e-3f);
+                                                 fmaxf(cell->indirect_irradiance_est, 1.0e-3f);
+  const float old_total_w = was_trained ? (eff_old_n * fmaxf(avg_splat_w, 1.0e-4f)) : 0.0f;
   const float kappa_prior = GUIDING_KAPPA_PRIOR_STRENGTH * avg_splat_w;
 
   const float3 kCanonAxes[6] = {
@@ -1864,13 +1865,24 @@ ccl_device_forceinline void guiding_record_direct_light(
   const Spectrum shadow_tp = INTEGRATOR_STATE(state, shadow_path, throughput);
 
   /* P3.2 Light-Tree Visibility Sketch sticky-pass recording: must execute BEFORE checking
-   * parent_cell_idx so bounce-0 primary camera hits also mark visible light clusters! */
+   * parent_cell_idx so bounce-0 primary camera hits also mark visible light clusters!
+   * Also accumulate bounce-0 direct NEE radiance into sum_irradiance (not sum_irradiance_indirect
+   * and not directional lobes) so ADRRS adrrs_ref_energy tracks total pixel radiance (direct +
+   * indirect, Vorba & Krivanek 2016 Eq. 7) without spurious splitting on directly-lit surfaces. */
   const uint32_t nee_packed = INTEGRATOR_STATE(state, shadow_guiding, nee_cell_and_cluster);
   if (nee_packed != 0u && !is_zero(shadow_tp)) {
     const uint32_t cell_idx = nee_packed & GUIDING_VIS_CELL_INDEX_MASK;
     const uint32_t cluster_code = (nee_packed >> 26u) & 0x3Fu;
     if (cell_idx < kernel_data.integrator.guiding_fine_capacity && cluster_code != 0u) {
       guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code);
+      if (INTEGRATOR_STATE(state, shadow_path, bounce) == 0) {
+        const float dir_lum = average(shadow_tp);
+        if (isfinite_safe(dir_lum) && dir_lum > 1.0e-8f) {
+          const float capped_dir = fminf(dir_lum, 1.0e4f);
+          atomic_add_and_fetch_float(
+              &kernel_data_array(guiding_cells_write)[cell_idx].sum_irradiance, capped_dir);
+        }
+      }
     }
   }
 
