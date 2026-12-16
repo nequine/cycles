@@ -1364,7 +1364,7 @@ void PathTraceWorkGPU::denoise_volume_guiding_buffers()
   }
 }
 
-void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples)
+void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples, uint32_t *out_summary)
 {
   const int num_coarse = (int)device_scene_->guiding_coarse_read.size();
   const int num_fine = (int)device_scene_->guiding_cells_read.size();
@@ -1373,6 +1373,10 @@ void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples)
   }
 
   queue_->init_execution();
+  const bool have_summary = (device_scene_->guiding_em_summary.size() >= GUIDING_EM_SUMMARY_SIZE);
+  if (have_summary) {
+    queue_->zero_to_device(device_scene_->guiding_em_summary);
+  }
   const float split_thresh = 0.45f;
   {
     const DeviceKernelArguments args(&num_coarse, &split_thresh);
@@ -1382,7 +1386,16 @@ void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples)
     const DeviceKernelArguments args(&num_fine, &completed_samples);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM, num_fine, args);
   }
+  if (out_summary && have_summary) {
+    queue_->copy_from_device(device_scene_->guiding_em_summary);
+  }
   queue_->synchronize();
+  if (out_summary && have_summary) {
+    const uint *src = device_scene_->guiding_em_summary.data();
+    for (uint32_t i = 0; i < GUIDING_EM_SUMMARY_SIZE; ++i) {
+      out_summary[i] += src[i];
+    }
+  }
 }
 
 bool PathTraceWorkGPU::copy_render_buffers_from_device()
@@ -1424,7 +1437,8 @@ bool PathTraceWorkGPU::has_shadow_catcher() const
 bool PathTraceWorkGPU::has_adrrs_splitting() const
 {
   return (device_scene_->data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-         device_scene_->data.integrator.use_guiding && !has_shadow_catcher() &&
+         device_scene_->data.integrator.use_guiding &&
+         device_scene_->data.integrator.use_guiding_adrrs && !has_shadow_catcher() &&
          !device_scene_->data.bake.use;
 }
 

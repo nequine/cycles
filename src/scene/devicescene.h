@@ -109,6 +109,7 @@ class DeviceScene {
   device_vector<GuidingReadCell> guiding_cells_read;
   device_vector<GuidingWriteStats> guiding_cells_write;
   device_vector<GuidingVisStats> guiding_vis_stats;
+  device_vector<uint> guiding_em_summary;
 
   /* Image textures */
   device_vector<KernelImageTexture> image_textures;

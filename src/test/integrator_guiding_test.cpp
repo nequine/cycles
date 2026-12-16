@@ -164,6 +164,8 @@ static void run_test_parallax_cas_and_thin_wall_isolation()
   base_kg.guiding_vis_stats.data = vstats.data();
   base_kg.guiding_vis_stats.width = (int)vstats.size();
   base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.train_guiding = 1;
   base_kg.data.integrator.use_surface_guiding = 1;
   base_kg.data.integrator.surface_guiding_probability = 0.5f;
@@ -270,6 +272,8 @@ static void run_test_em_training_and_kl_autogating()
   base_kg.guiding_vis_stats.data = vstats.data();
   base_kg.guiding_vis_stats.width = (int)vstats.size();
   base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.train_guiding = 1;
   base_kg.data.integrator.use_surface_guiding = 1;
   base_kg.data.integrator.surface_guiding_probability = 0.5f;
@@ -400,6 +404,8 @@ static void run_test_light_tree_vis_cas_and_cluster_codes()
   base_kg.guiding_vis_stats.width = (int)vstats.size();
   base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
   base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.train_guiding = 1;
   base_kg.data.integrator.use_light_tree = 1;
   base_kg.data.integrator.num_distant_lights = 1;
@@ -1106,6 +1112,8 @@ static void run_test_volume_guiding_vmf_phase_and_similarity()
   Profiler prof;
   KernelGlobalsCPU base_kg = {};
   base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.use_volume_guiding = 1;
   base_kg.data.integrator.volume_guiding_probability = 0.6f;
   base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
@@ -1221,17 +1229,19 @@ static void run_test_volume_guiding_vmf_phase_and_similarity()
     /* Relaxed eff_g at b=36 gives higher weight to off-axis lobe 1 than at b=8. */
     TEST_EXPECT_TRUE(d_deep.prod_weight[1] > d_shallow.prod_weight[1]);
 
-    /* Clamped mode (sample_clamp_indirect=10.0) tightens weight guard to 0.65 and stays monotonic. */
+    /* Clamped mode (sample_clamp_indirect=10.0) tightens weight guard to 0.65, stays monotonic
+     * for moderate anisotropy (g=0.55), and cleanly gates off strongly forward-peaked clouds
+     * (g=0.85) to avoid multi-bounce indirect-clamping energy loss. */
     base_kg.data.integrator.sample_clamp_indirect = 10.0f;
     ThreadKernelGlobalsCPU kg_clamp_val(base_kg, nullptr, prof, 0);
     KernelGlobals kg_c = &kg_clamp_val;
-    GuidingVolumeDist dc_shallow, dc_mid, dc_deep, dc_guarded;
-    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.85f, 8, 1.0f, &dc_shallow));
-    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.85f, 24, 1.0f, &dc_mid));
-    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.85f, 36, 1.0f, &dc_deep));
-    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg_c, P, D, 0.85f, 8, 0.60f, &dc_guarded));
+    GuidingVolumeDist dc_shallow, dc_mid, dc_deep, dc_guarded, dc_cloud;
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.60f, 8, 1.0f, &dc_shallow));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.60f, 24, 1.0f, &dc_mid));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.60f, 36, 1.0f, &dc_deep));
+    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg_c, P, D, 0.60f, 8, 0.60f, &dc_guarded));
+    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg_c, P, D, 0.85f, 8, 1.0f, &dc_cloud));
     TEST_EXPECT_TRUE(dc_mid.alpha < dc_shallow.alpha && dc_deep.alpha < dc_mid.alpha);
-    TEST_EXPECT_TRUE(dc_shallow.alpha < d_shallow.alpha);
   }
 }
 
@@ -1245,6 +1255,8 @@ static void run_test_dwivedi_sss_illumination_steering_unbiasedness()
   Profiler prof;
   KernelGlobalsCPU base_kg = {};
   base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.guiding_grid_min_cell = make_float4(-4.0f, -4.0f, -4.0f, 0.5f);
   base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 10.0f, 0.0f);
   base_kg.data.integrator.guiding_coarse_capacity = 256u;
@@ -1396,6 +1408,138 @@ static void run_test_dwivedi_sss_illumination_steering_unbiasedness()
   }
 }
 
+static void run_test_p35_runtime_flags_summary_and_cloud_cutoff()
+{
+  const uint32_t coarse_cap = 256u;
+  const uint32_t fine_cap = 1024u;
+  std::vector<GuidingCoarseCell> cread(coarse_cap);
+  std::vector<GuidingCoarseStats> cwrite(coarse_cap);
+  std::vector<GuidingReadCell> fread(fine_cap);
+  std::vector<GuidingWriteStats> fwrite(fine_cap);
+  std::vector<GuidingVisStats> vis(fine_cap);
+  std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+  memset(cread.data(), 0, cread.size() * sizeof(GuidingCoarseCell));
+  memset(cwrite.data(), 0, cwrite.size() * sizeof(GuidingCoarseStats));
+  memset(fread.data(), 0, fread.size() * sizeof(GuidingReadCell));
+  memset(fwrite.data(), 0, fwrite.size() * sizeof(GuidingWriteStats));
+  memset(vis.data(), 0, vis.size() * sizeof(GuidingVisStats));
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.use_volume_guiding = 1;
+  base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.surface_guiding_probability = 0.5f;
+  base_kg.data.integrator.volume_guiding_probability = 0.5f;
+  base_kg.data.integrator.guiding_auto_gate_kl = 0.15f;
+  base_kg.data.integrator.guiding_coarse_capacity = coarse_cap;
+  base_kg.data.integrator.guiding_fine_capacity = fine_cap;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.25f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, -4.0f, 1.0f, 0.05f);
+  base_kg.data.integrator.sample_clamp_indirect = 30.0f;
+
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vis.data();
+  base_kg.guiding_vis_stats.width = (int)vis.size();
+  base_kg.guiding_em_summary.data = summary.data();
+  base_kg.guiding_em_summary.width = (int)summary.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  /* 1. Train three 3D cells:
+   *    - cell_sky: broad open-sky hemisphere (+Z upper hemisphere -> KL ~ ln(2) ~ 0.69 nats)
+   *    - cell_door: narrow doorway beam (+X, tight -> KL >> 1.5 nats)
+   *    - cell_sss: SSS interior cell with sss_queries > 0 (broad backlit +Z) */
+  const float3 P_sky = make_float3(0.5f, 0.5f, 0.5f);
+  const float3 P_door = make_float3(2.5f, 0.5f, 0.5f);
+  const float3 P_sss = make_float3(-2.5f, 0.5f, 0.5f);
+  const uint32_t h_sky = guiding_resolve_cell(kg, P_sky, zero_float3(), true, true, nullptr);
+  const uint32_t h_door = guiding_resolve_cell(kg, P_door, zero_float3(), true, true, nullptr);
+  const uint32_t h_sss = guiding_resolve_cell(kg, P_sss, zero_float3(), true, true, nullptr);
+  TEST_EXPECT_TRUE(h_sky != GUIDING_CELL_INVALID);
+  TEST_EXPECT_TRUE(h_door != GUIDING_CELL_INVALID);
+  TEST_EXPECT_TRUE(h_sss != GUIDING_CELL_INVALID);
+
+  const uint32_t idx_sky = GUIDING_HANDLE_GET_INDEX(h_sky);
+  const uint32_t idx_door = GUIDING_HANDLE_GET_INDEX(h_door);
+  const uint32_t idx_sss = GUIDING_HANDLE_GET_INDEX(h_sss);
+  fwrite[idx_sss].sss_queries = 1u;
+
+  std::mt19937 rng(3501);
+  std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+  for (int i = 0; i < 120; ++i) {
+    /* Upper hemisphere uniform sky for cell_sky and cell_sss. */
+    const float z = u01(rng);
+    const float phi = M_2PI_F * u01(rng);
+    const float r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
+    const float3 w_hemi = make_float3(r * cosf(phi), r * sinf(phi), z);
+    guiding_splat_radiance(kg, h_sky, guiding_oct_encode(w_hemi), 100.0f, 1.0f, false);
+    guiding_splat_radiance(kg, h_sss, guiding_oct_encode(w_hemi), 0.5f, 1.0f, false);
+
+    /* Tight doorway beam along +X for cell_door. */
+    const float3 w_door = normalize(
+        make_float3(1.0f, (u01(rng) - 0.5f) * 0.25f, (u01(rng) - 0.5f) * 0.25f));
+    guiding_splat_radiance(kg, h_door, guiding_oct_encode(w_door), 4.0f, 5.0f, false);
+  }
+  fwrite[idx_sky].num_queries = 120u;
+  fwrite[idx_door].num_queries = 120u;
+  fwrite[idx_sss].num_queries = 120u;
+
+  for (uint32_t i = 0; i < fine_cap; ++i) {
+    integrator_guiding_update_em(kg, (int)i, 8);
+  }
+
+  /* Open-sky hemisphere volume cell must gate its volume guiding_alpha to 0 (KL ~ 0.69 < 0.95). */
+  TEST_EXPECT_NEAR(fread[idx_sky].guiding_alpha, 0.0f, 1.0e-6f);
+  /* Narrow doorway volume cell must stay active with strong guiding_alpha. */
+  TEST_EXPECT_TRUE(fread[idx_door].guiding_alpha > 0.35f);
+  /* SSS interior cell must stay active for Dwivedi steering and be counted in SSS_ACTIVE. */
+  TEST_EXPECT_TRUE((fread[idx_sss].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SSS_ACTIVE] >= 1u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_VOL_TRAINED] == 2u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_VOL_GATED_OFF] == 1u);
+
+  /* 2. High-anisotropy cloud (g = 0.75) under indirect clamp must cleanly taper alpha to 0,
+   *    while moderate anisotropy doorway fog (g = 0.45) stays fully guided. */
+  GuidingVolumeDist vdist_door{};
+  const bool ok_door = guiding_volume_dist_init(
+      kg, P_door, make_float3(1.0f, 0.0f, 0.0f), 0.45f, 1, 1.0f, &vdist_door);
+  TEST_EXPECT_TRUE(ok_door);
+  TEST_EXPECT_TRUE(vdist_door.alpha > 0.25f);
+
+  GuidingVolumeDist vdist_cloud{};
+  const bool ok_cloud = guiding_volume_dist_init(
+      kg, P_door, make_float3(1.0f, 0.0f, 0.0f), 0.75f, 1, 1.0f, &vdist_cloud);
+  TEST_EXPECT_TRUE(!ok_cloud);
+
+  /* 3. Runtime flags gating: clearing GUIDING_RUNTIME_VOLUME disables volume guiding
+   *    immediately while leaving VIS & SSS intact; clearing VIS returns 0xFFFFFFFFu. */
+  fread[idx_door].light_tree_vis_mask = 0x0000FFFFu;
+  TEST_EXPECT_TRUE(guiding_get_light_tree_vis_mask(kg, h_door) == 0x0000FFFFu);
+
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL & ~GUIDING_RUNTIME_VOLUME;
+  GuidingVolumeDist vdist_off{};
+  TEST_EXPECT_TRUE(
+      !guiding_volume_dist_init(kg, P_door, make_float3(1.0f, 0.0f, 0.0f), 0.45f, 1, 1.0f, &vdist_off));
+  TEST_EXPECT_TRUE(guiding_get_light_tree_vis_mask(kg, h_door) == 0x0000FFFFu);
+
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_NONE;
+  TEST_EXPECT_TRUE(guiding_get_light_tree_vis_mask(kg, h_door) == 0xFFFFFFFFu);
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -1451,6 +1595,11 @@ TEST(IntegratorGuidingStandalone, DwivediSSSIlluminationSteeringUnbiasedness)
 {
   run_test_dwivedi_sss_illumination_steering_unbiasedness();
 }
+
+TEST(IntegratorGuidingStandalone, P35RuntimeFlagsSummaryAndCloudCutoff)
+{
+  run_test_p35_runtime_flags_summary_and_cloud_cutoff();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -1469,6 +1618,7 @@ int main()
   ccl::run_test_adrrs_lobe_aware_continuity_and_mixed_unbiasedness();
   ccl::run_test_volume_guiding_vmf_phase_and_similarity();
   ccl::run_test_dwivedi_sss_illumination_steering_unbiasedness();
+  ccl::run_test_p35_runtime_flags_summary_and_cloud_cutoff();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

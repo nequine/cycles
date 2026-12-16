@@ -1475,12 +1475,18 @@ void PathTrace::set_guiding_params(const GuidingParams &guiding_params, const bo
 
   if (guiding_params_.use && (modified || reset)) {
     guiding_update_count_ = 0;
+    guiding_scene_disabled_mask_ = 0u;
+    guiding_training_stopped_early_ = false;
+    render_scheduler_.set_guiding_training_stopped(false);
     if (device_scene_->guiding_coarse_read.size() > 0) {
       device_scene_->guiding_coarse_read.zero_to_device();
       device_scene_->guiding_coarse_write.zero_to_device();
       device_scene_->guiding_cells_read.zero_to_device();
       device_scene_->guiding_cells_write.zero_to_device();
       device_scene_->guiding_vis_stats.zero_to_device();
+      if (device_scene_->guiding_em_summary.size() > 0) {
+        device_scene_->guiding_em_summary.zero_to_device();
+      }
     }
   }
 }
@@ -1495,14 +1501,41 @@ void PathTrace::guiding_prepare_structures(const RenderWork &render_work)
   const int training_limit = (guiding_params_.training_samples > 0) ?
                                  guiding_params_.training_samples :
                                  128;
-  const bool train = (completed_before < training_limit);
+
+  /* P3.5 Navigation fast-path: while actively navigating or rendering coarse interactive preview
+   * frames (resolution_divider > 1), freeze guiding training and bypass guiding lookups/ADRRS so
+   * camera drags achieve minimum 1-spp latency while keeping the world-space cache warm. */
+  const bool nav_bypass = is_navigating_.load(std::memory_order_acquire) ||
+                          (render_work.resolution_divider > 1.0f);
+
+  uint32_t base_flags = GUIDING_RUNTIME_NONE;
+  if (guiding_params_.use) {
+    if (guiding_params_.use_surface_guiding) {
+      base_flags |= GUIDING_RUNTIME_SURFACE;
+    }
+    if (guiding_params_.use_volume_guiding) {
+      base_flags |= GUIDING_RUNTIME_VOLUME;
+    }
+    base_flags |= GUIDING_RUNTIME_VIS | GUIDING_RUNTIME_SSS;
+    if (guiding_params_.use_adrrs) {
+      base_flags |= GUIDING_RUNTIME_ADRRS;
+    }
+  }
+
+  const int runtime_flags = nav_bypass ? (int)GUIDING_RUNTIME_NONE :
+                                         (int)(base_flags & ~guiding_scene_disabled_mask_);
+  const bool train = !nav_bypass && !guiding_training_stopped_early_ &&
+                     (completed_before < training_limit);
   const int train_int = train ? 1 : 0;
 
-  if (device_scene_->data.integrator.train_guiding != train_int) {
+  if (device_scene_->data.integrator.train_guiding != train_int ||
+      device_scene_->data.integrator.guiding_runtime_flags != runtime_flags)
+  {
     device_scene_->data.integrator.train_guiding = train_int;
+    device_scene_->data.integrator.guiding_runtime_flags = runtime_flags;
     device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
     for (auto &&path_trace_work : path_trace_works_) {
-      path_trace_work->guiding_set_training(train);
+      path_trace_work->guiding_set_runtime_state(train, runtime_flags);
     }
   }
 }
@@ -1512,20 +1545,90 @@ void PathTrace::guiding_update_structures(const RenderWork &render_work)
   if (render_work.path_trace.num_samples <= 0) {
     return;
   }
+  if (is_navigating_.load(std::memory_order_acquire) || render_work.resolution_divider > 1.0f ||
+      guiding_training_stopped_early_)
+  {
+    return;
+  }
   const int completed_after = render_scheduler_.get_num_rendered_samples();
   const int training_limit = (guiding_params_.training_samples > 0) ?
                                  guiding_params_.training_samples :
                                  128;
+  /* In interactive viewport mode (cycles:interactive), defer initial EM barriers past waves 1-2
+   * so first preview frames publish immediately with zero EM barrier stall. */
+  if (render_scheduler_.is_interactive_viewport() && completed_after < 4 &&
+      completed_after < training_limit)
+  {
+    return;
+  }
   const bool at_barrier = (completed_after > 0) &&
                           (is_power_of_two(completed_after) || completed_after == training_limit);
   if (!at_barrier) {
     return;
   }
 
+  uint32_t summary[GUIDING_EM_SUMMARY_SIZE] = {};
   for (auto &&path_trace_work : path_trace_works_) {
-    path_trace_work->guiding_run_em_step(completed_after);
+    path_trace_work->guiding_run_em_step(completed_after, summary);
   }
   guiding_update_count_++;
+
+  /* Per-feature scene-level auto-gating and early training cutoff (P3.5).
+   * Strictly disabled when guiding_auto_gate_kl == 0 (manual ablation / override). */
+  if (device_scene_->data.integrator.guiding_auto_gate_kl > 0.0f && completed_after >= 8) {
+    const uint32_t surf_trained = summary[GUIDING_EM_SUMMARY_SURF_TRAINED];
+    const uint32_t surf_gated = summary[GUIDING_EM_SUMMARY_SURF_GATED_OFF];
+    const uint32_t vol_trained = summary[GUIDING_EM_SUMMARY_VOL_TRAINED];
+    const uint32_t vol_gated = summary[GUIDING_EM_SUMMARY_VOL_GATED_OFF];
+    const uint32_t vis_occ = summary[GUIDING_EM_SUMMARY_VIS_OCCLUDED];
+    const uint32_t surf_conv = summary[GUIDING_EM_SUMMARY_SURF_CONVERGED];
+    const uint32_t vol_conv = summary[GUIDING_EM_SUMMARY_VOL_CONVERGED];
+    const uint32_t sss_active = summary[GUIDING_EM_SUMMARY_SSS_ACTIVE];
+
+    if (surf_trained >= 32u && (float)surf_gated > 0.85f * (float)surf_trained) {
+      guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_SURFACE;
+    }
+    if (vol_trained >= 16u && (float)vol_gated > 0.85f * (float)vol_trained) {
+      guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_VOLUME;
+    }
+    if (completed_after >= 16 && (surf_trained + vol_trained) >= 32u && vis_occ == 0u) {
+      guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_VIS;
+    }
+
+    /* Early training cutoff:
+     *  - Case A (simple/open scene): all active directional features auto-gated off, no occluded
+     *    light clusters, and no active SSS drift cells -> stop training immediately after wave 8
+     *    (single-light scenes) or wave 16 (multi-light scenes).
+     *  - Case B (converged cache): >= 90% of trained cells have stabilized in irradiance and
+     *    guiding alpha by sample 32 -> stop training early to eliminate wave 33..64 splat cost. */
+    const bool trivial_lights = (device_scene_->data.integrator.num_lights <= 1);
+    const bool surf_inactive = (surf_trained < 32u) ||
+                               ((guiding_scene_disabled_mask_ & GUIDING_RUNTIME_SURFACE) != 0u);
+    const bool vol_inactive = (vol_trained < 16u) ||
+                              ((guiding_scene_disabled_mask_ & GUIDING_RUNTIME_VOLUME) != 0u);
+    const bool simple_scene_done =
+        (surf_trained >= 32u || vol_trained >= 16u) && surf_inactive && vol_inactive &&
+        (vis_occ == 0u) && (sss_active == 0u) && (completed_after >= (trivial_lights ? 8 : 16));
+
+    const uint32_t total_trained = surf_trained + vol_trained;
+    const uint32_t total_conv = surf_conv + vol_conv;
+    const bool converged_early =
+        (completed_after >= 32) && (total_trained >= 64u) &&
+        ((float)total_conv >= 0.90f * (float)total_trained);
+
+    if (simple_scene_done || converged_early) {
+      if (simple_scene_done) {
+        guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_VIS | GUIDING_RUNTIME_ADRRS;
+      }
+      guiding_training_stopped_early_ = true;
+      render_scheduler_.set_guiding_training_stopped(true);
+      LOG_INFO << "Path guiding early training cutoff at " << completed_after << " spp ("
+               << (simple_scene_done ? "scene auto-gated" : "cache converged")
+               << "; surf=" << surf_gated << "/" << surf_trained << " vol=" << vol_gated << "/"
+               << vol_trained << " vis_occ=" << vis_occ << " conv=" << total_conv << "/"
+               << total_trained << ").";
+    }
+  }
 }
 
 CCL_NAMESPACE_END

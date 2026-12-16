@@ -39,6 +39,7 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
 
   /* Have any BSDF to guide? */
   if (!(kernel_data.integrator.use_guiding && kernel_data.integrator.use_surface_guiding &&
+        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_SURFACE) != 0 &&
         (sd->runtime_flag & SR_BSDF_HAS_EVAL)))
   {
     INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
@@ -554,6 +555,8 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
   const bool active_guiding = (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
                               kernel_data.integrator.use_guiding &&
                               kernel_data.integrator.use_surface_guiding &&
+                              (kernel_data.integrator.guiding_runtime_flags &
+                               GUIDING_RUNTIME_SURFACE) != 0 &&
                               guiding_dist != nullptr && guiding_dist->valid &&
                               !CLOSURE_IS_BSDF_TRANSPARENT(sc->type) &&
                               (bsdf_get_specular_roughness_squared(sc) > 1.0e-8f);

@@ -119,6 +119,7 @@ NODE_DEFINE(Integrator)
               GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS);
   SOCKET_FLOAT(guiding_roughness_threshold, "Guiding Roughness Threshold", 0.05f);
   SOCKET_FLOAT(guiding_auto_gate_kl, "Guiding Auto-Gate KL Threshold", 0.15f);
+  SOCKET_BOOLEAN(use_guiding_adrrs, "Guiding ADRRS", true);
 
   SOCKET_BOOLEAN(caustics_reflective, "Reflective Caustics", true);
   SOCKET_BOOLEAN(caustics_refractive, "Refractive Caustics", true);
@@ -322,6 +323,23 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->train_guiding = kintegrator->use_guiding;
   kintegrator->use_surface_guiding = guiding_params.use_surface_guiding;
   kintegrator->use_volume_guiding = guiding_params.use_volume_guiding;
+  kintegrator->use_guiding_adrrs = guiding_params.use && guiding_params.use_adrrs;
+  {
+    uint32_t rt_flags = GUIDING_RUNTIME_NONE;
+    if (guiding_params.use) {
+      if (guiding_params.use_surface_guiding) {
+        rt_flags |= GUIDING_RUNTIME_SURFACE;
+      }
+      if (guiding_params.use_volume_guiding) {
+        rt_flags |= GUIDING_RUNTIME_VOLUME;
+      }
+      rt_flags |= GUIDING_RUNTIME_VIS | GUIDING_RUNTIME_SSS;
+      if (guiding_params.use_adrrs) {
+        rt_flags |= GUIDING_RUNTIME_ADRRS;
+      }
+    }
+    kintegrator->guiding_runtime_flags = (int)rt_flags;
+  }
   kintegrator->surface_guiding_probability = surface_guiding_probability;
   kintegrator->volume_guiding_probability = volume_guiding_probability;
   kintegrator->use_guiding_direct_light = use_guiding_direct_light;
@@ -421,6 +439,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     const bool need_alloc = (dscene->guiding_coarse_read.size() != coarse_cap) ||
                             (dscene->guiding_cells_read.size() != fine_cap) ||
                             (dscene->guiding_vis_stats.size() != fine_cap) ||
+                            (dscene->guiding_em_summary.size() != GUIDING_EM_SUMMARY_SIZE) ||
                             (dscene->guiding_coarse_read.device_pointer == 0);
     if (need_alloc) {
       memset(dscene->guiding_coarse_read.alloc(coarse_cap),
@@ -438,17 +457,22 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       memset(dscene->guiding_vis_stats.alloc(fine_cap),
              0,
              (size_t)fine_cap * sizeof(GuidingVisStats));
+      memset(dscene->guiding_em_summary.alloc(GUIDING_EM_SUMMARY_SIZE),
+             0,
+             (size_t)GUIDING_EM_SUMMARY_SIZE * sizeof(uint));
       /* copy_to_device() binds MEM_GLOBAL pointers into KernelGlobals/KernelParams on all backends. */
       dscene->guiding_coarse_read.copy_to_device();
       dscene->guiding_coarse_write.copy_to_device();
       dscene->guiding_cells_read.copy_to_device();
       dscene->guiding_cells_write.copy_to_device();
       dscene->guiding_vis_stats.copy_to_device();
+      dscene->guiding_em_summary.copy_to_device();
       dscene->guiding_coarse_read.clear_modified();
       dscene->guiding_coarse_write.clear_modified();
       dscene->guiding_cells_read.clear_modified();
       dscene->guiding_cells_write.clear_modified();
       dscene->guiding_vis_stats.clear_modified();
+      dscene->guiding_em_summary.clear_modified();
     }
     else if (reanchor) {
       dscene->guiding_coarse_read.zero_to_device();
@@ -456,6 +480,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       dscene->guiding_cells_read.zero_to_device();
       dscene->guiding_cells_write.zero_to_device();
       dscene->guiding_vis_stats.zero_to_device();
+      dscene->guiding_em_summary.zero_to_device();
     }
   }
   else {
@@ -469,6 +494,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     dscene->guiding_cells_read.free();
     dscene->guiding_cells_write.free();
     dscene->guiding_vis_stats.free();
+    dscene->guiding_em_summary.free();
   }
 
   kintegrator->sample_clamp_direct = (sample_clamp_direct == 0.0f) ? FLT_MAX :
@@ -579,6 +605,7 @@ void Integrator::device_free(Device * /*unused*/, DeviceScene *dscene, bool forc
   dscene->guiding_cells_read.free_if_need_realloc(force_free);
   dscene->guiding_cells_write.free_if_need_realloc(force_free);
   dscene->guiding_vis_stats.free_if_need_realloc(force_free);
+  dscene->guiding_em_summary.free_if_need_realloc(force_free);
 }
 
 bool Integrator::is_modified() const
@@ -733,6 +760,7 @@ GuidingParams Integrator::get_guiding_params(const Device *device) const
   guiding_params.use_volume_guiding = use && use_volume_guiding &&
                                       volume_guiding_probability > 0.0f;
   guiding_params.use = guiding_params.use_surface_guiding || guiding_params.use_volume_guiding;
+  guiding_params.use_adrrs = use && use_guiding_adrrs;
   guiding_params.type = guiding_distribution_type;
   guiding_params.training_samples = guiding_training_samples;
   guiding_params.deterministic = deterministic_guiding;

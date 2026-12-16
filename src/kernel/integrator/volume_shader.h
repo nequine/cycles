@@ -98,6 +98,7 @@ ccl_device_inline void volume_shader_prepare_guiding(
   const int num_phases = phases->num_closure;
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
       !kernel_data.integrator.use_guiding || !kernel_data.integrator.use_volume_guiding ||
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VOLUME) == 0 ||
       num_phases == 0)
   {
     return;

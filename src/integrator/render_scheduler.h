@@ -105,6 +105,10 @@ class RenderScheduler {
   void set_need_schedule_rebalance(bool need_schedule_rebalance);
 
   bool is_background() const;
+  bool is_interactive_viewport() const
+  {
+    return default_start_resolution_divider_ > 0;
+  }
 
   void set_denoiser_params(const DenoiseParams &params);
   bool is_denoiser_gpu_used() const;
@@ -230,6 +234,10 @@ class RenderScheduler {
 
   /* Configure dyadic guiding training wave barriers (1, 2, 4, 8, 16, 32, ...). */
   void set_guiding_training(const bool use_guiding, const int training_samples);
+  void set_guiding_training_stopped(const bool stopped)
+  {
+    guiding_training_stopped_ = stopped;
+  }
 
   /* Atelier patch (0043): live viewport navigation state from Session::set_navigating.
    * While true, the scheduler holds its coarse start resolution divider instead of
@@ -524,6 +532,7 @@ class RenderScheduler {
   int clamp_samples_to_guiding_barrier(const int scheduled_samples) const;
 
   bool use_guiding_ = false;
+  bool guiding_training_stopped_ = false;
   int guiding_training_samples_ = 128;
 
   /* Live viewport navigation state written from the Hydra thread via Session::set_navigating

@@ -102,6 +102,12 @@ class PathTrace {
    * Use to setup the guiding structures before each rendering iteration. */
   void set_guiding_params(const GuidingParams &params, const bool reset);
 
+  /* Inform path tracer of live viewport camera navigation state (P3.5 fast-path). */
+  void set_navigating(const bool navigating)
+  {
+    is_navigating_.store(navigating, std::memory_order_release);
+  }
+
   /* Sets output driver for render buffer output. */
   void set_output_driver(unique_ptr<OutputDriver> driver);
 
@@ -306,6 +312,9 @@ class PathTrace {
   /* Guiding related attributes (cross-platform spatial-hash guider). */
   GuidingParams guiding_params_;
   int guiding_update_count_ = 0;
+  uint32_t guiding_scene_disabled_mask_ = 0u;
+  bool guiding_training_stopped_early_ = false;
+  std::atomic<bool> is_navigating_{false};
 
 #if defined(WITH_PATH_GUIDING)
   /* Legacy OpenPGL fields kept for optional compile-time compatibility. */

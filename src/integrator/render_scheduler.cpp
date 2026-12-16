@@ -1044,16 +1044,22 @@ void RenderScheduler::set_guiding_training(const bool use_guiding, const int tra
 {
   use_guiding_ = use_guiding;
   guiding_training_samples_ = (training_samples > 0) ? training_samples : 128;
+  if (!use_guiding_) {
+    guiding_training_stopped_ = false;
+  }
 }
 
 int RenderScheduler::clamp_samples_to_guiding_barrier(const int scheduled_samples) const
 {
-  if (!use_guiding_ || scheduled_samples <= 0 ||
-      state_.num_rendered_samples >= guiding_training_samples_)
+  if (!use_guiding_ || guiding_training_stopped_ || scheduled_samples <= 0 ||
+      state_.num_rendered_samples >= guiding_training_samples_ ||
+      is_navigating_.load(std::memory_order_acquire) || state_.resolution_divider > pixel_size_)
   {
     return scheduled_samples;
   }
-  int next_barrier = 1;
+  /* In interactive viewport mode (cycles:interactive), defer the first EM barrier past waves 1-2
+   * so initial preview frames publish immediately without EM kernel synchronization stalls. */
+  int next_barrier = (default_start_resolution_divider_ > 0) ? 4 : 1;
   while (next_barrier <= state_.num_rendered_samples && next_barrier < guiding_training_samples_) {
     next_barrier <<= 1;
   }

@@ -278,7 +278,8 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
   ADRRSDecision out = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
 #if defined(__KERNEL_GUIDING__)
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
-      !kernel_data.integrator.use_guiding)
+      !kernel_data.integrator.use_guiding || !kernel_data.integrator.use_guiding_adrrs ||
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS) == 0)
   {
     return out;
   }

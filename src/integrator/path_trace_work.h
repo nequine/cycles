@@ -151,8 +151,11 @@ class PathTraceWork {
   }
 
   /* Cross-platform spatial-hash path guiding hooks (CPU + GPU). */
-  virtual void guiding_set_training(const bool /*train*/) {}
-  virtual void guiding_run_em_step(const int /*completed_samples*/) {}
+  virtual void guiding_set_runtime_state(const bool /*train*/, const int /*runtime_flags*/) {}
+  virtual void guiding_run_em_step(const int /*completed_samples*/,
+                                   uint32_t * /*out_summary*/ = nullptr)
+  {
+  }
 
 #if defined(WITH_PATH_GUIDING)
   /* Initializes the per-thread guiding kernel data. */

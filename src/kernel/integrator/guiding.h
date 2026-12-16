@@ -1102,6 +1102,50 @@ ccl_device void integrator_guiding_update_coarse(KernelGlobals kg,
 #endif
 }
 
+ccl_device_forceinline void guiding_em_record_summary(KernelGlobals kg,
+                                                      const ccl_global GuidingReadCell *cell,
+                                                      const bool is_sss_cell,
+                                                      const bool converged)
+{
+#ifndef __KERNEL_GPU__
+  if (kg->guiding_em_summary.data == nullptr) {
+    return;
+  }
+#endif
+  ccl_global uint *summary = kernel_data_array(guiding_em_summary);
+  if (is_sss_cell) {
+    atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_SSS_ACTIVE]);
+  }
+  if (cell->light_tree_vis_mask != 0xFFFFFFFFu) {
+    atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_VIS_OCCLUDED]);
+  }
+  const uint32_t f = cell->flags;
+  if ((f & GUIDING_CELL_FLAG_TRAINED) == 0u || cell->sample_count < 12.0f) {
+    return;
+  }
+  const bool is_vol = (cell->key_hi & (1u << 29u)) != 0u;
+  if (is_vol) {
+    if (!is_sss_cell) {
+      atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_VOL_TRAINED]);
+      if ((f & GUIDING_CELL_FLAG_GATED_OFF) != 0u || cell->guiding_alpha <= 1.0e-4f) {
+        atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_VOL_GATED_OFF]);
+      }
+      if (converged) {
+        atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_VOL_CONVERGED]);
+      }
+    }
+  }
+  else {
+    atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_SURF_TRAINED]);
+    if ((f & GUIDING_CELL_FLAG_GATED_OFF) != 0u || cell->guiding_alpha <= 1.0e-4f) {
+      atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_SURF_GATED_OFF]);
+    }
+    if (converged) {
+      atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_SURF_CONVERGED]);
+    }
+  }
+}
+
 /* Tier-2 Incremental MAP-EM M-Step + KL-Divergence Auto-Gating. */
 ccl_device void integrator_guiding_update_em(KernelGlobals kg,
                                              const int fine_idx,
@@ -1213,6 +1257,7 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   const float wave_sum_w = stats->sum_weight;
   const uint32_t wave_splats = stats->num_splats;
   const uint32_t wave_queries = stats->num_queries;
+  const bool is_sss_cell = (stats->sss_queries != 0u);
   stats->sum_irradiance = 0.0f;
   stats->sum_irradiance_indirect = 0.0f;
   stats->sum_irradiance_sq_guided = 0.0f;
@@ -1223,6 +1268,8 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
 
   const uint32_t flags = cell->flags;
   const bool was_trained = (flags & GUIDING_CELL_FLAG_TRAINED) != 0u;
+  const float prev_irr_est = cell->irradiance_est;
+  const float prev_alpha = cell->guiding_alpha;
 
   /* Warm-start newly split fine cells from their parent coarse fallback cell if not yet trained. */
   if (!was_trained && wave_splats < GUIDING_MIN_TRAIN_SPLATS &&
@@ -1251,10 +1298,14 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
         }
       }
     }
+    guiding_em_record_summary(kg, cell, is_sss_cell, false);
     return;
   }
 
   if (wave_splats == 0u && wave_queries == 0u) {
+    const bool idle_conv = was_trained && ((flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u ||
+                                           cell->sample_count >= 32.0f);
+    guiding_em_record_summary(kg, cell, is_sss_cell, idle_conv);
     return;
   }
 
@@ -1277,9 +1328,11 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   }
 
   if (!was_trained && wave_splats < GUIDING_MIN_TRAIN_SPLATS) {
+    guiding_em_record_summary(kg, cell, is_sss_cell, false);
     return;
   }
   if (wave_sum_w <= 1.0e-12f && !was_trained) {
+    guiding_em_record_summary(kg, cell, is_sss_cell, false);
     return;
   }
 
@@ -1341,6 +1394,7 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   }
 
   if (sum_tot_w <= 1.0e-12f) {
+    guiding_em_record_summary(kg, cell, is_sss_cell, false);
     return;
   }
 
@@ -1437,11 +1491,19 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
       1.0f);
   uint32_t new_flags = (flags | GUIDING_CELL_FLAG_TRAINED) & ~GUIDING_CELL_FLAG_GATED_OFF;
 
-  /* Auto-gate flat/uniform cells after >= 4 samples so open exteriors pay ~0 guiding overhead. */
+  /* Auto-gate flat/uniform cells after >= 4 samples so open exteriors pay ~0 guiding overhead.
+   * For non-SSS 3D volume cells, an open-sky hemisphere already has KL(hemisphere || S^2) = ln(2)
+   * (~0.693 nats), so gate volume directional guiding_alpha to 0 below 0.65 + 2*gate_kl while
+   * keeping GUIDING_CELL_FLAG_GATED_OFF at 2*gate_kl so Dwivedi SSS interior cells stay intact. */
   if (eff_gate_kl > 0.0f && completed_samples >= 4 && cell->sample_count >= 12.0f &&
       kl_est < eff_gate_kl)
   {
     new_flags |= GUIDING_CELL_FLAG_GATED_OFF;
+    cell->guiding_alpha = 0.0f;
+  }
+  else if (is_vol_cell && !is_sss_cell && gate_kl > 0.0f && completed_samples >= 4 &&
+           cell->sample_count >= 12.0f && kl_est < (0.65f + gate_kl * 2.0f))
+  {
     cell->guiding_alpha = 0.0f;
   }
   else {
@@ -1457,6 +1519,13 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   }
 
   cell->flags = new_flags;
+
+  const float irr_delta = fabsf(cell->irradiance_est - prev_irr_est) /
+                          fmaxf(cell->irradiance_est, 1.0e-4f);
+  const float alpha_delta = fabsf(cell->guiding_alpha - prev_alpha);
+  const bool converged = was_trained && cell->sample_count >= 32.0f && irr_delta < 0.08f &&
+                         alpha_delta < 0.04f;
+  guiding_em_record_summary(kg, cell, is_sss_cell, converged);
 #else
   (void)kg;
   (void)fine_idx;
@@ -1527,7 +1596,9 @@ ccl_device_forceinline uint32_t guiding_get_light_tree_vis_mask(
     ccl_attr_maybe_unused KernelGlobals kg, ccl_attr_maybe_unused const uint32_t cell_handle)
 {
 #if defined(__KERNEL_GUIDING__)
-  if (cell_handle == GUIDING_CELL_INVALID) {
+  if ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) == 0 ||
+      cell_handle == GUIDING_CELL_INVALID)
+  {
     return 0xFFFFFFFFu;
   }
   const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(cell_handle);
@@ -1686,6 +1757,12 @@ ccl_device_forceinline void guiding_record_surface_segment(
   }
 
   const bool train = (kernel_data.integrator.train_guiding != 0);
+  if (!train && (kernel_data.integrator.guiding_runtime_flags &
+                 (GUIDING_RUNTIME_SURFACE | GUIDING_RUNTIME_VIS | GUIDING_RUNTIME_ADRRS)) == 0)
+  {
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
+    return;
+  }
   const uint32_t handle = guiding_resolve_cell(kg, sd->P, sd->N, false, train, nullptr);
   INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = handle;
 
@@ -1952,6 +2029,9 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
   dist->alpha = 0.0f;
 
 #if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VOLUME) == 0) {
+    return false;
+  }
   /* Cumulative multi-bounce guiding weight guard: 1 / unguided_throughput tracks the exact
    * product of (p_phase / q_mix) across prior bounces on this path prefix. Smoothly taper alpha
    * to zero once a path's cumulative guiding boost approaches ~3x (or ~1.5x under indirect
@@ -1995,11 +2075,18 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
   const float phys_abs_g = fabsf(phys_g);
   const float eff_g = phys_g * (1.0f - 0.5f * sim_t);
   const float abs_g = fabsf(eff_g);
-  /* Preserve generous exact-phase coverage on strongly forward-peaked media (g >= 0.75) using
+  /* Preserve generous exact-phase coverage on strongly forward-peaked media (g >= 0.70) using
    * the physical phase anisotropy (not similarity-relaxed eff_g) so alpha always decays
-   * monotonically for deep scatter orders b > 16 and stays clamping-safe. */
+   * monotonically for deep scatter orders b > 16 and stays clamping-safe. Under indirect
+   * clamping, strongly forward-peaked HG/Mie clouds (|g| >= 0.72) already concentrate tighter
+   * than a broad vMF mixture, so taper aniso_scale smoothly to 0 over |g| in [0.55, 0.72] to
+   * eliminate multi-bounce clamping energy loss on 64-bounce clouds while preserving 100% gain
+   * on moderate-anisotropy interior volumes (|g| <= 0.50). */
   const float aniso_scale = has_indirect_clamp ?
-                                clamp(1.0f - 0.95f * phys_abs_g * phys_abs_g, 0.15f, 1.0f) :
+                                ((phys_abs_g <= 0.55f) ?
+                                     (1.0f - 0.55f * phys_abs_g * phys_abs_g) :
+                                     clamp((0.72f - phys_abs_g) / 0.17f, 0.0f, 1.0f) *
+                                         (1.0f - 0.55f * 0.55f * 0.55f)) :
                                 (1.0f - 0.55f * phys_abs_g * phys_abs_g);
   const float cell_conf = clamp((cell->sample_count - 4.0f) / 12.0f, 0.25f, 1.0f);
   const float max_alpha = has_indirect_clamp ? 0.45f : 0.65f;
@@ -2137,7 +2224,8 @@ ccl_device_noinline void guiding_subsurface_dwivedi_params(
 
 #if defined(__KERNEL_GUIDING__)
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
-      !kernel_data.integrator.use_guiding)
+      !kernel_data.integrator.use_guiding ||
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_SSS) == 0)
   {
     return;
   }
@@ -2280,6 +2368,10 @@ ccl_device_forceinline void guiding_record_bssrdf_exit(
         atomic_fetch_and_inc_uint32(
             &kernel_data_array(guiding_cells_write)[fine_idx].num_queries);
       }
+      if (kernel_data_array(guiding_cells_write)[fine_idx].sss_queries == 0u) {
+        atomic_fetch_and_inc_uint32(
+            &kernel_data_array(guiding_cells_write)[fine_idx].sss_queries);
+      }
     }
     const float3 delta = P_exit - P_in;
     const float dist = len(delta);
@@ -2316,6 +2408,10 @@ ccl_device_forceinline void guiding_record_volume_segment(
   }
 
   const bool train = (kernel_data.integrator.train_guiding != 0);
+  if (!train && (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VOLUME) == 0) {
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
+    return;
+  }
   const uint32_t handle = guiding_resolve_cell(kg, P, zero_float3(), true, train, nullptr);
   INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = handle;
 

@@ -279,7 +279,18 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
       strength = zero_float3();
     }
 
-    _light->set_strength(strength);
+    if (_lightType == HdPrimTypeTokens->domeLight) {
+      /* Background lights bake color/intensity/exposure into their shader graph
+       * (evaluated identically by forward shade_background and NEE shade_light_nee).
+       * Keep BackgroundLight::strength at (1,1,1) when active (matching native Cycles)
+       * so light_sample_shader_eval_nee_constant and LightTree do not multiply strength
+       * a second time (which previously created a 1/intensity NEE vs. forward mismatch). */
+      _domeStrength = strength;
+      _light->set_strength((visible && !is_zero(strength)) ? one_float3() : zero_float3());
+    }
+    else {
+      _light->set_strength(strength);
+    }
     _light->set_is_enabled(visible);
 
     if (_object->visibility_is_modified() || _object->light_set_membership_is_modified() ||
@@ -618,8 +629,9 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
 
   if (_lightType == HdPrimTypeTokens->domeLight) {
     BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
-    /* Bake strength into shader graph, since only the shader is used for background lights */
-    bgNode->set_color(_light->get_strength());
+    /* Bake strength into shader graph, since BackgroundLight::strength is kept at 1.0
+     * so forward background hits and NEE evaluate identical radiance. */
+    bgNode->set_color(_domeStrength);
 
     graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
 
@@ -662,7 +674,7 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
         if (_lightType == HdPrimTypeTokens->domeLight) {
           VectorMathNode *mathNode = graph->create_node<VectorMathNode>();
           mathNode->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
-          mathNode->set_vector2(_light->get_strength());
+          mathNode->set_vector2(_domeStrength);
 
           graph->connect(blackbodyNode->output("Color"), mathNode->input("Vector1"));
           graph->connect(mathNode->output("Vector"), outputNode->input("Color"));
@@ -808,7 +820,7 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
         else if (_lightType == HdPrimTypeTokens->domeLight) {
           VectorMathNode *mathNode = graph->create_node<VectorMathNode>();
           mathNode->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
-          mathNode->set_vector2(_light->get_strength());
+          mathNode->set_vector2(_domeStrength);
 
           graph->connect(textureNode->output("Color"), mathNode->input("Vector1"));
           graph->connect(mathNode->output("Vector"), outputNode->input("Color"));

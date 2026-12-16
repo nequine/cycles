@@ -511,6 +511,14 @@ bool Scene::need_camera_only_reset()
          (camera->is_modified() || light_manager->need_update());
 }
 
+bool Scene::need_guiding_reset() const
+{
+  return background->is_modified() || image_manager->need_update() ||
+         object_manager->need_update() || geometry_manager->need_update() ||
+         light_manager->need_update() || shader_manager->need_update() ||
+         particle_system_manager->need_update() || procedural_manager->need_update();
+}
+
 void Scene::reset()
 {
   osl_manager->reset(this);

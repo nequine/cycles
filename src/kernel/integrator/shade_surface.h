@@ -788,6 +788,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   }
 
   if (kernel_data.integrator.use_guiding && kernel_data.integrator.use_surface_guiding &&
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_SURFACE) != 0 &&
       (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       guiding_dist != nullptr && guiding_dist->valid && unguided_bsdf_pdf > 0.0f)
   {

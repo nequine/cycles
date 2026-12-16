@@ -317,6 +317,9 @@ RenderWork Session::run_update_for_next_iteration()
   /* Perform delayed reset if requested. */
   bool reset_buffers = delayed_reset_buffer_params();
 
+  /* Check whether world-space light transport changed BEFORE update_scene() clears dirty flags. */
+  const bool guiding_transport_dirty = scene->need_guiding_reset();
+
   /* Update scene */
   const bool reset_scene = update_scene(delayed_reset_.do_reset);
 
@@ -363,7 +366,7 @@ RenderWork Session::run_update_for_next_iteration()
   /* Update path guiding. */
   {
     const GuidingParams guiding_params = scene->integrator->get_guiding_params(device.get());
-    const bool guiding_reset = (guiding_params.use) ? reset_scene : false;
+    const bool guiding_reset = (guiding_params.use) ? guiding_transport_dirty : false;
     path_trace_->set_guiding_params(guiding_params, guiding_reset);
   }
 
@@ -705,6 +708,9 @@ void Session::set_navigating(bool navigating)
 {
   eviction_manager_.set_navigating(navigating);
   render_scheduler_.set_navigating(navigating);
+  if (path_trace_) {
+    path_trace_->set_navigating(navigating);
+  }
   if (!navigating) {
     /* Wake the render loop if it finished the coarse navigating preview and
      * is waiting in run_wait_for_work(), so progressive step-down starts

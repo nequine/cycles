@@ -14,6 +14,7 @@ struct GuidingParams {
   bool use = false;
   bool use_surface_guiding = false;
   bool use_volume_guiding = false;
+  bool use_adrrs = true;
 
   GuidingDistributionType type = GUIDING_TYPE_PARALLAX_AWARE_VMM;
   GuidingDirectionalSamplingType sampling_type = GUIDING_DIRECTIONAL_SAMPLING_TYPE_PRODUCT_MIS;

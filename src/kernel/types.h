@@ -1850,7 +1850,7 @@ typedef struct ccl_align(16) GuidingWriteStats {
   float sum_weight;
   uint32_t num_splats;
   uint32_t num_queries;
-  float pad0;
+  uint32_t sss_queries;
   float pad1;
   float pad2;
 } GuidingWriteStats;
@@ -1862,6 +1862,31 @@ typedef struct ccl_align(16) GuidingVisStats {
   uint32_t cluster_bytes[8];
 } GuidingVisStats;
 static_assert(sizeof(GuidingVisStats) == 32, "GuidingVisStats must be 32 bytes");
+
+/* Runtime-mutable (DONT_SPECIALIZE) guiding feature mask updated between waves
+ * for navigation fast-path and per-feature scene-level auto-gating (P3.5). */
+enum GuidingRuntimeFlags : uint32_t {
+  GUIDING_RUNTIME_NONE = 0u,
+  GUIDING_RUNTIME_SURFACE = (1u << 0),
+  GUIDING_RUNTIME_VOLUME = (1u << 1),
+  GUIDING_RUNTIME_VIS = (1u << 2),
+  GUIDING_RUNTIME_ADRRS = (1u << 3),
+  GUIDING_RUNTIME_SSS = (1u << 4),
+  GUIDING_RUNTIME_ALL = 0x1Fu,
+};
+
+/* Compact 8-uint device summary populated during integrator_guiding_update_em (P3.5). */
+enum GuidingEMSummaryIndex : uint32_t {
+  GUIDING_EM_SUMMARY_SURF_TRAINED = 0u,
+  GUIDING_EM_SUMMARY_SURF_GATED_OFF = 1u,
+  GUIDING_EM_SUMMARY_VOL_TRAINED = 2u,
+  GUIDING_EM_SUMMARY_VOL_GATED_OFF = 3u,
+  GUIDING_EM_SUMMARY_VIS_OCCLUDED = 4u,
+  GUIDING_EM_SUMMARY_SURF_CONVERGED = 5u,
+  GUIDING_EM_SUMMARY_VOL_CONVERGED = 6u,
+  GUIDING_EM_SUMMARY_SSS_ACTIVE = 7u,
+  GUIDING_EM_SUMMARY_SIZE = 8u,
+};
 
 struct KernelLightTreeEmitter {
   /* Bounding cone. */

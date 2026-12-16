@@ -364,7 +364,7 @@ void PathTraceWorkCPU::denoise_volume_guiding_buffers()
   });
 }
 
-void PathTraceWorkCPU::guiding_set_training(const bool train)
+void PathTraceWorkCPU::guiding_set_runtime_state(const bool train, const int runtime_flags)
 {
   if (!kernel_thread_globals_) {
     return;
@@ -372,10 +372,11 @@ void PathTraceWorkCPU::guiding_set_training(const bool train)
   const int val = train ? 1 : 0;
   for (ThreadKernelGlobalsCPU &kg : *kernel_thread_globals_) {
     kg.data.integrator.train_guiding = val;
+    kg.data.integrator.guiding_runtime_flags = runtime_flags;
   }
 }
 
-void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples)
+void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples, uint32_t *out_summary)
 {
   if (!kernel_thread_globals_ || kernel_thread_globals_->empty()) {
     return;
@@ -384,6 +385,13 @@ void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples)
   const int num_fine = (int)device_scene_->guiding_cells_read.size();
   if (num_coarse <= 0 || num_fine <= 0) {
     return;
+  }
+
+  const bool have_summary = (device_scene_->guiding_em_summary.size() >= GUIDING_EM_SUMMARY_SIZE);
+  if (have_summary) {
+    memset(device_scene_->guiding_em_summary.data(),
+           0,
+           (size_t)GUIDING_EM_SUMMARY_SIZE * sizeof(uint));
   }
 
   const float split_thresh = 0.45f;
@@ -400,6 +408,13 @@ void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples)
           kernel_globals, r.begin(), r.end(), completed_samples);
     });
   });
+
+  if (out_summary && have_summary) {
+    const uint *src = device_scene_->guiding_em_summary.data();
+    for (uint32_t i = 0; i < GUIDING_EM_SUMMARY_SIZE; ++i) {
+      out_summary[i] += src[i];
+    }
+  }
 }
 
 #if defined(WITH_PATH_GUIDING)

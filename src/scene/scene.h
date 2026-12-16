@@ -217,6 +217,11 @@ class Scene : public NodeOwner {
    * is unsatisfiable. need_data_update() is every manager plus the film, the
    * camera excluded, which is exactly the question. */
   bool need_camera_only_reset();
+  /* True when world-space light transport (geometry, objects, lights, shaders,
+   * background, images, procedurals, particles) changed and invalidates the
+   * spatial-hash guiding cache. Camera-only motion and denoiser/sample changes
+   * return false so the world-space guiding cache persists across orbits. */
+  bool need_guiding_reset() const;
 
   void reset();
   void device_free();
