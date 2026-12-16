@@ -54,6 +54,9 @@ class PathTraceWorkCPU : public PathTraceWork {
   void cryptomatte_postproces() override;
   void denoise_volume_guiding_buffers() override;
 
+  void guiding_set_training(const bool train) override;
+  void guiding_run_em_step(const int completed_samples) override;
+
 #if defined(WITH_PATH_GUIDING)
   /* Initializes the per-thread guiding kernel data. The function sets the pointers to the
    * global guiding field and the sample data storage as well es initializes the per-thread

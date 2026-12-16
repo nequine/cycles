@@ -228,6 +228,9 @@ class RenderScheduler {
 
   void set_limit_samples_per_update(const int limit_samples);
 
+  /* Configure dyadic guiding training wave barriers (1, 2, 4, 8, 16, 32, ...). */
+  void set_guiding_training(const bool use_guiding, const int training_samples);
+
   /* Atelier patch (0043): live viewport navigation state from Session::set_navigating.
    * While true, the scheduler holds its coarse start resolution divider instead of
    * escalating resolution mid-drag, and allows a coarser minimum axis on heavy scenes. */
@@ -517,6 +520,11 @@ class RenderScheduler {
   /* If the number of samples per rendering progression should be limited because of path guiding
    * being activated or is still inside its training phase */
   int limit_samples_per_update_ = 0;
+
+  int clamp_samples_to_guiding_barrier(const int scheduled_samples) const;
+
+  bool use_guiding_ = false;
+  int guiding_training_samples_ = 128;
 
   /* Live viewport navigation state written from the Hydra thread via Session::set_navigating
    * and read on the Cycles session thread. */

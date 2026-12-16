@@ -234,11 +234,10 @@ class PathTrace {
   /* Updates/initializes the guiding structures after a rendering iteration.
    * The structures are updated using the training data/samples generated during the previous
    * rendering iteration */
-  void guiding_update_structures();
+  void guiding_update_structures(const RenderWork &render_work);
 
-  /* Prepares the per-kernel thread related guiding structures (e.g., PathSegmentStorage,
-   * pointers to the global Field and SegmentStorage)*/
-  void guiding_prepare_structures();
+  /* Prepares per-wave guiding training state before path_trace(render_work). */
+  void guiding_prepare_structures(const RenderWork &render_work);
 
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();
@@ -304,20 +303,14 @@ class PathTrace {
   /* Denoiser device descriptor which holds the denoised big tile for multi-device workloads. */
   unique_ptr<PathTraceWork> big_tile_denoise_work_;
 
-#if defined(WITH_PATH_GUIDING)
-  /* Guiding related attributes */
+  /* Guiding related attributes (cross-platform spatial-hash guider). */
   GuidingParams guiding_params_;
+  int guiding_update_count_ = 0;
 
-  /* The guiding field which holds the representation of the incident radiance field for the
-   * complete scene. */
+#if defined(WITH_PATH_GUIDING)
+  /* Legacy OpenPGL fields kept for optional compile-time compatibility. */
   unique_ptr<openpgl::cpp::Field> guiding_field_;
-
-  /* The storage container which holds the training data/samples generated during the last
-   * rendering iteration. */
   unique_ptr<openpgl::cpp::SampleStorage> guiding_sample_data_storage_;
-
-  /* The number of already performed training iterations for the guiding field. */
-  int guiding_update_count = 0;
 #endif
 
   /* State which is common for all the steps of the render work.

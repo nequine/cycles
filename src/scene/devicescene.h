@@ -103,6 +103,12 @@ class DeviceScene {
   device_vector<int> volume_tree_root_ids;
   device_vector<float> volume_step_size;
 
+  /* Cross-platform 2-tier spatial-hash vMF path guiding. */
+  device_vector<GuidingCoarseCell> guiding_coarse_read;
+  device_vector<GuidingCoarseStats> guiding_coarse_write;
+  device_vector<GuidingReadCell> guiding_cells_read;
+  device_vector<GuidingWriteStats> guiding_cells_write;
+
   /* Image textures */
   device_vector<KernelImageTexture> image_textures;
   device_vector<KernelTileDescriptor> image_texture_tile_descriptors;

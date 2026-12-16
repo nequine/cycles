@@ -33,12 +33,8 @@ void device_cpu_info(vector<DeviceInfo> &devices)
   info.has_osl = true;
   info.has_nanovdb = true;
   info.has_profiling = true;
-  if (guiding_supported()) {
-    info.has_guiding = true;
-  }
-  else {
-    info.has_guiding = false;
-  }
+  /* Cross-platform 2-tier spatial-hash vMF path guiding works on CPU without OpenPGL. */
+  info.has_guiding = true;
   if (openimagedenoise_supported()) {
     info.denoisers |= DENOISER_OPENIMAGEDENOISE;
   }

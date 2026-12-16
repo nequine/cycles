@@ -364,6 +364,44 @@ void PathTraceWorkCPU::denoise_volume_guiding_buffers()
   });
 }
 
+void PathTraceWorkCPU::guiding_set_training(const bool train)
+{
+  if (!kernel_thread_globals_) {
+    return;
+  }
+  const int val = train ? 1 : 0;
+  for (ThreadKernelGlobalsCPU &kg : *kernel_thread_globals_) {
+    kg.data.integrator.train_guiding = val;
+  }
+}
+
+void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples)
+{
+  if (!kernel_thread_globals_ || kernel_thread_globals_->empty()) {
+    return;
+  }
+  const int num_coarse = (int)device_scene_->guiding_coarse_read.size();
+  const int num_fine = (int)device_scene_->guiding_cells_read.size();
+  if (num_coarse <= 0 || num_fine <= 0) {
+    return;
+  }
+
+  const float split_thresh = 0.45f;
+  tbb::task_arena local_arena = local_tbb_arena_create(device_);
+  local_arena.execute([&]() {
+    parallel_for(blocked_range<int>(0, num_coarse, 1024), [&](const blocked_range<int> &r) {
+      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
+      kernels_.integrator_guiding_update_coarse(
+          kernel_globals, r.begin(), r.end(), split_thresh);
+    });
+    parallel_for(blocked_range<int>(0, num_fine, 1024), [&](const blocked_range<int> &r) {
+      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
+      kernels_.integrator_guiding_update_em(
+          kernel_globals, r.begin(), r.end(), completed_samples);
+    });
+  });
+}
+
 #if defined(WITH_PATH_GUIDING)
 /* NOTE: It seems that this is called before every rendering iteration/progression and not once per
  * rendering. May be we find a way to call it only once per rendering. */

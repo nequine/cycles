@@ -28,6 +28,7 @@ include_directories(${INC})
 
 set(SRC
   integrator_adaptive_sampling_test.cpp
+  integrator_guiding_test.cpp
   integrator_render_scheduler_test.cpp
   integrator_tile_test.cpp
   kernel_camera_projection_test.cpp

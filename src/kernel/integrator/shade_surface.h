@@ -298,12 +298,22 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
   /* Write Light-group, +1 as light-group is int but we need to encode into a uint8_t. */
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, lightgroup) = light_group + 1;
 
-#if defined(__PATH_GUIDING__)
-  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, unlit_throughput) = unlit_throughput;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, path_segment) = INTEGRATOR_STATE(
-        state, guiding, path_segment);
-    INTEGRATOR_STATE(shadow_state, shadow_path, guiding_light_linking_mis_weight) = 0.0f;
+#if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
+    const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
+    const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+    const float unlit_avg = average(unlit_throughput);
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = prev_h;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_wi_oct) = INTEGRATOR_STATE(
+        state, guiding, prev_wi_oct);
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_hit_dist) =
+        INTEGRATOR_STATE(state, guiding, prev_hit_dist) + INTEGRATOR_STATE(state, isect, t);
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) =
+        (prev_h != GUIDING_CELL_INVALID && prev_scale > 0.0f && unlit_avg > 1.0e-8f) ?
+            (prev_scale / unlit_avg) :
+            0.0f;
   }
 #endif
 
@@ -520,10 +530,12 @@ ccl_device_forceinline
 /* MSVC has very long compilation time (x20) if we force inline this function */
 ccl_device
 #endif
-    ShaderEvalResult integrate_surface_direct_light(KernelGlobals kg,
-                                                    IntegratorState state,
-                                                    ccl_private ShaderData *sd,
-                                                    const ccl_private RNGState *rng_state)
+    ShaderEvalResult integrate_surface_direct_light(
+        KernelGlobals kg,
+        IntegratorState state,
+        ccl_private ShaderData *sd,
+        const ccl_private RNGState *rng_state,
+        const ccl_private GuidingSurfaceDist *guiding_dist = nullptr)
 {
   /* Test if there is a light or BSDF that needs direct light. */
   if (!(kernel_data.integrator.use_direct_light && (sd->runtime_flag & SR_BSDF_HAS_EVAL))) {
@@ -597,7 +609,7 @@ ccl_device
   BsdfEval bsdf_eval ccl_optional_struct_init;
   float avg_roughness_squared = 0.0f;
   const float bsdf_pdf = surface_shader_bsdf_eval(
-      kg, state, sd, ls.D, &bsdf_eval, ls.shader, avg_roughness_squared);
+      kg, state, sd, ls.D, &bsdf_eval, ls.shader, avg_roughness_squared, guiding_dist);
 
   Ray ray ccl_optional_struct_init;
 
@@ -699,7 +711,8 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     KernelGlobals kg,
     IntegratorState state,
     ccl_private ShaderData *sd,
-    const ccl_private RNGState *rng_state)
+    const ccl_private RNGState *rng_state,
+    const ccl_private GuidingSurfaceDist *guiding_dist = nullptr)
 {
   /* Sample BSDF or BSSRDF. */
   if (!(sd->runtime_flag & (SR_BSDF | SR_BSSRDF))) {
@@ -732,51 +745,51 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 
   float bsdf_avg_roughness_squared = 0.0f;
 
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  if (kernel_data.integrator.use_surface_guiding &&
-      (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING))
+#if defined(__KERNEL_GUIDING__)
+  label = surface_shader_bsdf_unified_sample_closure(kg,
+                                                     state,
+                                                     sd,
+                                                     sc,
+                                                     rand_bsdf,
+                                                     guiding_dist,
+                                                     &bsdf_eval,
+                                                     &bsdf_wo,
+                                                     &bsdf_pdf,
+                                                     &mis_pdf,
+                                                     &unguided_bsdf_pdf,
+                                                     &bsdf_sampled_roughness,
+                                                     &bsdf_eta,
+                                                     rng_state,
+                                                     bsdf_avg_roughness_squared);
+
+  if (bsdf_pdf == 0.0f || bsdf_eval_is_zero(&bsdf_eval)) {
+    return LABEL_NONE;
+  }
+
+  if (kernel_data.integrator.use_guiding && kernel_data.integrator.use_surface_guiding &&
+      (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      guiding_dist != nullptr && guiding_dist->valid && unguided_bsdf_pdf > 0.0f)
   {
-    label = surface_shader_bsdf_guided_sample_closure(kg,
-                                                      state,
-                                                      sd,
-                                                      sc,
-                                                      rand_bsdf,
-                                                      &bsdf_eval,
-                                                      &bsdf_wo,
-                                                      &bsdf_pdf,
-                                                      &mis_pdf,
-                                                      &unguided_bsdf_pdf,
-                                                      &bsdf_sampled_roughness,
-                                                      &bsdf_eta,
-                                                      rng_state,
-                                                      bsdf_avg_roughness_squared);
-
-    if (bsdf_pdf == 0.0f || bsdf_eval_is_zero(&bsdf_eval)) {
-      return LABEL_NONE;
-    }
-
     INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) *= bsdf_pdf / unguided_bsdf_pdf;
   }
-  else
-#endif
-  {
-    label = surface_shader_bsdf_sample_closure(kg,
-                                               sd,
-                                               sc,
-                                               rand_bsdf,
-                                               &bsdf_eval,
-                                               &bsdf_wo,
-                                               &bsdf_pdf,
-                                               &bsdf_sampled_roughness,
-                                               &bsdf_eta,
-                                               bsdf_avg_roughness_squared);
+#else
+  label = surface_shader_bsdf_sample_closure(kg,
+                                             sd,
+                                             sc,
+                                             rand_bsdf,
+                                             &bsdf_eval,
+                                             &bsdf_wo,
+                                             &bsdf_pdf,
+                                             &bsdf_sampled_roughness,
+                                             &bsdf_eta,
+                                             bsdf_avg_roughness_squared);
 
-    if (bsdf_pdf == 0.0f || bsdf_eval_is_zero(&bsdf_eval)) {
-      return LABEL_NONE;
-    }
-    mis_pdf = bsdf_pdf;
-    unguided_bsdf_pdf = bsdf_pdf;
+  if (bsdf_pdf == 0.0f || bsdf_eval_is_zero(&bsdf_eval)) {
+    return LABEL_NONE;
   }
+  mis_pdf = bsdf_pdf;
+  unguided_bsdf_pdf = bsdf_pdf;
+#endif
 
   if (label & LABEL_TRANSPARENT) {
     /* Only need to modify start distance for transparent. */
@@ -837,7 +850,9 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
                                 sd->N,
                                 normalize(bsdf_wo),
                                 bsdf_sampled_roughness,
-                                bsdf_eta);
+                                bsdf_eta,
+                                label,
+                                sd->ray_length);
 
   return label;
 }
@@ -1062,16 +1077,26 @@ ccl_device int integrate_surface(KernelGlobals kg,
     RNGState rng_state;
     path_state_rng_load(state, &rng_state);
 
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-    if (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) {
-      surface_shader_prepare_guiding(kg, state, &sd, &rng_state);
+#if defined(__KERNEL_GUIDING__)
+    GuidingSurfaceDist guiding_dist;
+    guiding_dist.valid = false;
+    guiding_dist.alpha = 0.0f;
+    guiding_dist.non_sing_prob = 0.0f;
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding)
+    {
+      surface_shader_prepare_guiding(kg, state, &sd, &rng_state, &guiding_dist);
       guiding_write_debug_passes(kg, state, &sd, render_buffer);
     }
+    const ccl_private GuidingSurfaceDist *guiding_dist_ptr = guiding_dist.valid ? &guiding_dist :
+                                                                                  nullptr;
+#else
+    const ccl_private GuidingSurfaceDist *guiding_dist_ptr = nullptr;
 #endif
     /* Direct light. */
     PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
     const ShaderEvalResult result = integrate_surface_direct_light<node_feature_mask>(
-        kg, state, &sd, &rng_state);
+        kg, state, &sd, &rng_state, guiding_dist_ptr);
     if (result == SHADER_EVAL_CACHE_MISS) {
       return LABEL_CACHE_MISS;
     }
@@ -1085,7 +1110,8 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #endif
 
     PROFILING_EVENT(PROFILING_SHADE_SURFACE_INDIRECT_LIGHT);
-    continue_path_label = integrate_surface_bsdf_bssrdf_bounce(kg, state, &sd, &rng_state);
+    continue_path_label = integrate_surface_bsdf_bssrdf_bounce(
+        kg, state, &sd, &rng_state, guiding_dist_ptr);
 #ifdef __VOLUME__
   }
   else {

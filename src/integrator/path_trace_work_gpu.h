@@ -50,6 +50,8 @@ class PathTraceWorkGPU : public PathTraceWork {
   void cryptomatte_postproces() override;
   void denoise_volume_guiding_buffers() override;
 
+  void guiding_run_em_step(const int completed_samples) override;
+
  protected:
   void alloc_integrator_soa();
   void alloc_integrator_queue();

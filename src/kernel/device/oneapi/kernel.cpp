@@ -642,6 +642,20 @@ bool oneapi_enqueue_kernel(KernelContext *kernel_context,
               kg, cgh, global_size, local_size, args, oneapi_kernel_volume_guiding_filter_y);
           break;
         }
+        case DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_COARSE: {
+          oneapi_call(kg,
+                      cgh,
+                      global_size,
+                      local_size,
+                      args,
+                      oneapi_kernel_integrator_guiding_update_coarse);
+          break;
+        }
+        case DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM: {
+          oneapi_call(
+              kg, cgh, global_size, local_size, args, oneapi_kernel_integrator_guiding_update_em);
+          break;
+        }
 
         /* clang-format off */
     #  define DEVICE_KERNEL_FILM_CONVERT_PARTIAL(VARIANT, variant) \

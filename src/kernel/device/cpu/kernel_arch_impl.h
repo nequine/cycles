@@ -299,6 +299,46 @@ void KERNEL_FUNCTION_FULL_NAME(volume_guiding_filter_y)(const ThreadKernelGlobal
 }
 
 /* --------------------------------------------------------------------
+ * Cross-platform spatial-hash path guiding M-step kernels.
+ */
+
+void KERNEL_FUNCTION_FULL_NAME(integrator_guiding_update_coarse)(const ThreadKernelGlobalsCPU *kg,
+                                                                 const int start_idx,
+                                                                 const int end_idx,
+                                                                 const float split_thresh)
+{
+#ifdef KERNEL_STUB
+  STUB_ASSERT(KERNEL_ARCH, integrator_guiding_update_coarse);
+  (void)kg;
+  (void)start_idx;
+  (void)end_idx;
+  (void)split_thresh;
+#else
+  for (int i = start_idx; i < end_idx; ++i) {
+    integrator_guiding_update_coarse(kg, i, split_thresh);
+  }
+#endif
+}
+
+void KERNEL_FUNCTION_FULL_NAME(integrator_guiding_update_em)(const ThreadKernelGlobalsCPU *kg,
+                                                             const int start_idx,
+                                                             const int end_idx,
+                                                             const int completed_samples)
+{
+#ifdef KERNEL_STUB
+  STUB_ASSERT(KERNEL_ARCH, integrator_guiding_update_em);
+  (void)kg;
+  (void)start_idx;
+  (void)end_idx;
+  (void)completed_samples;
+#else
+  for (int i = start_idx; i < end_idx; ++i) {
+    integrator_guiding_update_em(kg, i, completed_samples);
+  }
+#endif
+}
+
+/* --------------------------------------------------------------------
  * Film Convert.
  */
 

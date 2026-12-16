@@ -145,4 +145,17 @@ void KERNEL_FUNCTION_FULL_NAME(volume_guiding_filter_y)(const ThreadKernelGlobal
                                                         const int offset,
                                                         int stride);
 
+/* --------------------------------------------------------------------
+ * Cross-platform spatial-hash path guiding M-step kernels.
+ */
+
+void KERNEL_FUNCTION_FULL_NAME(integrator_guiding_update_coarse)(const ThreadKernelGlobalsCPU *kg,
+                                                                 const int start_idx,
+                                                                 const int end_idx,
+                                                                 const float split_thresh);
+void KERNEL_FUNCTION_FULL_NAME(integrator_guiding_update_em)(const ThreadKernelGlobalsCPU *kg,
+                                                             const int start_idx,
+                                                             const int end_idx,
+                                                             const int completed_samples);
+
 #undef KERNEL_ARCH

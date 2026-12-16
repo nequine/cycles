@@ -65,10 +65,16 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
   INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
   INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
-#if defined(__PATH_GUIDING__)
-  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
+#if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
     INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = 1.0f;
-    INTEGRATOR_STATE_WRITE(state, guiding, path_segment) = nullptr;
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = 0xFFFFFFFFu;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = 0xFFFFFFFFu;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_wi_oct) = 0u;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
     INTEGRATOR_STATE_WRITE(state, guiding, sample_surface_guiding_rand) = 0.5f;
     INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = 0.0f;
@@ -298,8 +304,10 @@ ccl_device_inline float path_state_continuation_probability(KernelGlobals kg,
   /* Probabilistic termination: use `sqrt()` to roughly match typical view
    * transform and do path termination a bit later on average. */
   Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
+#if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
     throughput *= INTEGRATOR_STATE(state, path, unguided_throughput);
   }
 #endif

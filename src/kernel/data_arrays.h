@@ -98,6 +98,12 @@ KERNEL_DATA_ARRAY(KernelOctreeRoot, volume_tree_roots)
 KERNEL_DATA_ARRAY(int, volume_tree_root_ids)
 KERNEL_DATA_ARRAY(float, volume_step_size)
 
+/* Cross-platform 2-tier spatial-hash vMF path guiding. */
+KERNEL_DATA_ARRAY_WRITABLE(GuidingCoarseCell, guiding_coarse_read)
+KERNEL_DATA_ARRAY_WRITABLE(GuidingCoarseStats, guiding_coarse_write)
+KERNEL_DATA_ARRAY_WRITABLE(GuidingReadCell, guiding_cells_read)
+KERNEL_DATA_ARRAY_WRITABLE(GuidingWriteStats, guiding_cells_write)
+
 /* image textures */
 KERNEL_DATA_ARRAY(KernelImageTexture, image_textures)
 KERNEL_DATA_ARRAY_WRITABLE(KernelTileDescriptor, image_texture_tile_descriptors)

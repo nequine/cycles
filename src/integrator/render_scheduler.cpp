@@ -1028,15 +1028,37 @@ int RenderScheduler::get_num_samples_to_path_trace() const
   /* If adaptive sampling is not use, render as many samples per update as possible, keeping
    * the device fully occupied, without much overhead of display updates. */
   if (!adaptive_sampling_.use) {
-    return num_samples_to_render;
+    return clamp_samples_to_guiding_barrier(num_samples_to_render);
   }
 
   /* TODO(sergey): Add extra "clamping" here so that none of the filtering points is missing. This
    * is to ensure that the final render is pixel-matched regardless of how many samples per second
    * compute device can do. */
 
-  return adaptive_sampling_.align_samples(path_trace_start_sample - sample_offset_,
-                                          num_samples_to_render);
+  const int aligned = adaptive_sampling_.align_samples(path_trace_start_sample - sample_offset_,
+                                                       num_samples_to_render);
+  return clamp_samples_to_guiding_barrier(aligned);
+}
+
+void RenderScheduler::set_guiding_training(const bool use_guiding, const int training_samples)
+{
+  use_guiding_ = use_guiding;
+  guiding_training_samples_ = (training_samples > 0) ? training_samples : 128;
+}
+
+int RenderScheduler::clamp_samples_to_guiding_barrier(const int scheduled_samples) const
+{
+  if (!use_guiding_ || scheduled_samples <= 0 ||
+      state_.num_rendered_samples >= guiding_training_samples_)
+  {
+    return scheduled_samples;
+  }
+  int next_barrier = 1;
+  while (next_barrier <= state_.num_rendered_samples && next_barrier < guiding_training_samples_) {
+    next_barrier <<= 1;
+  }
+  next_barrier = min(next_barrier, guiding_training_samples_);
+  return max(1, min(scheduled_samples, next_barrier - state_.num_rendered_samples));
 }
 
 int RenderScheduler::get_num_samples_during_navigation(const int resolution_divider) const

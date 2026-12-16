@@ -1321,6 +1321,27 @@ void PathTraceWorkGPU::denoise_volume_guiding_buffers()
   }
 }
 
+void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples)
+{
+  const int num_coarse = (int)device_scene_->guiding_coarse_read.size();
+  const int num_fine = (int)device_scene_->guiding_cells_read.size();
+  if (num_coarse <= 0 || num_fine <= 0) {
+    return;
+  }
+
+  queue_->init_execution();
+  const float split_thresh = 0.45f;
+  {
+    const DeviceKernelArguments args(&num_coarse, &split_thresh);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_COARSE, num_coarse, args);
+  }
+  {
+    const DeviceKernelArguments args(&num_fine, &completed_samples);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM, num_fine, args);
+  }
+  queue_->synchronize();
+}
+
 bool PathTraceWorkGPU::copy_render_buffers_from_device()
 {
   /* May not exist if cancelled before rendering started. */

@@ -183,6 +183,12 @@ const char *device_kernel_as_string(DeviceKernel kernel)
     case DEVICE_KERNEL_VOLUME_GUIDING_FILTER_Y:
       return "volume_guiding_filter_y";
 
+    /* Cross-platform spatial-hash path guiding M-step kernels. */
+    case DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_COARSE:
+      return "integrator_guiding_update_coarse";
+    case DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM:
+      return "integrator_guiding_update_em";
+
     /* Cryptomatte. */
     case DEVICE_KERNEL_CRYPTOMATTE_POSTPROCESS:
       return "cryptomatte_postprocess";

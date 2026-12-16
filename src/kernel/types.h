@@ -1779,6 +1779,72 @@ struct KernelOctreeSpectralNode {
   float sigma_max[3];
 };
 
+/* Cross-platform 2-Tier Spatial-Hash vMF Path Guiding (Phase 3). */
+#define GUIDING_VMF_NUM_LOBES 6
+
+typedef struct ccl_align(16) GuidingCoarseCell {
+  uint32_t key_lo;
+  uint32_t key_hi;
+  /* Bits [0..7]: 2x2x2 sub-octant split enable; Bits [8..31]: total accumulated hits. */
+  uint32_t fine_subdiv_mask;
+  /* 0 = unassigned, else (fine_cell_idx + 1) shared fallback cell while unsplit. */
+  uint32_t fine_fallback_plus1;
+  /* Half-float mean log2(1 + L) per 2x2x2 sub-octant for lookahead subdivision. */
+  uint16_t octant_lum_fp16[8];
+} GuidingCoarseCell;
+static_assert(sizeof(GuidingCoarseCell) == 32, "GuidingCoarseCell must be 32 bytes");
+
+typedef struct ccl_align(16) GuidingCoarseStats {
+  float octant_sum_lum[8];
+  uint32_t octant_hit_count[8];
+} GuidingCoarseStats;
+static_assert(sizeof(GuidingCoarseStats) == 64, "GuidingCoarseStats must be 64 bytes");
+
+typedef struct ccl_align(16) GuidingVMFLobe {
+  uint32_t mu_oct;     /* Packed 16x16 snorm octahedral mean direction */
+  float kappa;         /* Concentration in [GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX] */
+  float weight;        /* Normalized mixture weight (sum == 1.0) */
+  float inv_mean_dist; /* 1 / mean_hit_dist (0 for infinite sky/sun -> no parallax shift) */
+} GuidingVMFLobe;
+static_assert(sizeof(GuidingVMFLobe) == 16, "GuidingVMFLobe must be 16 bytes");
+
+typedef struct ccl_align(16) GuidingReadCell {
+  uint32_t key_lo;
+  uint32_t key_hi;
+  uint32_t flags;
+  /* Reserved for P3.2 Light-Tree Visibility Sketch (0xFFFFFFFF = all visible). */
+  uint32_t light_tree_vis_mask;
+  /* Scalar adjoint total irradiance E(x) (mean cosine-weighted incoming radiance; also P3.3 ADRRS). */
+  float irradiance_est;
+  /* Effective decayed sample count. */
+  float sample_count;
+  /* Auto-gated online guiding blend probability in [0, ALPHA_MAX]. */
+  float guiding_alpha;
+  /* Indirect-only incoming irradiance for zero-double-counting multi-bounce bootstrapping. */
+  float indirect_irradiance_est;
+  GuidingVMFLobe lobes[GUIDING_VMF_NUM_LOBES];
+} GuidingReadCell;
+static_assert(sizeof(GuidingReadCell) == 128, "GuidingReadCell must be 128 bytes");
+
+typedef struct ccl_align(16) GuidingWriteStats {
+  float lobe_sum_w[GUIDING_VMF_NUM_LOBES];
+  float lobe_sum_x[GUIDING_VMF_NUM_LOBES];
+  float lobe_sum_y[GUIDING_VMF_NUM_LOBES];
+  float lobe_sum_z[GUIDING_VMF_NUM_LOBES];
+  float lobe_sum_inv_d[GUIDING_VMF_NUM_LOBES];
+  float sum_irradiance;
+  float sum_irradiance_indirect;
+  float sum_irradiance_sq_guided;
+  float sum_irradiance_sq_bsdf;
+  float sum_weight;
+  uint32_t num_splats;
+  uint32_t num_queries;
+  float pad0;
+  float pad1;
+  float pad2;
+} GuidingWriteStats;
+static_assert(sizeof(GuidingWriteStats) == 160, "GuidingWriteStats must be 160 bytes");
+
 struct KernelLightTreeEmitter {
   /* Bounding cone. */
   float theta_o;
@@ -1981,6 +2047,9 @@ enum DeviceKernel : int {
 
   DEVICE_KERNEL_VOLUME_GUIDING_FILTER_X,
   DEVICE_KERNEL_VOLUME_GUIDING_FILTER_Y,
+
+  DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_COARSE,
+  DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM,
 
   DEVICE_KERNEL_CRYPTOMATTE_POSTPROCESS,
 

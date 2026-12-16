@@ -79,6 +79,7 @@ class Integrator : public Node {
   NODE_SOCKET_API(GuidingDistributionType, guiding_distribution_type);
   NODE_SOCKET_API(GuidingDirectionalSamplingType, guiding_directional_sampling_type);
   NODE_SOCKET_API(float, guiding_roughness_threshold);
+  NODE_SOCKET_API(float, guiding_auto_gate_kl);
 
   NODE_SOCKET_API(bool, caustics_reflective)
   NODE_SOCKET_API(bool, caustics_refractive)
@@ -147,6 +148,10 @@ class Integrator : public Node {
 
   bool shadow_catcher_needs_recalc_ = true;
   bool scene_has_shadow_catcher_ = false;
+  /* Orbit-stable spatial-hash grid anchor state. */
+  bool guiding_grid_anchored_ = false;
+  float3 guiding_grid_min_anchor_ = zero_float3();
+  float guiding_base_cell_anchor_ = 0.0f;
 
   Integrator();
   ~Integrator() override;

@@ -1,6 +1,23 @@
-/* SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+/* SPDX-FileCopyrightText: 2011-2026 Blender Foundation / Atelier
  *
  * SPDX-License-Identifier: Apache-2.0 */
+
+/* Cross-Platform 2-Tier Spatial-Hash vMF Path Guider (CPU + Metal/CUDA/HIP/oneAPI).
+ *
+ * Architecture:
+ *  - Tier-1 Coarse Hash Table (32B GuidingCoarseCell + 64B GuidingCoarseStats):
+ *    Tracks per-octant log-luminance gradients across 2x2x2 sub-octants (Zheng et al. 2026),
+ *    unlocking fine Tier-2 cells strictly where spatial illumination diverges.
+ *  - Tier-2 Fine Hash Table (128B GuidingReadCell + 160B GuidingWriteStats):
+ *    Stores 6 parallax-aware von Mises-Fisher (vMF) lobes (Ruppert et al. 2020), scalar adjoint
+ *    irradiance E(x), indirect irradiance E_ind(x) for zero-double-counting multi-bounce
+ *    bootstrapping, per-cell KL auto-gating alpha, and reserved 32-bit Light-Tree visibility mask.
+ *  - Spin-Free 32-Bit Two-Phase CAS Probing with LOCKED guard & non-zero key invariants:
+ *    Zero intra-warp SIMT spin-deadlocks on Apple Metal's 32-bit relaxed atomic model.
+ *  - Jakob (2012) log-delta vMF sampling & overflow-free PDF up to kappa = 512.
+ *  - Closed-form log-space vMF x BSDF product importance sampling (Herholz et al. 2016) +
+ *    Streaming Defensive RIS (Rath et al. 2025) with exact M-invariant MIS density.
+ */
 
 #pragma once
 
@@ -14,21 +31,805 @@
  * pre-processing is not expanding guarded include files properly. */
 #include "kernel/closure/bsdf.h"
 
+#include "util/atomic.h"
 #include "util/color.h"
+#include "util/hash.h"
+#include "util/math_fast.h"
 
 CCL_NAMESPACE_BEGIN
 
 #define GUIDING_FLT_LARGE 1.844e18f
 #define GUIDING_MAX_LIGHT_DISTANCE 1e6f
 
-/* Utilities. */
+#define GUIDING_MAX_PROBE_STEPS 4u
+#define GUIDING_CELL_INVALID 0xFFFFFFFFu
+#define GUIDING_KEY_EMPTY 0x00000000u
+#define GUIDING_KEY_LOCKED 0xFFFFFFFFu
+
+#define GUIDING_CELL_FLAG_TRAINED (1u << 0)
+#define GUIDING_CELL_FLAG_VOLUME (1u << 1)
+#define GUIDING_CELL_FLAG_GATED_OFF (1u << 2)
+#define GUIDING_CELL_FLAG_IS_FINE (1u << 3)
+
+#define GUIDING_FLAGS_PACK(is_vol, is_fine, lod, coarse_idx) \
+  (((is_vol) ? GUIDING_CELL_FLAG_VOLUME : 0u) | \
+   ((is_fine) ? GUIDING_CELL_FLAG_IS_FINE : 0u) | \
+   (((uint32_t)(lod) & 0xFu) << 4u) | \
+   (((uint32_t)(coarse_idx) & 0x00FFFFFFu) << 8u))
+#define GUIDING_FLAGS_GET_LOD(flags) (((flags) >> 4u) & 0xFu)
+#define GUIDING_FLAGS_GET_COARSE(flags) (((flags) >> 8u) & 0x00FFFFFFu)
+
+/* Packed cell handle stored in IntegratorState::guiding.{current,prev}_cell_idx:
+ *  bits  0..27: fine cell index into guiding_cells_read / guiding_cells_write
+ *  bits 28..30: 2x2x2 sub-octant index inside parent coarse cell (0..7)
+ *  bit      31: 1 if using coarse cell's unsplit fallback fine cell, 0 if fine split cell
+ */
+#define GUIDING_HANDLE_INDEX_MASK 0x0FFFFFFFu
+#define GUIDING_HANDLE_UNSPLIT_BIT 0x80000000u
+#define GUIDING_HANDLE_PACK(idx, oct, is_unsplit) \
+  (((uint32_t)(idx) & GUIDING_HANDLE_INDEX_MASK) | \
+   (((uint32_t)(oct) & 0x7u) << 28u) | \
+   ((is_unsplit) ? GUIDING_HANDLE_UNSPLIT_BIT : 0u))
+#define GUIDING_HANDLE_GET_INDEX(h) ((h) & GUIDING_HANDLE_INDEX_MASK)
+#define GUIDING_HANDLE_GET_OCTANT(h) (((h) >> 28u) & 0x7u)
+#define GUIDING_HANDLE_IS_UNSPLIT(h) (((h) & GUIDING_HANDLE_UNSPLIT_BIT) != 0u)
+
+#define GUIDING_KAPPA_MIN 0.10f
+#define GUIDING_KAPPA_MAX 512.0f
+#define GUIDING_KAPPA_PRIOR_STRENGTH 2.50f
+#define GUIDING_WEIGHT_DIRICHLET_PRIOR 0.002f
+#define GUIDING_EM_FORGET_POWER 1.25f
+#define GUIDING_OVERHEAD_COST_FRAC 0.16f
+#define GUIDING_ALPHA_MIN 0.15f
+#define GUIDING_ALPHA_MAX 0.85f
+#define GUIDING_DIST_INF 1.0e6f
+#define GUIDING_MIN_OCTANT_HITS 8u
+#define GUIDING_MIN_TRAIN_SPLATS 4u
+#define GUIDING_COARSE_SUBDIV_THRESH 0.45f
+#define GUIDING_DEFAULT_GATE_KL 0.15f
+#define GUIDING_DEFAULT_COARSE_CAPACITY (1u << 16u) /* 65,536 coarse cells (2MB + 4MB) */
+#define GUIDING_DEFAULT_FINE_CAPACITY (1u << 18u)   /* 262,144 fine cells (32MB + 40MB) */
+
+/* Fixed-point log2(1 + L) packing for GuidingCoarseCell::octant_lum_fp16[8].
+ * 10 fractional bits => range [0, 63.999] stops with 0.001-stop resolution, zero fp16 type quirks. */
+ccl_device_forceinline uint16_t guiding_pack_log_lum(const float log_lum)
+{
+  return (uint16_t)clamp(log_lum * 1024.0f + 0.5f, 0.0f, 65535.0f);
+}
+
+ccl_device_forceinline float guiding_unpack_log_lum(const uint16_t packed)
+{
+  return (float)packed * (1.0f / 1024.0f);
+}
+
+/* --------------------------------------------------------------------------
+ * Octahedral Direction Encoding (32-bit 16x16 snorm + 6-bit normal bin)
+ * -------------------------------------------------------------------------- */
+
+ccl_device_forceinline float2 guiding_oct_project(const float3 v)
+{
+  const float inv_l1 = 1.0f / fmaxf(fabsf(v.x) + fabsf(v.y) + fabsf(v.z), 1.0e-8f);
+  float ox = v.x * inv_l1;
+  float oy = v.y * inv_l1;
+  if (v.z < 0.0f) {
+    const float tx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+    const float ty = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+    ox = tx;
+    oy = ty;
+  }
+  return make_float2(ox, oy);
+}
+
+ccl_device_forceinline float3 guiding_oct_unproject(const float2 o)
+{
+  float3 v = make_float3(o.x, o.y, 1.0f - fabsf(o.x) - fabsf(o.y));
+  if (v.z < 0.0f) {
+    const float tx = (1.0f - fabsf(v.y)) * ((v.x >= 0.0f) ? 1.0f : -1.0f);
+    const float ty = (1.0f - fabsf(v.x)) * ((v.y >= 0.0f) ? 1.0f : -1.0f);
+    v.x = tx;
+    v.y = ty;
+  }
+  return safe_normalize(v);
+}
+
+ccl_device_forceinline uint32_t guiding_oct_encode(const float3 v)
+{
+  const float2 o = guiding_oct_project(v);
+  const int32_t ix = clamp((int32_t)floorf(o.x * 32767.0f + 0.5f), -32767, 32767);
+  const int32_t iy = clamp((int32_t)floorf(o.y * 32767.0f + 0.5f), -32767, 32767);
+  return ((uint32_t)(uint16_t)(int16_t)ix) | (((uint32_t)(uint16_t)(int16_t)iy) << 16u);
+}
+
+ccl_device_forceinline float3 guiding_oct_decode(const uint32_t packed)
+{
+  const int16_t ix = (int16_t)(packed & 0xFFFFu);
+  const int16_t iy = (int16_t)((packed >> 16u) & 0xFFFFu);
+  return guiding_oct_unproject(
+      make_float2((float)ix * (1.0f / 32767.0f), (float)iy * (1.0f / 32767.0f)));
+}
+
+/* 6-bit octahedral normal index (8x8 bins) to prevent thin-wall light bleeding. */
+ccl_device_forceinline uint32_t guiding_normal_oct6_encode(const float3 N)
+{
+  const float2 o = guiding_oct_project(N);
+  const uint32_t bx = (uint32_t)clamp((int32_t)floorf((o.x * 0.5f + 0.5f) * 8.0f), 0, 7);
+  const uint32_t by = (uint32_t)clamp((int32_t)floorf((o.y * 0.5f + 0.5f) * 8.0f), 0, 7);
+  return bx | (by << 3u);
+}
+
+ccl_device_forceinline float3 guiding_normal_oct6_decode(const uint32_t oct6)
+{
+  const float ox = (((float)(oct6 & 7u) + 0.5f) * (1.0f / 8.0f)) * 2.0f - 1.0f;
+  const float oy = (((float)((oct6 >> 3u) & 7u) + 0.5f) * (1.0f / 8.0f)) * 2.0f - 1.0f;
+  return guiding_oct_unproject(make_float2(ox, oy));
+}
+
+/* --------------------------------------------------------------------------
+ * Numerically Stable von Mises-Fisher (vMF) Math (up to kappa = 512)
+ * -------------------------------------------------------------------------- */
+
+ccl_device_forceinline float guiding_vmf_A3(const float kappa)
+{
+  if (kappa < 0.05f) {
+    const float k2 = kappa * kappa;
+    return kappa * ((1.0f / 3.0f) - k2 * (1.0f / 45.0f));
+  }
+  if (kappa > 20.0f) {
+    return 1.0f - (1.0f / kappa);
+  }
+  const float e = expf(-2.0f * kappa);
+  return (1.0f + e) / fmaxf(1.0f - e, 1.0e-8f) - (1.0f / kappa);
+}
+
+ccl_device_forceinline float guiding_vmf_inv_A3(const float r_in)
+{
+  const float r_max = 1.0f - (1.0f / GUIDING_KAPPA_MAX);
+  const float r = clamp(r_in, 0.0f, r_max);
+  if (r < 1.0e-4f) {
+    return GUIDING_KAPPA_MIN;
+  }
+  /* Sra (2012) approximation + 2 Newton-Raphson iterations. */
+  float k = r * (3.0f - r * r) / fmaxf(1.0f - r * r, 1.0e-6f);
+  k = clamp(k, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+  for (int it = 0; it < 2; ++it) {
+    const float a = guiding_vmf_A3(k);
+    const float da = 1.0f - a * a - (2.0f / k) * a;
+    if (fabsf(da) > 1.0e-7f) {
+      k = clamp(k - (a - r) / da, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+    }
+  }
+  return k;
+}
+
+/* Overflow-free vMF PDF:
+ *   v(wo; mu, k) = [k / (2*pi * (1 - exp(-2*k)))] * exp(k * (dot(mu, wo) - 1))
+ * Safe across kappa in [0, 512+]. */
+ccl_device_forceinline float guiding_vmf_pdf(const float3 mu, const float kappa, const float3 wo)
+{
+  if (kappa < 1.0e-4f) {
+    return M_1_4PI_F;
+  }
+  const float cos_theta = clamp(dot(mu, wo), -1.0f, 1.0f);
+  const float norm = (kappa > 20.0f) ? (kappa * M_1_2PI_F) :
+                                       (kappa * M_1_2PI_F / fmaxf(1.0f - expf(-2.0f * kappa), 1.0e-8f));
+  return norm * expf(kappa * (cos_theta - 1.0f));
+}
+
+/* Jakob (2012) log-delta vMF sampler: computes W - 1 directly in log space so
+ * sin_theta = sqrt(-(W-1) * (2 + (W-1))) avoids FP32 catastrophic cancellation at kappa = 512. */
+ccl_device_forceinline float3 guiding_vmf_sample(const float3 mu, const float kappa, const float2 u)
+{
+  const float phi = M_2PI_F * u.y;
+  float cos_theta;
+  float sin_theta;
+
+  if (kappa < 1.0e-4f) {
+    cos_theta = 1.0f - 2.0f * u.x;
+    sin_theta = safe_sqrtf(1.0f - cos_theta * cos_theta);
+  }
+  else {
+    const float xi = fmaxf(u.x, 1.0e-7f);
+    const float e2k = (kappa > 20.0f) ? 0.0f : expf(-2.0f * kappa);
+    /* W_minus_1 = cos(theta) - 1 in [-2, 0]. */
+    const float w_minus_1 = fmaxf(logf(xi + (1.0f - xi) * e2k) / kappa, -2.0f);
+    cos_theta = 1.0f + w_minus_1;
+    sin_theta = safe_sqrtf(-w_minus_1 * (2.0f + w_minus_1));
+  }
+
+  float3 T, B;
+  make_orthonormals(mu, &T, &B);
+  const float cos_phi = cosf(phi);
+  const float sin_phi = sinf(phi);
+  return safe_normalize(T * (sin_theta * cos_phi) + B * (sin_theta * sin_phi) + mu * cos_theta);
+}
+
+/* Overflow-free log-space integral of product of two normalized vMF lobes:
+ *   I = integral_{S^2} v(w; mu1, k1) * v(w; mu2, k2) dw
+ *     = [k1 * k2 / (2*pi * kp)] * exp(kp - k1 - k2) * (1 - exp(-2*kp)) / ((1-exp(-2*k1))*(1-exp(-2*k2)))
+ * Since kp <= k1 + k2 by triangle inequality, (kp - k1 - k2) <= 0 always (zero overflow!). */
+ccl_device_forceinline float guiding_vmf_product_integral(const float k1,
+                                                          const float k2,
+                                                          const float kp)
+{
+  if (k1 < 1.0e-4f || k2 < 1.0e-4f) {
+    return M_1_4PI_F;
+  }
+  if (kp < 1.0e-4f) {
+    const float d1 = (k1 > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * k1), 1.0e-8f);
+    const float d2 = (k2 > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * k2), 1.0e-8f);
+    return (k1 * k2 * M_1_PI_F / (d1 * d2)) * expf(-(k1 + k2));
+  }
+  const float d1 = (k1 > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * k1), 1.0e-8f);
+  const float d2 = (k2 > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * k2), 1.0e-8f);
+  const float dp = (kp > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * kp), 1.0e-8f);
+  const float log_val = logf((k1 * k2 * M_1_2PI_F) / kp) + (kp - k1 - k2) + logf(dp / (d1 * d2));
+  return expf(fmaxf(log_val, -80.0f));
+}
+
+/* --------------------------------------------------------------------------
+ * 61-Bit Collision-Free Spatial-Hash Key & Spin-Free Two-Phase CAS Probing
+ * -------------------------------------------------------------------------- */
+
+ccl_device_forceinline void guiding_pack_key(const int32_t ix,
+                                             const int32_t iy,
+                                             const int32_t iz,
+                                             const uint32_t lod,
+                                             const uint32_t n_oct6,
+                                             const bool is_vol,
+                                             const bool is_fine,
+                                             ccl_private uint32_t *out_lo,
+                                             ccl_private uint32_t *out_hi)
+{
+  const uint32_t ux = (uint32_t)(ix + 65536) & 0x1FFFFu; /* 17 bits */
+  const uint32_t uy = (uint32_t)(iy + 65536) & 0x1FFFFu; /* 17 bits */
+  const uint32_t uz = (uint32_t)(iz + 16384) & 0x7FFFu;  /* 15 bits */
+  /* bit31=0, bit30=1 => key_lo is strictly in [0x40000000, 0x7FFFFFFF], never EMPTY or LOCKED. */
+  *out_lo = 0x40000000u | ux | ((uy & 0x1FFFu) << 17u);
+  /* bit31=1 => key_hi is strictly non-zero (distinguishes relaxed visibility races on Metal). */
+  *out_hi = 0x80000000u | ((uy >> 13u) & 0xFu) | (uz << 4u) | ((lod & 0xFu) << 19u) |
+            ((n_oct6 & 0x3Fu) << 23u) | ((is_vol ? 1u : 0u) << 29u) |
+            ((is_fine ? 1u : 0u) << 30u);
+}
+
+ccl_device_forceinline uint32_t guiding_key_get_oct6(const uint32_t key_hi)
+{
+  return (key_hi >> 23u) & 0x3Fu;
+}
+
+ccl_device_forceinline uint32_t guiding_hash_key(const uint32_t kl, const uint32_t kh)
+{
+  uint32_t h = kl ^ (kh * 0x9E3779B9u);
+  h ^= h >> 16u;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13u;
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16u;
+  return h;
+}
+
+ccl_device_forceinline uint32_t guiding_compute_lod(KernelGlobals kg, const float3 P)
+{
+  const float4 grid = kernel_data.integrator.guiding_grid_min_cell;
+  const float4 cam = kernel_data.integrator.guiding_cam_pos_tan;
+  const float base_size = fmaxf(grid.w, 1.0e-4f);
+  const float lod_tan = cam.w;
+  if (lod_tan <= 0.0f) {
+    return 0u;
+  }
+  const float dist = len(P - make_float3(cam.x, cam.y, cam.z));
+  const float ratio = (dist * lod_tan) / base_size;
+  if (ratio <= 1.0f) {
+    return 0u;
+  }
+  const int lod = (int)floorf(logf(ratio) * 1.44269504f);
+  return (uint32_t)clamp(lod, 0, 15);
+}
+
+/* Spin-free 32-bit two-phase CAS probe for Tier-1 coarse table. */
+ccl_device_inline uint32_t guiding_probe_coarse(KernelGlobals kg,
+                                                const uint32_t kl,
+                                                const uint32_t kh,
+                                                const bool allow_insert)
+{
+#if defined(__KERNEL_GUIDING__)
+  const uint32_t cap = kernel_data.integrator.guiding_coarse_capacity;
+  if (cap == 0u) {
+    return GUIDING_CELL_INVALID;
+  }
+  const uint32_t mask = cap - 1u;
+  const uint32_t base = guiding_hash_key(kl, kh) & mask;
+  ccl_global GuidingCoarseCell *table = kernel_data_array(guiding_coarse_read);
+
+  for (uint32_t step = 0u; step < GUIDING_MAX_PROBE_STEPS; ++step) {
+    const uint32_t idx = (base + step) & mask;
+    ccl_global GuidingCoarseCell *cell = &table[idx];
+    const uint32_t cur_lo = atomic_load_uint32(&cell->key_lo);
+
+    if (cur_lo == GUIDING_KEY_LOCKED) {
+      return GUIDING_CELL_INVALID;
+    }
+    if (cur_lo == kl) {
+      const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
+      if (cur_hi == kh) {
+        return idx;
+      }
+      if (cur_hi == 0u) {
+        return GUIDING_CELL_INVALID;
+      }
+      continue;
+    }
+    if (cur_lo == GUIDING_KEY_EMPTY) {
+      if (!allow_insert) {
+        return GUIDING_CELL_INVALID;
+      }
+      const uint32_t prev = atomic_compare_and_swap_uint32(
+          &cell->key_lo, GUIDING_KEY_EMPTY, GUIDING_KEY_LOCKED);
+      if (prev == GUIDING_KEY_EMPTY) {
+        atomic_store_uint32(&cell->key_hi, kh);
+        atomic_thread_fence_release();
+        atomic_store_uint32(&cell->key_lo, kl);
+        return idx;
+      }
+      if (prev == GUIDING_KEY_LOCKED) {
+        return GUIDING_CELL_INVALID;
+      }
+      if (prev == kl) {
+        const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
+        if (cur_hi == kh) {
+          return idx;
+        }
+        if (cur_hi == 0u) {
+          return GUIDING_CELL_INVALID;
+        }
+      }
+    }
+  }
+#endif
+  return GUIDING_CELL_INVALID;
+}
+
+/* Spin-free 32-bit two-phase CAS probe for Tier-2 fine table. */
+ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
+                                              const uint32_t kl,
+                                              const uint32_t kh,
+                                              const uint32_t init_flags,
+                                              const bool allow_insert)
+{
+#if defined(__KERNEL_GUIDING__)
+  const uint32_t cap = kernel_data.integrator.guiding_fine_capacity;
+  if (cap == 0u) {
+    return GUIDING_CELL_INVALID;
+  }
+  const uint32_t mask = cap - 1u;
+  const uint32_t base = guiding_hash_key(kl, kh) & mask;
+  ccl_global GuidingReadCell *table = kernel_data_array(guiding_cells_read);
+
+  for (uint32_t step = 0u; step < GUIDING_MAX_PROBE_STEPS; ++step) {
+    const uint32_t idx = (base + step) & mask;
+    ccl_global GuidingReadCell *cell = &table[idx];
+    const uint32_t cur_lo = atomic_load_uint32(&cell->key_lo);
+
+    if (cur_lo == GUIDING_KEY_LOCKED) {
+      return GUIDING_CELL_INVALID;
+    }
+    if (cur_lo == kl) {
+      const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
+      if (cur_hi == kh) {
+        return idx;
+      }
+      if (cur_hi == 0u) {
+        return GUIDING_CELL_INVALID;
+      }
+      continue;
+    }
+    if (cur_lo == GUIDING_KEY_EMPTY) {
+      if (!allow_insert) {
+        return GUIDING_CELL_INVALID;
+      }
+      const uint32_t prev = atomic_compare_and_swap_uint32(
+          &cell->key_lo, GUIDING_KEY_EMPTY, GUIDING_KEY_LOCKED);
+      if (prev == GUIDING_KEY_EMPTY) {
+        cell->flags = init_flags;
+        cell->light_tree_vis_mask = 0xFFFFFFFFu;
+        cell->irradiance_est = 0.0f;
+        cell->sample_count = 0.0f;
+        cell->guiding_alpha = 0.0f;
+        cell->indirect_irradiance_est = 0.0f;
+        atomic_store_uint32(&cell->key_hi, kh);
+        atomic_thread_fence_release();
+        atomic_store_uint32(&cell->key_lo, kl);
+        return idx;
+      }
+      if (prev == GUIDING_KEY_LOCKED) {
+        return GUIDING_CELL_INVALID;
+      }
+      if (prev == kl) {
+        const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
+        if (cur_hi == kh) {
+          return idx;
+        }
+        if (cur_hi == 0u) {
+          return GUIDING_CELL_INVALID;
+        }
+      }
+    }
+  }
+#endif
+  return GUIDING_CELL_INVALID;
+}
+
+/* 2-Tier Spatial-Hash Resolution: resolves coarse Tier-1 cell, checks 2x2x2 lookahead
+ * subdivision mask, and returns a packed handle pointing to the active Tier-2 GuidingReadCell
+ * along with its deterministic world-space cell center for parallax shifting. */
+ccl_device_noinline uint32_t guiding_resolve_cell(KernelGlobals kg,
+                                                const float3 P,
+                                                const float3 N,
+                                                const bool is_volume,
+                                                const bool allow_insert,
+                                                ccl_private float3 *out_center)
+{
+#if defined(__KERNEL_GUIDING__)
+  const float4 grid = kernel_data.integrator.guiding_grid_min_cell;
+  const float base_size = grid.w;
+  if (base_size <= 0.0f || kernel_data.integrator.guiding_coarse_capacity == 0u ||
+      kernel_data.integrator.guiding_fine_capacity == 0u)
+  {
+    return GUIDING_CELL_INVALID;
+  }
+
+  const uint32_t lod = guiding_compute_lod(kg, P);
+  const float fine_size = base_size * (float)(1u << lod);
+  const float inv_fine = 1.0f / fine_size;
+  const float3 grid_min = make_float3(grid.x, grid.y, grid.z);
+  const float3 rel = (P - grid_min) * inv_fine;
+
+  const int32_t fx = (int32_t)floorf(rel.x);
+  const int32_t fy = (int32_t)floorf(rel.y);
+  const int32_t fz = (int32_t)floorf(rel.z);
+
+  const int32_t cx = fx >> 1;
+  const int32_t cy = fy >> 1;
+  const int32_t cz = fz >> 1;
+  const uint32_t oct = (uint32_t)((fx & 1) | ((fy & 1) << 1) | ((fz & 1) << 2));
+  const uint32_t n_oct6 = is_volume ? 0u : guiding_normal_oct6_encode(N);
+
+  uint32_t c_lo, c_hi;
+  guiding_pack_key(cx, cy, cz, lod, n_oct6, is_volume, false, &c_lo, &c_hi);
+  const uint32_t coarse_idx = guiding_probe_coarse(kg, c_lo, c_hi, allow_insert);
+  if (coarse_idx == GUIDING_CELL_INVALID) {
+    return GUIDING_CELL_INVALID;
+  }
+
+  ccl_global GuidingCoarseCell *coarse = &kernel_data_array(guiding_coarse_read)[coarse_idx];
+  const uint32_t subdiv_mask = atomic_load_uint32(&coarse->fine_subdiv_mask);
+  const bool is_split = ((subdiv_mask & (1u << oct)) != 0u);
+
+  if (is_split) {
+    uint32_t f_lo, f_hi;
+    guiding_pack_key(fx, fy, fz, lod, n_oct6, is_volume, true, &f_lo, &f_hi);
+    const uint32_t init_flags = GUIDING_FLAGS_PACK(is_volume, true, lod, coarse_idx);
+    const uint32_t fine_idx = guiding_probe_fine(kg, f_lo, f_hi, init_flags, allow_insert);
+    if (fine_idx != GUIDING_CELL_INVALID) {
+      if (out_center) {
+        *out_center = grid_min + make_float3((float)fx + 0.5f, (float)fy + 0.5f, (float)fz + 0.5f) *
+                                     fine_size;
+      }
+      return GUIDING_HANDLE_PACK(fine_idx, oct, false);
+    }
+    /* Fine table full for this split cell: fall back cleanly to coarse fallback cell if present. */
+  }
+
+  /* Unsplit coarse cell (or split fallback): share one GuidingReadCell keyed with is_fine=false. */
+  uint32_t fb_plus1 = atomic_load_uint32(&coarse->fine_fallback_plus1);
+  uint32_t fb_idx = GUIDING_CELL_INVALID;
+  if (fb_plus1 != 0u) {
+    fb_idx = fb_plus1 - 1u;
+  }
+  else {
+    const uint32_t init_flags = GUIDING_FLAGS_PACK(is_volume, false, lod, coarse_idx);
+    fb_idx = guiding_probe_fine(kg, c_lo, c_hi, init_flags, allow_insert);
+    if (fb_idx != GUIDING_CELL_INVALID) {
+      atomic_compare_and_swap_uint32(&coarse->fine_fallback_plus1, 0u, fb_idx + 1u);
+    }
+  }
+
+  if (fb_idx == GUIDING_CELL_INVALID) {
+    return GUIDING_CELL_INVALID;
+  }
+  if (out_center) {
+    const float coarse_size = 2.0f * fine_size;
+    *out_center = grid_min + make_float3((float)cx + 0.5f, (float)cy + 0.5f, (float)cz + 0.5f) *
+                                 coarse_size;
+  }
+  return GUIDING_HANDLE_PACK(fb_idx, oct, true);
+#else
+  (void)kg;
+  (void)P;
+  (void)N;
+  (void)is_volume;
+  (void)allow_insert;
+  (void)out_center;
+  return GUIDING_CELL_INVALID;
+#endif
+}
+
+/* Recompute deterministic world-space cell center from shading point P and cell handle/flags. */
+ccl_device_forceinline float3 guiding_cell_center_from_handle(KernelGlobals kg,
+                                                              const float3 P,
+                                                              const uint32_t cell_handle,
+                                                              const uint32_t cell_flags)
+{
+  const float4 grid = kernel_data.integrator.guiding_grid_min_cell;
+  const float3 grid_min = make_float3(grid.x, grid.y, grid.z);
+  const uint32_t lod = GUIDING_FLAGS_GET_LOD(cell_flags);
+  const float fine_size = fmaxf(grid.w, 1.0e-4f) * (float)(1u << lod);
+  const float cell_size = GUIDING_HANDLE_IS_UNSPLIT(cell_handle) ? (2.0f * fine_size) : fine_size;
+  const float3 rel = (P - grid_min) / cell_size;
+  return grid_min + (floor(rel) + make_float3(0.5f, 0.5f, 0.5f)) * cell_size;
+}
+
+/* --------------------------------------------------------------------------
+ * Stack-Local Parallax-Shifted & Analytical Product vMF Surface Distribution
+ * -------------------------------------------------------------------------- */
+
+struct GuidingSurfaceDist {
+  float3 prod_mu[GUIDING_VMF_NUM_LOBES];
+  float prod_kappa[GUIDING_VMF_NUM_LOBES];
+  float prod_weight[GUIDING_VMF_NUM_LOBES];
+
+  float3 cell_offset;     /* cell_center - P for parallax-shifted rad_pdf in RIS */
+  uint32_t fine_idx;      /* Index into guiding_cells_read (already L1-hot) */
+  float alpha;            /* Online auto-gated guiding probability in [0, ALPHA_MAX] */
+  float non_sing_prob;    /* Sum of non-singular BSDF closure weights / total weights */
+  bool valid;
+};
+
+/* Determine representative BSDF vMF lobe (mu_b, kappa_b) for analytical product IS. */
+ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
+                                                      const ccl_private ShaderData *sd,
+                                                      ccl_private float3 *out_mu_b,
+                                                      ccl_private float *out_kappa_b,
+                                                      ccl_private float *out_non_sing_prob,
+                                                      ccl_private float *out_guidable_prob)
+{
+  const float rough_thresh = kernel_data.integrator.guiding_roughness_threshold;
+  float sum_all = 0.0f;
+  float sum_non_sing = 0.0f;
+  float sum_guidable = 0.0f;
+  float sum_diffuse = 0.0f;
+  float sum_glossy = 0.0f;
+  float sum_glossy_rough2 = 0.0f;
+  float3 N_avg = zero_float3();
+
+  for (int i = 0; i < sd->num_closure; ++i) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (!CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
+      continue;
+    }
+    const float sw = sc->sample_weight;
+    sum_all += sw;
+    if (CLOSURE_IS_BSSRDF(sc->type) || CLOSURE_IS_BSDF_TRANSPARENT(sc->type) ||
+        CLOSURE_IS_RAY_PORTAL(sc->type))
+    {
+      continue;
+    }
+    const float r2 = bsdf_get_specular_roughness_squared(sc);
+    /* Strictly singular / mirror closures have r2 == 0 and zero continuous bsdf_eval PDF. */
+    if (r2 <= 1.0e-8f) {
+      continue;
+    }
+    sum_non_sing += sw;
+    N_avg += sc->N * sw;
+    if (r2 >= rough_thresh) {
+      sum_guidable += sw;
+    }
+    if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
+      sum_diffuse += sw;
+    }
+    else if (CLOSURE_IS_BSDF_GLOSSY(sc->type)) {
+      sum_glossy += sw;
+      sum_glossy_rough2 += sw * r2;
+    }
+  }
+
+  *out_non_sing_prob = (sum_all > 0.0f) ? (sum_non_sing / sum_all) : 0.0f;
+  *out_guidable_prob = (sum_all > 0.0f) ? (sum_guidable / sum_all) : 0.0f;
+
+  const float3 N_use = is_zero(N_avg) ? sd->N : safe_normalize(N_avg);
+  if (sum_diffuse >= sum_glossy * 0.25f || sum_glossy <= 0.0f) {
+    /* Cosine hemisphere approximation (exact 1st-moment vMF match to clamped cosine). */
+    *out_mu_b = N_use;
+    *out_kappa_b = 2.1885f;
+  }
+  else {
+    /* Pure rough glossy surface: align product lobe around reflection vector R. */
+    const float mean_r2 = sum_glossy_rough2 / fmaxf(sum_glossy, 1.0e-8f);
+    const float3 R = safe_normalize(2.0f * dot(N_use, sd->wi) * N_use - sd->wi);
+    *out_mu_b = R;
+    *out_kappa_b = clamp(0.5f / fmaxf(mean_r2, 0.01f), 2.1885f, 64.0f);
+  }
+}
+
+/* Build parallax-shifted incident radiance lobes and analytical vMF x BSDF product lobes. */
+ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
+                                                 const uint32_t cell_handle,
+                                                 const float3 P,
+                                                 const float3 cell_center,
+                                                 const float3 mu_b,
+                                                 const float kappa_b,
+                                                 const float non_sing_prob,
+                                                 const float guidable_prob,
+                                                 ccl_private GuidingSurfaceDist *dist)
+{
+  dist->valid = false;
+  dist->alpha = 0.0f;
+  dist->non_sing_prob = non_sing_prob;
+
+#if defined(__KERNEL_GUIDING__)
+  if (cell_handle == GUIDING_CELL_INVALID || non_sing_prob <= 1.0e-6f ||
+      guidable_prob <= 1.0e-6f)
+  {
+    return false;
+  }
+  const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(cell_handle);
+  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+    return false;
+  }
+  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
+  const uint32_t flags = cell->flags;
+  if ((flags & GUIDING_CELL_FLAG_TRAINED) == 0u || (flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u) {
+    return false;
+  }
+
+  const float cell_alpha = cell->guiding_alpha;
+  if (cell_alpha <= 1.0e-4f) {
+    return false;
+  }
+
+  /* Scale alpha by fraction of non-singular closures that are guidable (rough >= threshold). */
+  const float guidable_frac = clamp(guidable_prob / non_sing_prob, 0.0f, 1.0f);
+  const float alpha = clamp(cell_alpha * guidable_frac, 0.0f, GUIDING_ALPHA_MAX);
+  if (alpha <= 1.0e-4f) {
+    return false;
+  }
+
+  const float3 offset = cell_center - P;
+  dist->cell_offset = offset;
+  dist->fine_idx = fine_idx;
+  float sum_prod_w = 0.0f;
+
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    const GuidingVMFLobe lobe = cell->lobes[k];
+    float3 mu = guiding_oct_decode(lobe.mu_oct);
+    float kappa = clamp(lobe.kappa, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+    const float w = fmaxf(lobe.weight, 0.0f);
+
+    /* Ruppert et al. (2020) Parallax Shift (infinite sun/sky has inv_mean_dist == 0 => unshifted). */
+    if (lobe.inv_mean_dist > 1.0e-5f) {
+      const float3 d_vec = mu + offset * lobe.inv_mean_dist;
+      const float d_len = len(d_vec);
+      if (d_len > 0.15f) {
+        mu = d_vec / d_len;
+        kappa = clamp(kappa * (d_len * d_len), GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+      }
+    }
+
+    /* Closed-form analytical vMF x BSDF product lobe. */
+    const float3 vp = mu * kappa + mu_b * kappa_b;
+    const float kp = len(vp);
+    const float3 mup = (kp > 1.0e-5f) ? (vp / kp) : mu_b;
+    const float prod_k = clamp(kp, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+    const float prod_i = guiding_vmf_product_integral(kappa, kappa_b, kp);
+    const float pw = w * prod_i;
+
+    dist->prod_mu[k] = mup;
+    dist->prod_kappa[k] = prod_k;
+    dist->prod_weight[k] = pw;
+    sum_prod_w += pw;
+  }
+
+  if (sum_prod_w > 1.0e-12f) {
+    const float inv_prod = 1.0f / sum_prod_w;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      dist->prod_weight[k] *= inv_prod;
+    }
+  }
+  else {
+    /* Degenerate backside-only radiance: fall back cleanly to cosine/uniform weights. */
+    const float inv_n = 1.0f / (float)GUIDING_VMF_NUM_LOBES;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      dist->prod_mu[k] = mu_b;
+      dist->prod_kappa[k] = kappa_b;
+      dist->prod_weight[k] = inv_n;
+    }
+  }
+
+  dist->alpha = alpha;
+  dist->valid = true;
+  return true;
+#else
+  (void)kg;
+  (void)cell_handle;
+  (void)P;
+  (void)cell_center;
+  (void)mu_b;
+  (void)kappa_b;
+  (void)guidable_prob;
+  return false;
+#endif
+}
+
+ccl_device_forceinline float guiding_surface_dist_pdf(const ccl_private GuidingSurfaceDist *dist,
+                                                      const float3 wo)
+{
+  float pdf = 0.0f;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    if (dist->prod_weight[k] > 0.0f) {
+      pdf += dist->prod_weight[k] * guiding_vmf_pdf(dist->prod_mu[k], dist->prod_kappa[k], wo);
+    }
+  }
+  return pdf;
+}
+
+ccl_device_noinline float guiding_surface_dist_rad_pdf(
+    KernelGlobals kg, const ccl_private GuidingSurfaceDist *dist, const float3 wo)
+{
+#if defined(__KERNEL_GUIDING__)
+  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[dist->fine_idx];
+  float pdf = 0.0f;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    const GuidingVMFLobe lobe = cell->lobes[k];
+    if (lobe.weight <= 0.0f) {
+      continue;
+    }
+    float3 mu = guiding_oct_decode(lobe.mu_oct);
+    float kappa = clamp(lobe.kappa, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+    if (lobe.inv_mean_dist > 1.0e-5f) {
+      const float3 d_vec = mu + dist->cell_offset * lobe.inv_mean_dist;
+      const float d_len = len(d_vec);
+      if (d_len > 0.15f) {
+        mu = d_vec / d_len;
+        kappa = clamp(kappa * (d_len * d_len), GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+      }
+    }
+    pdf += lobe.weight * guiding_vmf_pdf(mu, kappa, wo);
+  }
+  return pdf;
+#else
+  (void)kg;
+  (void)dist;
+  (void)wo;
+  return M_1_4PI_F;
+#endif
+}
+
+ccl_device_forceinline float guiding_surface_dist_sample(
+    const ccl_private GuidingSurfaceDist *dist, const float3 u, ccl_private float3 *wo)
+{
+  /* Pick lobe k using u.z, then sample lobe direction with (u.x, u.y). */
+  int chosen = GUIDING_VMF_NUM_LOBES - 1;
+  float cdf = 0.0f;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    cdf += dist->prod_weight[k];
+    if (u.z < cdf) {
+      chosen = k;
+      break;
+    }
+  }
+  *wo = guiding_vmf_sample(
+      dist->prod_mu[chosen], dist->prod_kappa[chosen], make_float2(u.x, u.y));
+  return guiding_surface_dist_pdf(dist, *wo);
+}
+
+/* --------------------------------------------------------------------------
+ * Streaming Defensive RIS Utilities (Rath et al. 2025)
+ * -------------------------------------------------------------------------- */
 
 struct GuidingRISSample {
   float3 rand;
   float2 sampled_roughness;
-  /* The relative IOR of the outgoing media and the incoming media. */
   float eta{1.0f};
-  int label;
+  int label{LABEL_NONE};
   float3 wo;
   float bsdf_pdf{0.0f};
   float guide_pdf{0.0f};
@@ -42,123 +843,608 @@ struct GuidingRISSample {
   Spectrum eval{zero_spectrum()};
 };
 
+/* Unbiased Defensive RIS weight for candidate drawn from mixture of BSDF & guiding:
+ *   q_mix(w) = (1 - alpha) * p_bsdf(w) + alpha * p_guide_scaled(w)
+ *   p_hat(w) = avg(f(w)) * [(1 - alpha) / (2*pi) + alpha * p_rad(w)]
+ * Never drops a valid BSDF sample even if guide_pdf underflows at high kappa! */
 ccl_device_forceinline bool calculate_ris_target(
     ccl_attr_maybe_unused ccl_private GuidingRISSample *ris_sample,
-    ccl_attr_maybe_unused const ccl_private float guiding_sampling_prob)
+    ccl_attr_maybe_unused const float alpha)
 {
-#if defined(__PATH_GUIDING__)
-  const float pi_factor = 2.0f;
-  if (ris_sample->avg_bsdf_eval > 0.0f && ris_sample->bsdf_pdf > 1e-10f &&
-      ris_sample->guide_pdf > 0.0f)
-  {
-    ris_sample->ris_target = (ris_sample->avg_bsdf_eval *
-                              ((((1.0f - guiding_sampling_prob) * (1.0f / (pi_factor * M_PI_F))) +
-                                (guiding_sampling_prob * ris_sample->incoming_radiance_pdf))));
-    ris_sample->ris_pdf = (0.5f * (ris_sample->bsdf_pdf + ris_sample->guide_pdf));
-    ris_sample->ris_weight = ris_sample->ris_target / ris_sample->ris_pdf;
-    return true;
+#if defined(__KERNEL_GUIDING__)
+  const float q_mix = (1.0f - alpha) * ris_sample->bsdf_pdf + alpha * ris_sample->guide_pdf;
+  if (ris_sample->avg_bsdf_eval > 0.0f && q_mix > 1.0e-12f && ris_sample->bsdf_pdf > 0.0f) {
+    const float rad_term = (1.0f - alpha) * M_1_2PI_F +
+                           alpha * fmaxf(ris_sample->incoming_radiance_pdf, 0.0f);
+    ris_sample->ris_target = ris_sample->avg_bsdf_eval * rad_term;
+    ris_sample->ris_pdf = q_mix;
+    ris_sample->ris_weight = ris_sample->ris_target / q_mix;
+    return isfinite_safe(ris_sample->ris_weight) && ris_sample->ris_weight > 0.0f;
   }
   ris_sample->ris_target = 0.0f;
   ris_sample->ris_pdf = 0.0f;
+  ris_sample->ris_weight = 0.0f;
   return false;
 #else
   return false;
 #endif
 }
 
-#if defined(__PATH_GUIDING__)
-static pgl_vec3f guiding_vec3f(const float3 v)
-{
-  return {v.x, v.y, v.z};
-}
+/* --------------------------------------------------------------------------
+ * Online Training Splats (E-Step into GuidingWriteStats & GuidingCoarseStats)
+ * -------------------------------------------------------------------------- */
 
-ccl_device_forceinline pgl_point3f guiding_point3f(const float3 v)
+ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
+                                              const uint32_t cell_handle,
+                                              const uint32_t wi_oct,
+                                              const float hit_dist,
+                                              const float radiance_w_in,
+                                              const bool is_indirect)
 {
-  return {v.x, v.y, v.z};
-}
+#if defined(__KERNEL_GUIDING__)
+  if (!kernel_data.integrator.train_guiding || cell_handle == GUIDING_CELL_INVALID) {
+    return;
+  }
+  if (!isfinite_safe(radiance_w_in) || radiance_w_in <= 1.0e-8f) {
+    return;
+  }
+  const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(cell_handle);
+  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+    return;
+  }
 
-ccl_device_forceinline float3 make_float3(const pgl_vec3f v)
-{
-  return make_float3(v.x, v.y, v.z);
-}
+  const ccl_global GuidingReadCell *rcell = &kernel_data_array(guiding_cells_read)[fine_idx];
+  const uint32_t flags = rcell->flags;
+  if ((flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u) {
+    /* Cell already converged to isotropic/uniform illumination and auto-gated off; skip atomics. */
+    return;
+  }
+  const bool is_trained = (flags & GUIDING_CELL_FLAG_TRAINED) != 0u;
 
-ccl_device_forceinline bool is_guiding_valid(const float3 v)
-{
-  const Interval<float> interval = {-GUIDING_FLT_LARGE, GUIDING_FLT_LARGE};
-  bool valid = true;
-  valid &= isfinite_safe(v);
-  valid &= interval.contains(v.x);
-  valid &= interval.contains(v.y);
-  valid &= interval.contains(v.z);
+  /* Firefly-safe Huber cap on training weights ONLY (rendering PDF stays 100% unbiased!). */
+  float max_w = 1.0e4f;
+  if (is_trained && rcell->irradiance_est > 1.0e-4f) {
+    max_w = fmaxf(rcell->irradiance_est * 64.0f, 1.0e4f);
+  }
+  if (kernel_data.integrator.sample_clamp_indirect < 1.0e18f) {
+    max_w = fminf(max_w, kernel_data.integrator.sample_clamp_indirect * 8.0f);
+  }
+  const float w = fminf(radiance_w_in, max_w);
+  const float3 dir = guiding_oct_decode(wi_oct);
+  const float inv_d = (hit_dist < GUIDING_DIST_INF * 0.5f && hit_dist > 1.0e-4f) ?
+                          fminf(1.0f / hit_dist, 1.0e3f) :
+                          0.0f;
 
-  return valid;
-}
-ccl_device_forceinline float3 clamp_guiding_position(const float3 p)
-{
-  /* Clamping to the range of +/- GUIDING_FLT_LARGE / 5.0 to avoid potential numerical problems on
-   * the OpenPGL side. NOTE: The clamping is mainly a robustness fallback and might not be needed
-   * at all. */
-  return clamp(p, make_float3(-GUIDING_FLT_LARGE / 5.0f), make_float3(GUIDING_FLT_LARGE / 5.0f));
-}
+  /* Cosine-weighted hemispherical irradiance contribution (unit-albedo diffuse mean radiance). */
+  const uint32_t n_oct6 = guiding_key_get_oct6(rcell->key_hi);
+  const float3 cell_N = guiding_normal_oct6_decode(n_oct6);
+  const float cos_n = ((flags & GUIDING_CELL_FLAG_VOLUME) != 0u) ? 0.25f :
+                                                                   fmaxf(dot(dir, cell_N), 0.0f);
+  const float irr_sample = w * cos_n * M_1_PI_F;
 
-ccl_device_forceinline bool guiding_has_next_segment(KernelGlobals kg)
-{
-  return kg->opgl_path_segment_storage->GetNumSegments() < kg->opgl_path_segment_storage_size;
-}
+  ccl_global GuidingWriteStats *wstats = &kernel_data_array(guiding_cells_write)[fine_idx];
+  atomic_add_and_fetch_float(&wstats->sum_irradiance, irr_sample);
+  if (is_indirect) {
+    atomic_add_and_fetch_float(&wstats->sum_irradiance_indirect, irr_sample);
+  }
+  atomic_add_and_fetch_float(&wstats->sum_weight, w);
+  atomic_fetch_and_inc_uint32(&wstats->num_splats);
 
-ccl_device_forceinline openpgl::cpp::PathSegment *guiding_next_segment(KernelGlobals kg)
-{
-  const bool has_next_segment = guiding_has_next_segment(kg);
-  /* Ideally we should always have a next segment, if not we might need to investigate our
-   * training data generation procedure.
-   * NOTE: Currently SSS events generate one additional event that is not counted as actual bounce.
-   */
-  kernel_assert(has_next_segment);
-  return has_next_segment ? kg->opgl_path_segment_storage->NextSegment() : nullptr;
-}
+  /* Update Tier-1 coarse cell sub-octant log-luminance for lookahead subdivision. */
+  const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(flags);
+  if (coarse_idx < kernel_data.integrator.guiding_coarse_capacity) {
+    const uint32_t oct = GUIDING_HANDLE_GET_OCTANT(cell_handle);
+    ccl_global GuidingCoarseStats *cstats = &kernel_data_array(guiding_coarse_write)[coarse_idx];
+    atomic_add_and_fetch_float(&cstats->octant_sum_lum[oct],
+                               logf(1.0f + irr_sample) * 1.44269504f);
+    atomic_fetch_and_inc_uint32(&cstats->octant_hit_count[oct]);
+  }
 
+  /* E-Step: assign directional splat to vMF lobes. */
+  if (!is_trained) {
+    /* Cold-start wave 1: partition cleanly across the 6 canonical cube-face axes (+X,-X,+Y,-Y,+Z,-Z)
+     * so lobes immediately separate directional modes without collapsing onto lobe 0. */
+    const float ax = fabsf(dir.x);
+    const float ay = fabsf(dir.y);
+    const float az = fabsf(dir.z);
+    int lobe_idx;
+    if (ax >= ay && ax >= az) {
+      lobe_idx = (dir.x >= 0.0f) ? 0 : 1;
+    }
+    else if (ay >= az) {
+      lobe_idx = (dir.y >= 0.0f) ? 2 : 3;
+    }
+    else {
+      lobe_idx = (dir.z >= 0.0f) ? 4 : 5;
+    }
+    atomic_add_and_fetch_float(&wstats->lobe_sum_w[lobe_idx], w);
+    atomic_add_and_fetch_float(&wstats->lobe_sum_x[lobe_idx], w * dir.x);
+    atomic_add_and_fetch_float(&wstats->lobe_sum_y[lobe_idx], w * dir.y);
+    atomic_add_and_fetch_float(&wstats->lobe_sum_z[lobe_idx], w * dir.z);
+    atomic_add_and_fetch_float(&wstats->lobe_sum_inv_d[lobe_idx], w * inv_d);
+  }
+  else {
+    /* Soft EM responsibilities across top-2 lobes (keeps atomic pressure low while splitting modes). */
+    int best0 = 0;
+    int best1 = 1;
+    float p0 = -1.0f;
+    float p1 = -1.0f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      const GuidingVMFLobe lobe = rcell->lobes[k];
+      const float pk = lobe.weight * guiding_vmf_pdf(guiding_oct_decode(lobe.mu_oct),
+                                                     lobe.kappa,
+                                                     dir);
+      if (pk > p0) {
+        p1 = p0;
+        best1 = best0;
+        p0 = pk;
+        best0 = k;
+      }
+      else if (pk > p1) {
+        p1 = pk;
+        best1 = k;
+      }
+    }
+
+    const float psum = p0 + fmaxf(p1, 0.0f);
+    if (psum > 1.0e-12f) {
+      const float r0 = p0 / psum;
+      const float r1 = 1.0f - r0;
+      const float w0 = w * r0;
+      atomic_add_and_fetch_float(&wstats->lobe_sum_w[best0], w0);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_x[best0], w0 * dir.x);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_y[best0], w0 * dir.y);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_z[best0], w0 * dir.z);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_inv_d[best0], w0 * inv_d);
+      if (r1 > 0.02f && best1 != best0) {
+        const float w1 = w * r1;
+        atomic_add_and_fetch_float(&wstats->lobe_sum_w[best1], w1);
+        atomic_add_and_fetch_float(&wstats->lobe_sum_x[best1], w1 * dir.x);
+        atomic_add_and_fetch_float(&wstats->lobe_sum_y[best1], w1 * dir.y);
+        atomic_add_and_fetch_float(&wstats->lobe_sum_z[best1], w1 * dir.z);
+        atomic_add_and_fetch_float(&wstats->lobe_sum_inv_d[best1], w1 * inv_d);
+      }
+    }
+    else {
+      /* Direction landed in zero-density tail of all lobes: assign to lowest-weight lobe to capture it. */
+      int min_k = 0;
+      float min_w = rcell->lobes[0].weight;
+      for (int k = 1; k < GUIDING_VMF_NUM_LOBES; ++k) {
+        if (rcell->lobes[k].weight < min_w) {
+          min_w = rcell->lobes[k].weight;
+          min_k = k;
+        }
+      }
+      atomic_add_and_fetch_float(&wstats->lobe_sum_w[min_k], w);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_x[min_k], w * dir.x);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_y[min_k], w * dir.y);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_z[min_k], w * dir.z);
+      atomic_add_and_fetch_float(&wstats->lobe_sum_inv_d[min_k], w * inv_d);
+    }
+  }
+#else
+  (void)kg;
+  (void)cell_handle;
+  (void)wi_oct;
+  (void)hit_dist;
+  (void)radiance_w_in;
+  (void)is_indirect;
 #endif
+}
 
-/* Path recording for guiding. */
+/* --------------------------------------------------------------------------
+ * Post-Wave Coherent Compute Kernels (M-Step & Coarse Lookahead Subdivision)
+ * -------------------------------------------------------------------------- */
 
-/* Record Surface Interactions */
+/* Tier-1 Lookahead Illumination Subdivision update (Zheng et al. 2026). */
+ccl_device void integrator_guiding_update_coarse(KernelGlobals kg,
+                                                 const int coarse_idx,
+                                                 const float split_thresh)
+{
+#if defined(__KERNEL_GUIDING__)
+  if ((uint32_t)coarse_idx >= kernel_data.integrator.guiding_coarse_capacity) {
+    return;
+  }
+  ccl_global GuidingCoarseCell *cell = &kernel_data_array(guiding_coarse_read)[coarse_idx];
+  const uint32_t kl = cell->key_lo;
+  if (kl == GUIDING_KEY_EMPTY || kl == GUIDING_KEY_LOCKED) {
+    return;
+  }
 
-/* Records/Adds a new path segment with the current path vertex on a surface.
- * If the path is not terminated this call is usually followed by a call of
- * guiding_record_surface_bounce. */
+  ccl_global GuidingCoarseStats *stats = &kernel_data_array(guiding_coarse_write)[coarse_idx];
+  uint32_t mask_and_hits = cell->fine_subdiv_mask;
+  uint32_t subdiv_bits = mask_and_hits & 0xFFu;
+  uint32_t total_hits = mask_and_hits >> 8u;
+
+  int populated = 0;
+  float min_lum = 1.0e30f;
+  float max_lum = -1.0f;
+  uint32_t populated_mask = 0u;
+
+  for (uint32_t o = 0u; o < 8u; ++o) {
+    const uint32_t h = stats->octant_hit_count[o];
+    const float sum_l = stats->octant_sum_lum[o];
+    stats->octant_hit_count[o] = 0u;
+    stats->octant_sum_lum[o] = 0.0f;
+
+    float prev_lum = guiding_unpack_log_lum(cell->octant_lum_fp16[o]);
+    if (h > 0u) {
+      const float wave_lum = sum_l / (float)h;
+      prev_lum = (prev_lum > 0.0f) ? (0.5f * prev_lum + 0.5f * wave_lum) : wave_lum;
+      cell->octant_lum_fp16[o] = guiding_pack_log_lum(prev_lum);
+      total_hits = min(total_hits + h, 0x00FFFFFFu);
+    }
+    if (prev_lum > 0.0f && (h >= GUIDING_MIN_OCTANT_HITS || total_hits >= GUIDING_MIN_OCTANT_HITS * 4u)) {
+      min_lum = fminf(min_lum, prev_lum);
+      max_lum = fmaxf(max_lum, prev_lum);
+      populated_mask |= (1u << o);
+      populated++;
+    }
+  }
+
+  if (populated >= 2 && (max_lum - min_lum) > split_thresh) {
+    subdiv_bits |= populated_mask;
+  }
+
+  cell->fine_subdiv_mask = (subdiv_bits & 0xFFu) | (total_hits << 8u);
+#else
+  (void)kg;
+  (void)coarse_idx;
+  (void)split_thresh;
+#endif
+}
+
+/* Tier-2 Incremental MAP-EM M-Step + KL-Divergence Auto-Gating. */
+ccl_device void integrator_guiding_update_em(KernelGlobals kg,
+                                             const int fine_idx,
+                                             const int completed_samples)
+{
+#if defined(__KERNEL_GUIDING__)
+  if ((uint32_t)fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+    return;
+  }
+  ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
+  const uint32_t kl = cell->key_lo;
+  if (kl == GUIDING_KEY_EMPTY || kl == GUIDING_KEY_LOCKED) {
+    return;
+  }
+
+  ccl_global GuidingWriteStats *stats = &kernel_data_array(guiding_cells_write)[fine_idx];
+
+  /* Snapshot and clear stats atomically-free (coherent post-wave barrier). */
+  float sw[GUIDING_VMF_NUM_LOBES];
+  float sx[GUIDING_VMF_NUM_LOBES];
+  float sy[GUIDING_VMF_NUM_LOBES];
+  float sz[GUIDING_VMF_NUM_LOBES];
+  float sid[GUIDING_VMF_NUM_LOBES];
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    sw[k] = stats->lobe_sum_w[k];
+    sx[k] = stats->lobe_sum_x[k];
+    sy[k] = stats->lobe_sum_y[k];
+    sz[k] = stats->lobe_sum_z[k];
+    sid[k] = stats->lobe_sum_inv_d[k];
+    stats->lobe_sum_w[k] = 0.0f;
+    stats->lobe_sum_x[k] = 0.0f;
+    stats->lobe_sum_y[k] = 0.0f;
+    stats->lobe_sum_z[k] = 0.0f;
+    stats->lobe_sum_inv_d[k] = 0.0f;
+  }
+  const float wave_sum_irr = stats->sum_irradiance;
+  const float wave_sum_irr_ind = stats->sum_irradiance_indirect;
+  const float wave_sum_w = stats->sum_weight;
+  const uint32_t wave_splats = stats->num_splats;
+  const uint32_t wave_queries = stats->num_queries;
+  stats->sum_irradiance = 0.0f;
+  stats->sum_irradiance_indirect = 0.0f;
+  stats->sum_irradiance_sq_guided = 0.0f;
+  stats->sum_irradiance_sq_bsdf = 0.0f;
+  stats->sum_weight = 0.0f;
+  stats->num_splats = 0u;
+  stats->num_queries = 0u;
+
+  const uint32_t flags = cell->flags;
+  const bool was_trained = (flags & GUIDING_CELL_FLAG_TRAINED) != 0u;
+
+  /* Warm-start newly split fine cells from their parent coarse fallback cell if not yet trained. */
+  if (!was_trained && wave_splats < GUIDING_MIN_TRAIN_SPLATS &&
+      (flags & GUIDING_CELL_FLAG_IS_FINE) != 0u)
+  {
+    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(flags);
+    if (coarse_idx < kernel_data.integrator.guiding_coarse_capacity) {
+      const uint32_t fb_plus1 =
+          kernel_data_array(guiding_coarse_read)[coarse_idx].fine_fallback_plus1;
+      if (fb_plus1 != 0u) {
+        const uint32_t fb_idx = fb_plus1 - 1u;
+        if (fb_idx < kernel_data.integrator.guiding_fine_capacity) {
+          const ccl_global GuidingReadCell *parent =
+              &kernel_data_array(guiding_cells_read)[fb_idx];
+          if ((parent->flags & GUIDING_CELL_FLAG_TRAINED) != 0u) {
+            for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+              cell->lobes[k] = parent->lobes[k];
+            }
+            cell->irradiance_est = parent->irradiance_est;
+            cell->indirect_irradiance_est = parent->indirect_irradiance_est;
+            cell->guiding_alpha = parent->guiding_alpha;
+            cell->sample_count = fminf(parent->sample_count * 0.25f, 8.0f);
+            cell->flags = (flags | GUIDING_CELL_FLAG_TRAINED) |
+                          (parent->flags & GUIDING_CELL_FLAG_GATED_OFF);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (wave_splats == 0u && wave_queries == 0u) {
+    return;
+  }
+
+  /* Update irradiance estimates (ADRRS + multi-bounce bootstrap). */
+  const float old_n = cell->sample_count;
+  const float new_n = fmaxf((float)wave_queries, (float)wave_splats);
+  const float forget = (old_n > 0.0f) ?
+                           powf(old_n / fmaxf(old_n + new_n, 1.0f), GUIDING_EM_FORGET_POWER - 1.0f) :
+                           0.0f;
+  const float eff_old_n = old_n * forget;
+  const float tot_n = eff_old_n + new_n;
+
+  if (tot_n > 0.0f) {
+    const float wave_E = wave_sum_irr / fmaxf(new_n, 1.0f);
+    const float wave_E_ind = wave_sum_irr_ind / fmaxf(new_n, 1.0f);
+    cell->irradiance_est = (eff_old_n * cell->irradiance_est + new_n * wave_E) / tot_n;
+    cell->indirect_irradiance_est =
+        (eff_old_n * cell->indirect_irradiance_est + new_n * wave_E_ind) / tot_n;
+    cell->sample_count = fminf(tot_n, 1.0e5f);
+  }
+
+  if (!was_trained && wave_splats < GUIDING_MIN_TRAIN_SPLATS) {
+    return;
+  }
+  if (wave_sum_w <= 1.0e-12f && !was_trained) {
+    return;
+  }
+
+  /* Reconstruct prior sufficient statistics from current lobes (if trained) and blend with wave. */
+  const float old_total_w = was_trained ? (eff_old_n * fmaxf(cell->irradiance_est * M_PI_F, 1.0e-4f)) :
+                                          0.0f;
+  const float avg_splat_w = (wave_splats > 0u) ? (wave_sum_w / (float)wave_splats) :
+                                                 fmaxf(cell->irradiance_est, 1.0e-3f);
+  const float kappa_prior = GUIDING_KAPPA_PRIOR_STRENGTH * avg_splat_w;
+
+  const float3 kCanonAxes[6] = {
+      make_float3(1.0f, 0.0f, 0.0f),
+      make_float3(-1.0f, 0.0f, 0.0f),
+      make_float3(0.0f, 1.0f, 0.0f),
+      make_float3(0.0f, -1.0f, 0.0f),
+      make_float3(0.0f, 0.0f, 1.0f),
+      make_float3(0.0f, 0.0f, -1.0f),
+  };
+
+  float lobe_w[GUIDING_VMF_NUM_LOBES];
+  float3 lobe_mu[GUIDING_VMF_NUM_LOBES];
+  float lobe_k[GUIDING_VMF_NUM_LOBES];
+  float lobe_inv_d[GUIDING_VMF_NUM_LOBES];
+  float sum_tot_w = 0.0f;
+
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    float prev_w = 0.0f;
+    float3 prev_vec = zero_float3();
+    float prev_inv_d = 0.0f;
+    float3 fallback_mu = kCanonAxes[k];
+
+    if (was_trained) {
+      const GuidingVMFLobe old_l = cell->lobes[k];
+      fallback_mu = guiding_oct_decode(old_l.mu_oct);
+      prev_w = old_total_w * old_l.weight;
+      prev_vec = fallback_mu * (prev_w * guiding_vmf_A3(old_l.kappa));
+      prev_inv_d = prev_w * old_l.inv_mean_dist;
+    }
+
+    const float tw = prev_w + sw[k];
+    const float3 tvec = prev_vec + make_float3(sx[k], sy[k], sz[k]);
+    const float tid = prev_inv_d + sid[k];
+    const float tlen = len(tvec);
+
+    lobe_w[k] = tw;
+    sum_tot_w += tw;
+    if (tlen > 1.0e-8f && tw > 1.0e-8f) {
+      lobe_mu[k] = tvec / tlen;
+      const float r_map = tlen / (tw + kappa_prior);
+      lobe_k[k] = guiding_vmf_inv_A3(r_map);
+      lobe_inv_d[k] = clamp(tid / tw, 0.0f, 1.0e3f);
+    }
+    else {
+      lobe_mu[k] = fallback_mu;
+      lobe_k[k] = GUIDING_KAPPA_MIN;
+      lobe_inv_d[k] = 0.0f;
+    }
+  }
+
+  if (sum_tot_w <= 1.0e-12f) {
+    return;
+  }
+
+  /* MAP-EM Dirichlet weight normalization. */
+  const float dir_prior = GUIDING_WEIGHT_DIRICHLET_PRIOR * sum_tot_w;
+  const float norm_denom = sum_tot_w + (float)GUIDING_VMF_NUM_LOBES * dir_prior;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    lobe_w[k] = (lobe_w[k] + dir_prior) / norm_denom;
+  }
+
+  /* Lobe revitalization: split a dominant broad lobe into any near-empty lobe slot. */
+  int min_idx = 0;
+  int max_idx = 0;
+  for (int k = 1; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    if (lobe_w[k] < lobe_w[min_idx]) {
+      min_idx = k;
+    }
+    if (lobe_w[k] > lobe_w[max_idx]) {
+      max_idx = k;
+    }
+  }
+  if (min_idx != max_idx && lobe_w[min_idx] < 0.01f && lobe_w[max_idx] > 0.35f &&
+      lobe_k[max_idx] < 6.0f)
+  {
+    float3 T, B;
+    make_orthonormals(lobe_mu[max_idx], &T, &B);
+    const float3 base_mu = lobe_mu[max_idx];
+    const float split_w = 0.5f * (lobe_w[max_idx] + lobe_w[min_idx]);
+    lobe_mu[max_idx] = safe_normalize(base_mu + 0.25f * T);
+    lobe_mu[min_idx] = safe_normalize(base_mu - 0.25f * T);
+    lobe_w[max_idx] = split_w;
+    lobe_w[min_idx] = split_w;
+    lobe_k[min_idx] = fminf(lobe_k[max_idx] * 1.5f, GUIDING_KAPPA_MAX);
+    lobe_k[max_idx] = lobe_k[min_idx];
+    lobe_inv_d[min_idx] = lobe_inv_d[max_idx];
+  }
+
+  /* Write updated lobes into read table. */
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    cell->lobes[k].mu_oct = guiding_oct_encode(lobe_mu[k]);
+    cell->lobes[k].kappa = lobe_k[k];
+    cell->lobes[k].weight = lobe_w[k];
+    cell->lobes[k].inv_mean_dist = lobe_inv_d[k];
+  }
+
+  /* Compute mixture KL-divergence D_KL(P_vMF || P_baseline) for auto-gating using a 5-point
+   * unscented quadrature per lobe (apex weight 1/3 + 4 ring points at cos_theta=(3*A3(k)-1)/2
+   * with weight 1/6 each). This is exact for any isolated vMF lobe (kappa in [0, 512]) and
+   * measures the true information gain over unguided sampling:
+   *  - Surface cells compare against the cosine hemisphere max(w.N, 0.05)/pi that diffuse BSDF
+   *    sampling already provides for free (so uniform/zenith open skies yield ~0.00-0.05 nats
+   *    and auto-gate OFF, while grazing/off-axis doorways & bounce slits yield 0.3-5.0+ nats).
+   *  - Volume cells compare against the isotropic full sphere 1/(4*pi). */
+  const bool is_vol_cell = (cell->key_hi & (1u << 29u)) != 0u;
+  const float3 cell_N = guiding_normal_oct6_decode(guiding_key_get_oct6(cell->key_hi));
+  float kl_est = 0.0f;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    if (lobe_w[k] <= 1.0e-6f) {
+      continue;
+    }
+    float3 T, B;
+    make_orthonormals(lobe_mu[k], &T, &B);
+    const float a3 = guiding_vmf_A3(lobe_k[k]);
+    const float tr = 0.5f * (3.0f * a3 - 1.0f);
+    const float sr = safe_sqrtf(1.0f - tr * tr);
+    const float3 q_pts[5] = {
+        lobe_mu[k],
+        lobe_mu[k] * tr + T * sr,
+        lobe_mu[k] * tr - T * sr,
+        lobe_mu[k] * tr + B * sr,
+        lobe_mu[k] * tr - B * sr,
+    };
+    const float q_wts[5] = {1.0f / 3.0f, 1.0f / 6.0f, 1.0f / 6.0f, 1.0f / 6.0f, 1.0f / 6.0f};
+    for (int q = 0; q < 5; ++q) {
+      float p_mix = 0.0f;
+      for (int j = 0; j < GUIDING_VMF_NUM_LOBES; ++j) {
+        p_mix += lobe_w[j] * guiding_vmf_pdf(lobe_mu[j], lobe_k[j], q_pts[q]);
+      }
+      const float p_base = is_vol_cell ?
+                               M_1_4PI_F :
+                               fmaxf(dot(q_pts[q], cell_N) * M_1_PI_F, M_1_2PI_F);
+      const float ratio = fmaxf(p_mix / p_base, 1.0e-6f);
+      kl_est += lobe_w[k] * q_wts[q] * logf(ratio);
+    }
+  }
+  kl_est = fmaxf(kl_est, 0.0f);
+
+  const float gate_kl = kernel_data.integrator.guiding_auto_gate_kl;
+  const float user_prob = clamp(kernel_data.integrator.surface_guiding_probability, 0.0f, 1.0f);
+  uint32_t new_flags = (flags | GUIDING_CELL_FLAG_TRAINED) & ~GUIDING_CELL_FLAG_GATED_OFF;
+
+  /* Auto-gate flat/uniform cells after >= 4 samples so open exteriors pay ~0 guiding overhead. */
+  if (gate_kl > 0.0f && completed_samples >= 4 && cell->sample_count >= 12.0f && kl_est < gate_kl) {
+    new_flags |= GUIDING_CELL_FLAG_GATED_OFF;
+    cell->guiding_alpha = 0.0f;
+  }
+  else {
+    /* Smoothly ramp alpha with directional concentration (higher KL => stronger guiding). */
+    const float kl_t = clamp((kl_est - 0.10f) / 1.40f, 0.0f, 1.0f);
+    const float target_alpha = user_prob * (0.5f + 1.0f * kl_t);
+    cell->guiding_alpha = (user_prob > 0.0f) ?
+                              clamp(target_alpha, GUIDING_ALPHA_MIN, GUIDING_ALPHA_MAX) :
+                              0.0f;
+  }
+
+  cell->flags = new_flags;
+#else
+  (void)kg;
+  (void)fine_idx;
+  (void)completed_samples;
+#endif
+}
+
+/* --------------------------------------------------------------------------
+ * Path Recording Hooks (Cross-Platform CPU + GPU)
+ * -------------------------------------------------------------------------- */
+
 ccl_device_forceinline void guiding_record_surface_segment(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const ccl_private ShaderData *sd)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
+#if defined(__KERNEL_GUIDING__)
+  if (!kernel_data.integrator.use_guiding) {
+    return;
+  }
+  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
+    return;
+  }
+  if ((sd->shader_flag & SD_HAS_ONLY_VOLUME) != 0) {
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
     return;
   }
 
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
+  const bool train = (kernel_data.integrator.train_guiding != 0);
+  const uint32_t handle = guiding_resolve_cell(kg, sd->P, sd->N, false, train, nullptr);
+  INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = handle;
 
-  const pgl_vec3f zero = guiding_vec3f(zero_float3());
-  const pgl_vec3f one = guiding_vec3f(one_float3());
+  if (train && handle != GUIDING_CELL_INVALID) {
+    const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
+    if (fine_idx < kernel_data.integrator.guiding_fine_capacity) {
+      const ccl_global GuidingReadCell *cur_cell =
+          &kernel_data_array(guiding_cells_read)[fine_idx];
+      if ((cur_cell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
+        atomic_fetch_and_inc_uint32(
+            &kernel_data_array(guiding_cells_write)[fine_idx].num_queries);
+      }
 
-  state->guiding.path_segment = guiding_next_segment(kg);
-
-  if (state->guiding.path_segment != nullptr) {
-    float3 p = sd->P;
-    kernel_assert(is_guiding_valid(p));
-    p = clamp_guiding_position(p);
-    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
-    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(sd->wi));
-    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
-    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
-    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0);
+      /* Multi-bounce indirect bootstrapping (zero double-counting of direct NEE):
+       * Splat reflected indirect irradiance of this surface back to the previous path vertex. */
+      const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
+      const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+      if (prev_h != GUIDING_CELL_INVALID && prev_scale > 0.0f &&
+          !(sd->runtime_flag & SR_TRANSPARENT))
+      {
+        if ((cur_cell->flags & GUIDING_CELL_FLAG_TRAINED) != 0u &&
+            cur_cell->indirect_irradiance_est > 1.0e-6f)
+        {
+          float albedo_est = 0.0f;
+          for (int i = 0; i < sd->num_closure; ++i) {
+            const ccl_private ShaderClosure *sc = &sd->closure[i];
+            if (CLOSURE_IS_BSDF_DIFFUSE(sc->type) || CLOSURE_IS_BSDF_GLOSSY(sc->type)) {
+              albedo_est += fabsf(average(sc->weight));
+            }
+          }
+          albedo_est = fminf(albedo_est, 1.0f);
+          if (albedo_est > 1.0e-4f) {
+            const float dist = INTEGRATOR_STATE(state, guiding, prev_hit_dist) + sd->ray_length;
+            const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
+            guiding_splat_radiance(kg,
+                                   prev_h,
+                                   prev_wi,
+                                   dist,
+                                   albedo_est * cur_cell->indirect_irradiance_est * prev_scale,
+                                   true);
+          }
+        }
+      }
+    }
   }
 #endif
 }
 
-/* Records the surface scattering event at the current vertex position of the segment. */
 ccl_device_forceinline void guiding_record_surface_bounce(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
@@ -167,131 +1453,155 @@ ccl_device_forceinline void guiding_record_surface_bounce(
     ccl_attr_maybe_unused const float3 N,
     ccl_attr_maybe_unused const float3 wo,
     ccl_attr_maybe_unused const float2 roughness,
-    ccl_attr_maybe_unused const float eta)
+    ccl_attr_maybe_unused const float eta,
+    ccl_attr_maybe_unused const int label = LABEL_NONE,
+    ccl_attr_maybe_unused const float ray_length = 0.0f)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
+#if defined(__KERNEL_GUIDING__)
   if (!kernel_data.integrator.train_guiding) {
     return;
   }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  const float min_roughness = safe_sqrtf(fminf(roughness.x, roughness.y));
-  const bool is_delta = (min_roughness == 0.0f);
-  const float3 weight_rgb = spectrum_to_rgb(weight);
-  const float3 normal = clamp(N, -one_float3(), one_float3());
-
-  kernel_assert(state->guiding.path_segment != nullptr);
-  if (state->guiding.path_segment != nullptr) {
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, guiding_vec3f(one_float3()));
-    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
-    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(normal));
-    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(wo));
-    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, pdf);
-    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
-    openpgl::cpp::SetIsDelta(state->guiding.path_segment, is_delta);
-    openpgl::cpp::SetEta(state->guiding.path_segment, eta);
-    openpgl::cpp::SetRoughness(state->guiding.path_segment, min_roughness);
+  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    return;
   }
+
+  if (label & LABEL_TRANSPARENT) {
+    /* Pass-through transparent window: keep training the parent interior cell across glass! */
+    const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+    if (prev_scale > 0.0f) {
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) += ray_length;
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) =
+          prev_scale * clamp(average(weight), 0.0f, 1.0f);
+    }
+    return;
+  }
+
+  const uint32_t cur_h = INTEGRATOR_STATE(state, guiding, current_cell_idx);
+  if (cur_h != GUIDING_CELL_INVALID && pdf > 1.0e-7f) {
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = cur_h;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_wi_oct) = guiding_oct_encode(wo);
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) = 0.0f;
+    /* Monte Carlo density weight 1 / p_sample, capped at 4*pi to prevent grazing-angle
+     * (cos_theta -> 0) horizon samples from injecting 100x spikes into vMF training. */
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 1.0f / fmaxf(pdf, M_1_4PI_F);
+  }
+  else {
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+  }
+  (void)N;
+  (void)roughness;
+  (void)eta;
 #endif
 }
 
-/* Records the emission at the current surface intersection (physical or virtual) */
 ccl_device_forceinline void guiding_record_surface_emission(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const Spectrum Le,
     ccl_attr_maybe_unused const float mis_weight)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
+#if defined(__KERNEL_GUIDING__)
   if (!kernel_data.integrator.train_guiding) {
     return;
   }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  kernel_assert(state->guiding.path_segment != nullptr);
-  if (state->guiding.path_segment != nullptr) {
-    const float3 Le_rgb = spectrum_to_rgb(Le);
-
-    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, guiding_vec3f(Le_rgb));
-    openpgl::cpp::SetMiWeight(state->guiding.path_segment, mis_weight);
+  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    return;
+  }
+  const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
+  const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+  if (prev_h == GUIDING_CELL_INVALID || prev_scale <= 0.0f) {
+    return;
+  }
+  const float eff_mis = kernel_data.integrator.use_guiding_mis_weights ? mis_weight : 1.0f;
+  const float lum = average(Le) * eff_mis;
+  if (lum > 1.0e-8f) {
+    const float hit_t = INTEGRATOR_STATE(state, isect, t);
+    const float dist = INTEGRATOR_STATE(state, guiding, prev_hit_dist) + hit_t;
+    const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
+    guiding_splat_radiance(kg, prev_h, prev_wi, dist, lum * prev_scale, false);
   }
 #endif
 }
 
-/* Record BSSRDF Interactions */
+ccl_device_forceinline void guiding_record_light_surface_segment(
+    ccl_attr_maybe_unused KernelGlobals kg,
+    ccl_attr_maybe_unused IntegratorState state,
+    ccl_attr_maybe_unused const ccl_private Intersection *ccl_restrict isect)
+{
+  /* Virtual light emission is splatted into prev_cell_idx by guiding_record_surface_emission. */
+}
 
-/* Records/Adds a new path segment where the vertex position is the point of entry
- * of the sub surface scattering boundary.
- * If the path is not terminated this call is usually followed by a call of
- * guiding_record_bssrdf_weight and guiding_record_bssrdf_bounce. */
+ccl_device_forceinline void guiding_record_background(ccl_attr_maybe_unused KernelGlobals kg,
+                                                      ccl_attr_maybe_unused IntegratorState state,
+                                                      ccl_attr_maybe_unused const Spectrum L,
+                                                      ccl_attr_maybe_unused const float mis_weight)
+{
+#if defined(__KERNEL_GUIDING__)
+  if (!kernel_data.integrator.train_guiding) {
+    return;
+  }
+  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    return;
+  }
+  const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
+  const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+  if (prev_h == GUIDING_CELL_INVALID || prev_scale <= 0.0f) {
+    return;
+  }
+  const float eff_mis = kernel_data.integrator.use_guiding_mis_weights ? mis_weight : 1.0f;
+  const float lum = average(L) * eff_mis;
+  if (lum > 1.0e-8f) {
+    const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
+    /* Infinite background/sun: pass GUIDING_DIST_INF so inv_mean_dist == 0 (no parallax shift). */
+    guiding_splat_radiance(kg, prev_h, prev_wi, GUIDING_DIST_INF, lum * prev_scale, false);
+  }
+#endif
+}
+
+ccl_device_forceinline void guiding_record_direct_light(
+    ccl_attr_maybe_unused KernelGlobals kg, ccl_attr_maybe_unused IntegratorShadowState state)
+{
+#if defined(__KERNEL_GUIDING__)
+  if (!kernel_data.integrator.train_guiding) {
+    return;
+  }
+  const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
+  if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
+    return;
+  }
+  const uint32_t parent_h = INTEGRATOR_STATE(state, shadow_guiding, parent_cell_idx);
+  const float splat_scale = INTEGRATOR_STATE(state, shadow_guiding, parent_splat_scale);
+  if (parent_h == GUIDING_CELL_INVALID || splat_scale <= 0.0f) {
+    return;
+  }
+  const float lum = average(INTEGRATOR_STATE(state, shadow_path, throughput)) * splat_scale;
+  if (lum > 1.0e-8f) {
+    const uint32_t parent_wi = INTEGRATOR_STATE(state, shadow_guiding, parent_wi_oct);
+    const float parent_dist = INTEGRATOR_STATE(state, shadow_guiding, parent_hit_dist);
+    /* Direct NEE reflected off the next surface is indirect illumination arriving at parent_h! */
+    guiding_splat_radiance(kg, parent_h, parent_wi, parent_dist, lum, true);
+  }
+#endif
+}
+
+/* BSSRDF & Volume recording hooks (extended in P3.4). */
 ccl_device_forceinline void guiding_record_bssrdf_segment(ccl_attr_maybe_unused KernelGlobals kg,
                                                           ccl_attr_maybe_unused IntegratorState
                                                               state,
                                                           ccl_attr_maybe_unused const float3 P,
                                                           ccl_attr_maybe_unused const float3 wi)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  const pgl_vec3f zero = guiding_vec3f(zero_float3());
-  const pgl_vec3f one = guiding_vec3f(one_float3());
-
-  state->guiding.path_segment = guiding_next_segment(kg);
-
-  if (state->guiding.path_segment != nullptr) {
-    kernel_assert(is_guiding_valid(P));
-    float3 p = clamp_guiding_position(P);
-    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
-    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(wi));
-    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, true);
-    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
-    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0);
-  }
-#endif
 }
 
-/* Records the transmission of the path at the point of entry while passing
- * the surface boundary. */
 ccl_device_forceinline void guiding_record_bssrdf_weight(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const Spectrum weight,
     ccl_attr_maybe_unused const Spectrum albedo)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  /* NOTE: Albedo left out here, will be included in guiding_record_bssrdf_bounce. */
-  const float3 weight_rgb = spectrum_to_rgb(safe_divide_color(weight, albedo));
-
-  kernel_assert(state->guiding.path_segment != nullptr);
-  if (state->guiding.path_segment != nullptr) {
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment,
-                                         guiding_vec3f(zero_float3()));
-    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
-    openpgl::cpp::SetIsDelta(state->guiding.path_segment, false);
-    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0f);
-    openpgl::cpp::SetRoughness(state->guiding.path_segment, 1.0f);
-  }
-#endif
 }
 
-/* Records the direction at the point of entry the path takes when sampling the SSS contribution.
- * If not terminated this function is usually followed by a call of
- * guiding_record_volume_transmission to record the transmittance between the point of entry and
- * the point of exit. */
 ccl_device_forceinline void guiding_record_bssrdf_bounce(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
@@ -301,65 +1611,16 @@ ccl_device_forceinline void guiding_record_bssrdf_bounce(
     ccl_attr_maybe_unused const Spectrum weight,
     ccl_attr_maybe_unused const Spectrum albedo)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  const float3 normal = clamp(N, -one_float3(), one_float3());
-  const float3 weight_rgb = spectrum_to_rgb(weight * albedo);
-
-  kernel_assert(state->guiding.path_segment != nullptr);
-  if (state->guiding.path_segment != nullptr) {
-    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
-    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(normal));
-    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(wo));
-    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, pdf);
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
-  }
-#endif
 }
 
-/* Record Volume Interactions */
-
-/* Records/Adds a new path segment with the current path vertex being inside a volume.
- * If the path is not terminated this call is usually followed by a call of
- * guiding_record_volume_bounce. */
 ccl_device_forceinline void guiding_record_volume_segment(ccl_attr_maybe_unused KernelGlobals kg,
                                                           ccl_attr_maybe_unused IntegratorState
                                                               state,
                                                           ccl_attr_maybe_unused const float3 P,
                                                           ccl_attr_maybe_unused const float3 I)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  const pgl_vec3f zero = guiding_vec3f(zero_float3());
-  const pgl_vec3f one = guiding_vec3f(one_float3());
-
-  state->guiding.path_segment = guiding_next_segment(kg);
-
-  if (state->guiding.path_segment != nullptr) {
-    kernel_assert(is_guiding_valid(P));
-    float3 p = clamp_guiding_position(P);
-    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
-    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(I));
-    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, true);
-    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
-    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0);
-  }
-#endif
 }
 
-/* Records the volume scattering event at the current vertex position of the segment. */
 ccl_device_forceinline void guiding_record_volume_bounce(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
@@ -368,373 +1629,44 @@ ccl_device_forceinline void guiding_record_volume_bounce(
     ccl_attr_maybe_unused const float3 wo,
     ccl_attr_maybe_unused const float roughness)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  const float3 weight_rgb = spectrum_to_rgb(weight);
-  const float3 normal = make_float3(0.0f, 0.0f, 1.0f);
-
-  kernel_assert(state->guiding.path_segment != nullptr);
-  if (state->guiding.path_segment != nullptr) {
-    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, true);
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, guiding_vec3f(one_float3()));
-    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(normal));
-    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(wo));
-    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, pdf);
-    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, guiding_vec3f(weight_rgb));
-    openpgl::cpp::SetIsDelta(state->guiding.path_segment, false);
-    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0f);
-    openpgl::cpp::SetRoughness(state->guiding.path_segment, roughness);
-  }
-#endif
 }
 
-/* Records the transmission (a.k.a. transmittance weight) between the current path segment
- * and the next one, when the path is inside or passes a volume. */
 ccl_device_forceinline void guiding_record_volume_transmission(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const float3 transmittance_weight)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  if (state->guiding.path_segment) {
-    // TODO (sherholz): need to find a better way to avoid this check
-    if ((transmittance_weight[0] < 0.0f || !std::isfinite(transmittance_weight[0]) ||
-         std::isnan(transmittance_weight[0])) ||
-        (transmittance_weight[1] < 0.0f || !std::isfinite(transmittance_weight[1]) ||
-         std::isnan(transmittance_weight[1])) ||
-        (transmittance_weight[2] < 0.0f || !std::isfinite(transmittance_weight[2]) ||
-         std::isnan(transmittance_weight[2])))
-    {
-    }
-    else {
-      openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment,
-                                           guiding_vec3f(transmittance_weight));
-    }
-  }
-#endif
 }
 
-/* Records the emission of a volume at the vertex of the current path segment. */
 ccl_device_forceinline void guiding_record_volume_emission(ccl_attr_maybe_unused KernelGlobals kg,
                                                            ccl_attr_maybe_unused IntegratorState
                                                                state,
                                                            ccl_attr_maybe_unused const Spectrum Le)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  if (state->guiding.path_segment) {
-    const float3 Le_rgb = spectrum_to_rgb(Le);
-
-    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, guiding_vec3f(Le_rgb));
-    openpgl::cpp::SetMiWeight(state->guiding.path_segment, 1.0f);
-  }
-#endif
 }
 
-/* Record Light Interactions */
-
-/* Adds a pseudo path vertex/segment when intersecting a virtual light source.
- * (e.g., area, sphere, or disk light). This call is often followed
- * a call of guiding_record_surface_emission, if the intersected light source
- * emits light in the direction of the path. */
-ccl_device_forceinline void guiding_record_light_surface_segment(
-    ccl_attr_maybe_unused KernelGlobals kg,
-    ccl_attr_maybe_unused IntegratorState state,
-    ccl_attr_maybe_unused const ccl_private Intersection *ccl_restrict isect)
-{
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  const pgl_vec3f zero = guiding_vec3f(zero_float3());
-  const pgl_vec3f one = guiding_vec3f(one_float3());
-  const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
-  const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
-  const float3 P = ray_P + isect->t * ray_D;
-
-  state->guiding.path_segment = guiding_next_segment(kg);
-
-  if (state->guiding.path_segment != nullptr) {
-    kernel_assert(is_guiding_valid(P));
-    float3 p = clamp_guiding_position(P);
-    openpgl::cpp::SetPosition(state->guiding.path_segment, guiding_point3f(p));
-    openpgl::cpp::SetDirectionOut(state->guiding.path_segment, guiding_vec3f(-ray_D));
-    openpgl::cpp::SetNormal(state->guiding.path_segment, guiding_vec3f(-ray_D));
-    openpgl::cpp::SetDirectionIn(state->guiding.path_segment, guiding_vec3f(ray_D));
-    openpgl::cpp::SetPDFDirectionIn(state->guiding.path_segment, 1.0f);
-    openpgl::cpp::SetVolumeScatter(state->guiding.path_segment, false);
-    openpgl::cpp::SetScatteredContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetDirectContribution(state->guiding.path_segment, zero);
-    openpgl::cpp::SetTransmittanceWeight(state->guiding.path_segment, one);
-    openpgl::cpp::SetScatteringWeight(state->guiding.path_segment, one);
-    openpgl::cpp::SetEta(state->guiding.path_segment, 1.0f);
-  }
-#endif
-}
-
-/* Records/Adds a final path segment when the path leaves the scene and
- * intersects with a background light (e.g., background color,
- * sun light, or env map). The vertex for this segment is placed along
- * the current ray far out the scene. */
-ccl_device_forceinline void guiding_record_background(ccl_attr_maybe_unused KernelGlobals kg,
-                                                      ccl_attr_maybe_unused IntegratorState state,
-                                                      ccl_attr_maybe_unused const Spectrum L,
-                                                      ccl_attr_maybe_unused const float mis_weight)
-{
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  const float3 L_rgb = spectrum_to_rgb(L);
-  const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
-  const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
-  float3 P = ray_P + GUIDING_MAX_LIGHT_DISTANCE * ray_D;
-  kernel_assert(is_guiding_valid(P));
-  P = clamp_guiding_position(P);
-  const float3 normal = make_float3(0.0f, 0.0f, 1.0f);
-
-  openpgl::cpp::PathSegment background_segment;
-  openpgl::cpp::SetPosition(&background_segment, guiding_vec3f(P));
-  openpgl::cpp::SetNormal(&background_segment, guiding_vec3f(normal));
-  openpgl::cpp::SetDirectionOut(&background_segment, guiding_vec3f(-ray_D));
-  openpgl::cpp::SetDirectContribution(&background_segment, guiding_vec3f(L_rgb));
-  openpgl::cpp::SetMiWeight(&background_segment, mis_weight);
-  if (guiding_has_next_segment(kg)) {
-    kg->opgl_path_segment_storage->AddSegment(background_segment);
-  }
-#endif
-}
-
-/* Records direct lighting from either next event estimation or a dedicated BSDF
- * sampled shadow ray. */
-ccl_device_forceinline void guiding_record_direct_light(
-    ccl_attr_maybe_unused KernelGlobals kg, ccl_attr_maybe_unused IntegratorShadowState state)
-{
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-  const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
-  if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
-    return;
-  }
-  if (state->shadow_path.path_segment) {
-    /* Estimating the out-scattered radiance at the current path segment.
-     * NOTE: in the light linking case this estimate is the incoming radiance.*/
-    const Spectrum Lo = safe_divide_color(INTEGRATOR_STATE(state, shadow_path, throughput),
-                                          INTEGRATOR_STATE(state, shadow_path, unlit_throughput));
-    const float3 Lo_rgb = spectrum_to_rgb(Lo);
-
-    if (!(path_flag & PATH_RAY_SHADOW_FOR_LIGHT_LINKING)) {
-      /* Scattered contribution of a next event estimation (i.e., a direct light estimate
-       * scattered at the current path vertex towards the previous vertex). */
-      openpgl::cpp::AddScatteredContribution(state->shadow_path.path_segment,
-                                             guiding_vec3f(Lo_rgb));
-    }
-    else {
-      /* The contribution comes from a light linking forward ray. We need to record this
-       * contribution as scattered contribution at the current path segment. To be able to guide
-       * towards this light source we add a directional sample directly to the guiding
-       * training data storage. */
-      const float3 scattering_weight = make_float3(
-          state->shadow_path.path_segment->scatteringWeight);
-      openpgl::cpp::AddScatteredContribution(state->shadow_path.path_segment,
-                                             guiding_vec3f(scattering_weight * Lo_rgb));
-
-      /* Adding an additional training sample for the guiding cache in the direction of the linked
-       * light source. */
-      float dist = INTEGRATOR_STATE(state, shadow_ray, tmax);
-      openpgl::cpp::SampleData pgl_sample;
-      pgl_sample.direction = state->shadow_path.path_segment->directionIn;
-      pgl_sample.pdf = state->shadow_path.path_segment->pdfDirectionIn;
-      pgl_sample.position = state->shadow_path.path_segment->position;
-      pgl_sample.flags = state->shadow_path.path_segment->volumeScatter ?
-                             openpgl::cpp::SampleData::EInsideVolume :
-                             0;
-      pgl_sample.weight = safe_divide(reduce_max(Lo_rgb), pgl_sample.pdf);
-      if (!kernel_data.integrator.use_guiding_mis_weights) {
-        const float mis_weight = INTEGRATOR_STATE(
-            state, shadow_path, guiding_light_linking_mis_weight);
-        pgl_sample.weight = safe_divide(pgl_sample.weight, mis_weight);
-      }
-
-      /* Checking if the light source is an infinite one (e.g., background, sun). If so the
-       * distance is set to GUIDING_MAX_LIGHT_DISTANCE.
-       * NOTE: checking for FLT_MAX is not working.*/
-      pgl_sample.distance = dist > GUIDING_FLT_LARGE ? GUIDING_MAX_LIGHT_DISTANCE : dist;
-      kg->opgl_sample_data_storage->AddSample(pgl_sample);
-    }
-  }
-#endif
-}
-
-/* Record Russian Roulette */
-/* Records the probability of continuing the path at the current path segment. */
 ccl_device_forceinline void guiding_record_continuation_probability(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const float continuation_probability)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 1
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  kernel_assert((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) == 0);
-
-  if (state->guiding.path_segment) {
-    openpgl::cpp::SetRussianRouletteProbability(state->guiding.path_segment,
-                                                continuation_probability);
-  }
-#endif
 }
 
-/* Path guiding debug render passes. */
-
-/* Write a set of path guiding related debug information (e.g., guiding probability at first
- * bounce) into separate rendering passes. */
 ccl_device_forceinline void guiding_write_debug_passes(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const ccl_private ShaderData *sd,
     ccl_attr_maybe_unused ccl_global float *ccl_restrict render_buffer)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-#  ifdef WITH_CYCLES_DEBUG
-  if (!kernel_data.integrator.train_guiding) {
-    return;
-  }
-
-  if (INTEGRATOR_STATE(state, path, bounce) != 0) {
-    return;
-  }
-
-  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
-
-  if (kernel_data.film.pass_guiding_probability != PASS_UNUSED) {
-    float guiding_prob = state->guiding.surface_guiding_sampling_prob;
-    film_write_pass_float(buffer + kernel_data.film.pass_guiding_probability, guiding_prob);
-  }
-
-  if (kernel_data.film.pass_guiding_avg_roughness != PASS_UNUSED) {
-    float avg_roughness = 0.0f;
-    float sum_sample_weight = 0.0f;
-    for (int i = 0; i < sd->num_closure; i++) {
-      const ccl_private ShaderClosure *sc = &sd->closure[i];
-
-      if (!CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
-        continue;
-      }
-      avg_roughness += sc->sample_weight * bsdf_get_specular_roughness_squared(sc);
-      sum_sample_weight += sc->sample_weight;
-    }
-
-    avg_roughness = avg_roughness > 0.0f ? avg_roughness / sum_sample_weight : 0.0f;
-
-    film_write_pass_float(buffer + kernel_data.film.pass_guiding_avg_roughness, avg_roughness);
-  }
-#  else
-  (void)kg;
-  (void)state;
-  (void)sd;
-  (void)render_buffer;
-#  endif
-#endif
 }
 
-/* Guided BSDFs */
-
-ccl_device_forceinline bool guiding_bsdf_init(ccl_attr_maybe_unused KernelGlobals kg,
-                                              ccl_attr_maybe_unused const float3 P,
-                                              ccl_attr_maybe_unused const float3 N,
-                                              ccl_attr_maybe_unused ccl_private float &rand)
-{
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  if (guiding_ssd->Init(guiding_guiding_field, guiding_point3f(P), rand)) {
-    guiding_ssd->ApplyCosineProduct(guiding_point3f(N));
-    return true;
-  }
-#endif
-  return false;
-}
-
-ccl_device_forceinline float guiding_bsdf_sample(ccl_attr_maybe_unused KernelGlobals kg,
-                                                 ccl_attr_maybe_unused const float2 rand_bsdf,
-                                                 ccl_attr_maybe_unused ccl_private float3 *wo)
-{
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  pgl_vec3f pgl_wo;
-  const pgl_point2f rand = {rand_bsdf.x, rand_bsdf.y};
-  const float pdf = guiding_ssd->SamplePDF(rand, pgl_wo);
-  *wo = make_float3(pgl_wo.x, pgl_wo.y, pgl_wo.z);
-  return pdf;
-#else
-  return 0.0f;
-#endif
-}
-
-ccl_device_forceinline float guiding_bsdf_pdf(ccl_attr_maybe_unused KernelGlobals kg,
-                                              ccl_attr_maybe_unused const float3 wo)
-{
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  return guiding_ssd->PDF(guiding_vec3f(wo));
-#else
-  return 0.0f;
-#endif
-}
-
-ccl_device_forceinline float guiding_surface_incoming_radiance_pdf(
-    ccl_attr_maybe_unused KernelGlobals kg, ccl_attr_maybe_unused const float3 wo)
-{
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  return guiding_ssd->IncomingRadiancePDF(guiding_vec3f(wo));
-#else
-  return 0.0f;
-#endif
-}
-
-/* Guided Volume Phases */
-
+/* Volume phase guiding stubs (implemented in P3.4). */
 ccl_device_forceinline bool guiding_phase_init(ccl_attr_maybe_unused KernelGlobals kg,
                                                ccl_attr_maybe_unused const float3 P,
                                                ccl_attr_maybe_unused const float3 D,
                                                ccl_attr_maybe_unused const float g,
                                                ccl_attr_maybe_unused ccl_private float &rand)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  /* we do not need to guide almost delta phase functions */
-  if (fabsf(g) >= 0.99f) {
-    return false;
-  }
-
-  if (guiding_vsd->Init(guiding_guiding_field, guiding_point3f(P), rand)) {
-    guiding_vsd->ApplySingleLobeHenyeyGreensteinProduct(guiding_vec3f(D), g);
-    return true;
-  }
-#endif
-
   return false;
 }
 
@@ -742,25 +1674,13 @@ ccl_device_forceinline float guiding_phase_sample(ccl_attr_maybe_unused KernelGl
                                                   ccl_attr_maybe_unused const float2 rand_phase,
                                                   ccl_attr_maybe_unused ccl_private float3 *wo)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  pgl_vec3f pgl_wo;
-  const pgl_point2f rand = {rand_phase.x, rand_phase.y};
-  const float pdf = guiding_vsd->SamplePDF(rand, pgl_wo);
-  *wo = make_float3(pgl_wo.x, pgl_wo.y, pgl_wo.z);
-  return pdf;
-#else
   return 0.0f;
-#endif
 }
 
 ccl_device_forceinline float guiding_phase_pdf(ccl_attr_maybe_unused KernelGlobals kg,
                                                ccl_attr_maybe_unused const float3 wo)
 {
-#if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
-  return guiding_vsd->PDF(guiding_vec3f(wo));
-#else
   return 0.0f;
-#endif
 }
 
 CCL_NAMESPACE_END

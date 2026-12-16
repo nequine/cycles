@@ -1529,3 +1529,31 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   }
 }
 ccl_gpu_kernel_postfix
+
+/* --------------------------------------------------------------------
+ * Cross-platform spatial-hash path guiding M-step kernels.
+ */
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_guiding_update_coarse,
+                             const int num_coarse_cells,
+                             const float split_thresh)
+{
+  const int idx = ccl_gpu_global_id_x();
+  if (idx < num_coarse_cells) {
+    ccl_gpu_kernel_call(integrator_guiding_update_coarse(nullptr, idx, split_thresh));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_guiding_update_em,
+                             const int num_fine_cells,
+                             const int completed_samples)
+{
+  const int idx = ccl_gpu_global_id_x();
+  if (idx < num_fine_cells) {
+    ccl_gpu_kernel_call(integrator_guiding_update_em(nullptr, idx, completed_samples));
+  }
+}
+ccl_gpu_kernel_postfix

@@ -148,42 +148,36 @@ KERNEL_STRUCT_END_ARRAY(volume_stack,
 /************************************ Path Guiding *****************************/
 KERNEL_STRUCT_BEGIN(guiding)
 #if defined(__PATH_GUIDING__)
-/* Current path segment of the random walk/path. */
+/* Current path segment of the random walk/path (legacy CPU OpenPGL). */
 KERNEL_STRUCT_MEMBER(guiding,
                      openpgl::cpp::PathSegment *,
                      path_segment,
                      KERNEL_FEATURE_PATH_GUIDING)
-#else
-/* Current path segment of the random walk/path. */
-KERNEL_STRUCT_MEMBER(guiding, uint64_t, path_segment, KERNEL_FEATURE_PATH_GUIDING)
 #endif
-/* If surface guiding is enabled */
+/* Cross-platform spatial-hash guiding state (20B + 6B, 0B when guiding is off). */
+KERNEL_STRUCT_MEMBER(guiding, uint32_t, current_cell_idx, KERNEL_FEATURE_PATH_GUIDING)
+KERNEL_STRUCT_MEMBER(guiding, uint32_t, prev_cell_idx, KERNEL_FEATURE_PATH_GUIDING)
+KERNEL_STRUCT_MEMBER(guiding, uint32_t, prev_wi_oct, KERNEL_FEATURE_PATH_GUIDING)
+KERNEL_STRUCT_MEMBER(guiding, float, prev_hit_dist, KERNEL_FEATURE_PATH_GUIDING)
+KERNEL_STRUCT_MEMBER(guiding, float, prev_trans_over_pdf, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, bool, use_surface_guiding, KERNEL_FEATURE_PATH_GUIDING)
-/* Random number used for additional guiding decisions (e.g., cache query, selection to use guiding
- * or BSDF sampling) */
 KERNEL_STRUCT_MEMBER(guiding,
                      FloatCompressedOnGPU,
                      sample_surface_guiding_rand,
                      KERNEL_FEATURE_PATH_GUIDING)
-/* The probability to use surface guiding (i.e., diffuse sampling prob * guiding prob). */
 KERNEL_STRUCT_MEMBER(guiding,
                      FloatCompressedOnGPU,
                      surface_guiding_sampling_prob,
                      KERNEL_FEATURE_PATH_GUIDING)
-/* Probability of sampling a BSSRDF closure instead of a BSDF closure. */
 KERNEL_STRUCT_MEMBER(guiding,
                      FloatCompressedOnGPU,
                      bssrdf_sampling_prob,
                      KERNEL_FEATURE_PATH_GUIDING)
-/* If volume guiding is enabled */
 KERNEL_STRUCT_MEMBER(guiding, bool, use_volume_guiding, KERNEL_FEATURE_PATH_GUIDING)
-/* Random number used for additional guiding decisions (e.g., cache query, selection to use guiding
- * or BSDF sampling) */
 KERNEL_STRUCT_MEMBER(guiding,
                      FloatCompressedOnGPU,
                      sample_volume_guiding_rand,
                      KERNEL_FEATURE_PATH_GUIDING)
-/* The probability to use surface guiding (i.e., diffuse sampling prob * guiding prob). */
 KERNEL_STRUCT_MEMBER(guiding,
                      FloatCompressedOnGPU,
                      volume_guiding_sampling_prob,

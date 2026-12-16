@@ -32,6 +32,9 @@ CPUKernels::CPUKernels()
       /* Volume Scattering Probability Guiding. */
       REGISTER_KERNEL(volume_guiding_filter_x),
       REGISTER_KERNEL(volume_guiding_filter_y),
+      /* Cross-platform spatial-hash path guiding M-step kernels. */
+      REGISTER_KERNEL(integrator_guiding_update_coarse),
+      REGISTER_KERNEL(integrator_guiding_update_em),
       /* Cryptomatte. */
       REGISTER_KERNEL(cryptomatte_postprocess),
       /* Film Convert. */

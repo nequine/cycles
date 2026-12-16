@@ -78,6 +78,7 @@ void device_metal_info(vector<DeviceInfo> &devices)
 
     info.has_nanovdb = true;
     info.has_mnee_ = true;
+    info.has_guiding = true;
     info.use_hardware_raytracing = false;
 
     /* MetalRT now uses features exposed in Xcode versions corresponding to macOS 14+, so don't

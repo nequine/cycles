@@ -87,6 +87,18 @@ class CPUKernels {
       volume_guiding_filter_x;
   FilterYFunction volume_guiding_filter_y;
 
+  /* Cross-platform spatial-hash path guiding M-step kernels. */
+  CPUKernelFunction<void (*)(const ThreadKernelGlobalsCPU *kg,
+                             const int start_idx,
+                             const int end_idx,
+                             const float split_thresh)>
+      integrator_guiding_update_coarse;
+  CPUKernelFunction<void (*)(const ThreadKernelGlobalsCPU *kg,
+                             const int start_idx,
+                             const int end_idx,
+                             const int completed_samples)>
+      integrator_guiding_update_em;
+
   /* Cryptomatte. */
 
   using CryptomattePostprocessFunction = CPUKernelFunction<void (*)(

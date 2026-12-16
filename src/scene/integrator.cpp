@@ -106,7 +106,7 @@ NODE_DEFINE(Integrator)
   SOCKET_FLOAT(surface_guiding_probability, "Surface Guiding Probability", 0.5f);
   SOCKET_BOOLEAN(use_volume_guiding, "Volume Guiding", true);
   SOCKET_FLOAT(volume_guiding_probability, "Volume Guiding Probability", 0.5f);
-  SOCKET_INT(guiding_training_samples, "Training Samples", 128);
+  SOCKET_INT(guiding_training_samples, "Training Samples", 64);
   SOCKET_BOOLEAN(use_guiding_direct_light, "Guide Direct Light", true);
   SOCKET_BOOLEAN(use_guiding_mis_weights, "Use MIS Weights", true);
   SOCKET_ENUM(guiding_distribution_type,
@@ -118,6 +118,7 @@ NODE_DEFINE(Integrator)
               guiding_directional_sampling_type_enum,
               GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS);
   SOCKET_FLOAT(guiding_roughness_threshold, "Guiding Roughness Threshold", 0.05f);
+  SOCKET_FLOAT(guiding_auto_gate_kl, "Guiding Auto-Gate KL Threshold", 0.15f);
 
   SOCKET_BOOLEAN(caustics_reflective, "Reflective Caustics", true);
   SOCKET_BOOLEAN(caustics_refractive, "Refractive Caustics", true);
@@ -328,7 +329,139 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->guiding_distribution_type = guiding_params.type;
   kintegrator->guiding_directional_sampling_type = guiding_params.sampling_type;
   kintegrator->guiding_roughness_threshold = guiding_params.roughness_threshold;
+  kintegrator->guiding_auto_gate_kl = max(0.0f, guiding_auto_gate_kl);
+  kintegrator->guiding_training_samples = guiding_params.training_samples;
   kintegrator->use_perceptual_adaptive_sampling = use_perceptual_adaptive_sampling;
+
+  /* Cross-platform 2-tier spatial-hash vMF guiding buffers & orbit-stable grid calibration. */
+  if (kintegrator->use_guiding) {
+    const uint32_t coarse_cap = 1u << 16u; /* 65,536 coarse cells (2MB + 4MB) */
+    const uint32_t fine_cap = 1u << 18u;   /* 262,144 fine cells (32MB + 40MB) */
+
+    /* Compute frustum-clamped finite scene bounds ignoring giant sky/ground planes. */
+    const Transform cam_tfm = scene->camera->get_matrix();
+    const float3 cam_pos = make_float3(cam_tfm.x.w, cam_tfm.y.w, cam_tfm.z.w);
+
+    BoundBox geom_bbox = BoundBox::empty;
+    float nearest_obj_dist = FLT_MAX;
+    for (Object *ob : scene->objects) {
+      if (!ob || !ob->get_geometry() || !ob->bounds.valid()) {
+        continue;
+      }
+      const float3 ext = ob->bounds.size();
+      const float max_ext = max(ext.x, max(ext.y, ext.z));
+      /* Ignore extreme > 500m backdrops when estimating local working scale. */
+      if (max_ext < 500.0f) {
+        geom_bbox.grow(ob->bounds);
+      }
+      const float d = len(ob->bounds.center() - cam_pos);
+      if (d > 1.0e-3f && d < nearest_obj_dist) {
+        nearest_obj_dist = d;
+      }
+    }
+    if (!geom_bbox.valid()) {
+      for (Object *ob : scene->objects) {
+        if (ob && ob->bounds.valid()) {
+          geom_bbox.grow(ob->bounds);
+        }
+      }
+    }
+
+    float ref_dist = (nearest_obj_dist < 1.0e5f) ? nearest_obj_dist : 5.0f;
+    if (geom_bbox.valid()) {
+      const float diag = len(geom_bbox.size());
+      if (diag > 1.0e-3f) {
+        ref_dist = clamp(ref_dist, diag * 0.1f, diag * 2.0f);
+      }
+    }
+    ref_dist = max(ref_dist, 0.25f);
+
+    /* Intersect geometry bounds with 16 * ref_dist camera-reach box. */
+    const float reach = 16.0f * ref_dist;
+    BoundBox reach_box(cam_pos - make_float3(reach, reach, reach),
+                       cam_pos + make_float3(reach, reach, reach));
+    BoundBox active_box = geom_bbox.valid() ? geom_bbox : reach_box;
+    active_box.min = max(active_box.min, reach_box.min);
+    active_box.max = min(active_box.max, reach_box.max);
+    if (!active_box.valid()) {
+      active_box = reach_box;
+    }
+
+    const float active_extent = max(len(active_box.size()), 0.5f);
+    const int full_w = max(scene->camera->get_full_width(), 64);
+    const float fov = clamp(scene->camera->get_fov(), 0.1f, 2.5f);
+    const float px_tan = (2.0f * tanf(0.5f * fov)) / (float)full_w;
+    /* Target ~24 pixels per fine cell at reference distance (48 px coarse cell before split). */
+    const float lod_tan = clamp(24.0f * px_tan, 0.005f, 0.25f);
+    const float raw_cell = clamp(active_extent / 48.0f, 0.02f, 4.0f);
+    /* Snap base cell size to nearest power of two for stable spatial hashing. */
+    const float base_cell = ldexpf(1.0f, (int)roundf(log2f(raw_cell)));
+
+    bool reanchor = !guiding_grid_anchored_;
+    if (guiding_grid_anchored_) {
+      const float scale_ratio = base_cell / max(guiding_base_cell_anchor_, 1.0e-5f);
+      if (scale_ratio > 4.0f || scale_ratio < 0.25f) {
+        reanchor = true;
+      }
+    }
+    if (reanchor) {
+      guiding_grid_min_anchor_ = active_box.min - make_float3(base_cell * 4.0f);
+      guiding_base_cell_anchor_ = base_cell;
+      guiding_grid_anchored_ = true;
+    }
+
+    kintegrator->guiding_grid_min_cell = make_float4(guiding_grid_min_anchor_.x,
+                                                     guiding_grid_min_anchor_.y,
+                                                     guiding_grid_min_anchor_.z,
+                                                     guiding_base_cell_anchor_);
+    kintegrator->guiding_cam_pos_tan = make_float4(cam_pos.x, cam_pos.y, cam_pos.z, lod_tan);
+    kintegrator->guiding_coarse_capacity = coarse_cap;
+    kintegrator->guiding_fine_capacity = fine_cap;
+
+    const bool need_alloc = (dscene->guiding_coarse_read.size() != coarse_cap) ||
+                            (dscene->guiding_cells_read.size() != fine_cap) ||
+                            (dscene->guiding_coarse_read.device_pointer == 0);
+    if (need_alloc) {
+      memset(dscene->guiding_coarse_read.alloc(coarse_cap),
+             0,
+             (size_t)coarse_cap * sizeof(GuidingCoarseCell));
+      memset(dscene->guiding_coarse_write.alloc(coarse_cap),
+             0,
+             (size_t)coarse_cap * sizeof(GuidingCoarseStats));
+      memset(dscene->guiding_cells_read.alloc(fine_cap),
+             0,
+             (size_t)fine_cap * sizeof(GuidingReadCell));
+      memset(dscene->guiding_cells_write.alloc(fine_cap),
+             0,
+             (size_t)fine_cap * sizeof(GuidingWriteStats));
+      /* copy_to_device() binds MEM_GLOBAL pointers into KernelGlobals/KernelParams on all backends. */
+      dscene->guiding_coarse_read.copy_to_device();
+      dscene->guiding_coarse_write.copy_to_device();
+      dscene->guiding_cells_read.copy_to_device();
+      dscene->guiding_cells_write.copy_to_device();
+      dscene->guiding_coarse_read.clear_modified();
+      dscene->guiding_coarse_write.clear_modified();
+      dscene->guiding_cells_read.clear_modified();
+      dscene->guiding_cells_write.clear_modified();
+    }
+    else if (reanchor) {
+      dscene->guiding_coarse_read.zero_to_device();
+      dscene->guiding_coarse_write.zero_to_device();
+      dscene->guiding_cells_read.zero_to_device();
+      dscene->guiding_cells_write.zero_to_device();
+    }
+  }
+  else {
+    kintegrator->guiding_grid_min_cell = zero_float4();
+    kintegrator->guiding_cam_pos_tan = zero_float4();
+    kintegrator->guiding_coarse_capacity = 0u;
+    kintegrator->guiding_fine_capacity = 0u;
+    guiding_grid_anchored_ = false;
+    dscene->guiding_coarse_read.free();
+    dscene->guiding_coarse_write.free();
+    dscene->guiding_cells_read.free();
+    dscene->guiding_cells_write.free();
+  }
 
   kintegrator->sample_clamp_direct = (sample_clamp_direct == 0.0f) ? FLT_MAX :
                                                                      sample_clamp_direct * 3.0f;
@@ -433,6 +566,10 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
 void Integrator::device_free(Device * /*unused*/, DeviceScene *dscene, bool force_free)
 {
   dscene->sample_pattern_lut.free_if_need_realloc(force_free);
+  dscene->guiding_coarse_read.free_if_need_realloc(force_free);
+  dscene->guiding_coarse_write.free_if_need_realloc(force_free);
+  dscene->guiding_cells_read.free_if_need_realloc(force_free);
+  dscene->guiding_cells_write.free_if_need_realloc(force_free);
 }
 
 bool Integrator::is_modified() const

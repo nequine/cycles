@@ -150,6 +150,8 @@ CCL_NAMESPACE_BEGIN
 #define __VISIBILITY_FLAG__
 #define __SVM__
 #define __SPECTRAL__
+/* Cross-platform 2-tier spatial-hash vMF path guiding (CPU + GPU). */
+#define __KERNEL_GUIDING__
 
 /* Device specific features */
 
@@ -202,6 +204,7 @@ CCL_NAMESPACE_BEGIN
 #  endif
 #  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_PATH_GUIDING)
 #    undef __PATH_GUIDING__
+#    undef __KERNEL_GUIDING__
 #  endif
 #  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_NODE_PRINCIPLED_HAIR)
 #    undef __PRINCIPLED_HAIR__

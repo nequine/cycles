@@ -15,6 +15,18 @@
 
 #  define atomic_fetch_and_inc_uint32(p) atomic_fetch_and_add_uint32((p), 1)
 #  define atomic_fetch_and_dec_uint32(p) atomic_fetch_and_add_uint32((p), -1)
+#  define atomic_compare_and_swap_uint32(p, old_val, new_val) \
+    atomic_cas_uint32((p), (old_val), (new_val))
+
+static inline void atomic_thread_fence_release()
+{
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+static inline void atomic_thread_fence_acquire()
+{
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
 
 static inline void atomic_max_nonneg_float(float *p, const float val)
 {
@@ -72,6 +84,12 @@ static inline void atomic_min_nonneg_float(float *p, const float val)
 #    define atomic_fetch_and_inc_uint32(p) atomic_fetch_and_add_uint32((p), 1)
 #    define atomic_fetch_and_dec_uint32(p) atomic_fetch_and_sub_uint32((p), 1)
 #    define atomic_fetch_and_or_uint32(p, x) atomicOr((unsigned int *)(p), (unsigned int)(x))
+#    define atomic_compare_and_swap_uint32(p, old_val, new_val) \
+      atomicCAS((unsigned int *)(p), (unsigned int)(old_val), (unsigned int)(new_val))
+#    define atomic_load_uint32(p) (*(volatile unsigned int *)(p))
+#    define atomic_store_uint32(p, val) (*(volatile unsigned int *)(p) = (unsigned int)(val))
+#    define atomic_thread_fence_release() __threadfence()
+#    define atomic_thread_fence_acquire() __threadfence()
 
 ccl_device_inline float atomic_compare_and_swap_float(volatile float *dest,
                                                       const float old_val,
@@ -167,6 +185,37 @@ template<class T> ccl_device_inline uint32_t atomic_fetch_and_or_uint32(device T
 {
   return atomic_fetch_or_explicit((device metal::atomic_uint *)p, x, metal::memory_order_relaxed);
 }
+
+ccl_device_inline uint32_t atomic_compare_and_swap_uint32(device uint32_t *p,
+                                                          const uint32_t old_val,
+                                                          const uint32_t new_val)
+{
+  uint32_t prev = old_val;
+  while (!atomic_compare_exchange_weak_explicit((device metal::atomic_uint *)p,
+                                                &prev,
+                                                new_val,
+                                                metal::memory_order_relaxed,
+                                                metal::memory_order_relaxed))
+  {
+    if (prev != old_val) {
+      break;
+    }
+  }
+  return prev;
+}
+
+ccl_device_inline uint32_t atomic_load_uint32(const device uint32_t *p)
+{
+  return atomic_load_explicit((const device metal::atomic_uint *)p, metal::memory_order_relaxed);
+}
+
+ccl_device_inline void atomic_store_uint32(device uint32_t *p, const uint32_t val)
+{
+  atomic_store_explicit((device metal::atomic_uint *)p, val, metal::memory_order_relaxed);
+}
+
+ccl_device_inline void atomic_thread_fence_release() {}
+ccl_device_inline void atomic_thread_fence_acquire() {}
 
 template<class T>
 ccl_device_inline uint32_t atomic_fetch_and_add_uint32(threadgroup T *p, const int x)
@@ -403,6 +452,49 @@ ccl_device_inline int atomic_fetch_and_or_uint32(ccl_global int *p, const int x)
                    CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
       atomic(*p);
   return atomic.fetch_or(x);
+}
+
+ccl_device_inline uint32_t atomic_compare_and_swap_uint32(ccl_global uint32_t *p,
+                                                          uint32_t old_val,
+                                                          const uint32_t new_val)
+{
+  sycl::atomic_ref<uint32_t,
+                   sycl::memory_order::relaxed,
+                   sycl::memory_scope::device,
+                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
+      atomic(*p);
+  atomic.compare_exchange_strong(old_val, new_val);
+  return old_val;
+}
+
+ccl_device_inline uint32_t atomic_load_uint32(const ccl_global uint32_t *p)
+{
+  sycl::atomic_ref<uint32_t,
+                   sycl::memory_order::relaxed,
+                   sycl::memory_scope::device,
+                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
+      atomic(*const_cast<ccl_global uint32_t *>(p));
+  return atomic.load();
+}
+
+ccl_device_inline void atomic_store_uint32(ccl_global uint32_t *p, const uint32_t val)
+{
+  sycl::atomic_ref<uint32_t,
+                   sycl::memory_order::relaxed,
+                   sycl::memory_scope::device,
+                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
+      atomic(*p);
+  atomic.store(val);
+}
+
+ccl_device_inline void atomic_thread_fence_release()
+{
+  sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+}
+
+ccl_device_inline void atomic_thread_fence_acquire()
+{
+  sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
 }
 
 ccl_device_inline void atomic_store_local(int *p, const int x)
