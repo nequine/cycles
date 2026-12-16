@@ -38,6 +38,7 @@
 #include "kernel/closure/bsdf_diffuse.h"
 #include "kernel/closure/bsdf_microfacet.h"
 #include "kernel/closure/bsdf.h"
+#include "kernel/closure/volume.h"
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/adrrs.h"
 #include "kernel/light/tree.h"
@@ -1071,6 +1072,330 @@ static void run_test_adrrs_lobe_aware_continuity_and_mixed_unbiasedness()
   }
 }
 
+static void run_test_volume_guiding_vmf_phase_and_similarity()
+{
+  /* 1. Exact first-moment <cos theta> for Draine & HG phase closures matches GL quadrature. */
+  {
+    const float gs[4] = {-0.6f, 0.0f, 0.55f, 0.85f};
+    const float alphas[3] = {0.0f, 1.0f, 12.0f};
+    const float3 D = make_float3(0.0f, 0.0f, 1.0f);
+    for (float g : gs) {
+      for (float a : alphas) {
+        DraineVolume dv = {};
+        dv.type = CLOSURE_VOLUME_DRAINE_ID;
+        dv.g = g;
+        dv.alpha = a;
+        const float analytic_g = volume_phase_get_effective_g(
+            (const ShaderVolumeClosure *)&dv);
+        const double numeric_g = integrate_sphere_gl2(
+            [&](const float3 wo) { return dot(D, wo) * phase_draine(dot(D, wo), g, a); },
+            180,
+            64);
+        TEST_EXPECT_NEAR(analytic_g, clamp((float)numeric_g, -0.95f, 0.95f), 2.0e-3);
+      }
+    }
+  }
+
+  /* 2. Build a trained 3D volume cell with two distinct directional modes:
+   *    lobe 0 forward-aligned (+Z, kappa=24, w=0.5) and lobe 1 off-axis (+X, kappa=30, w=0.5). */
+  std::vector<GuidingCoarseCell> cread(256);
+  std::vector<GuidingCoarseStats> cwrite(256);
+  std::vector<GuidingReadCell> fread(1024);
+  std::vector<GuidingWriteStats> fwrite(1024);
+  std::vector<GuidingVisStats> vis(1024);
+  Profiler prof;
+  KernelGlobalsCPU base_kg = {};
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_volume_guiding = 1;
+  base_kg.data.integrator.volume_guiding_probability = 0.6f;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-4.0f, -4.0f, -4.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 10.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = 256u;
+  base_kg.data.integrator.guiding_fine_capacity = 1024u;
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vis.data();
+  base_kg.guiding_vis_stats.width = (int)vis.size();
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 P = make_float3(0.25f, 0.25f, 0.25f);
+  const float3 D = make_float3(0.0f, 0.0f, 1.0f);
+  const uint32_t handle = guiding_resolve_cell(kg, P, zero_float3(), true, true, nullptr);
+  TEST_EXPECT_TRUE(handle != GUIDING_CELL_INVALID);
+  const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
+  GuidingReadCell &cell = fread[fine_idx];
+  cell.flags |= GUIDING_CELL_FLAG_TRAINED;
+  cell.guiding_alpha = 0.70f;
+  cell.sample_count = 64.0f;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    cell.lobes[k].mu_oct = guiding_oct_encode(make_float3(0.0f, 1.0f, 0.0f));
+    cell.lobes[k].kappa = 1.0f;
+    cell.lobes[k].weight = 0.0f;
+    cell.lobes[k].inv_mean_dist = 0.0f;
+  }
+  cell.lobes[0].mu_oct = guiding_oct_encode(make_float3(0.0f, 0.0f, 1.0f));
+  cell.lobes[0].kappa = 24.0f;
+  cell.lobes[0].weight = 0.5f;
+  cell.lobes[1].mu_oct = guiding_oct_encode(make_float3(1.0f, 0.0f, 0.0f));
+  cell.lobes[1].kappa = 30.0f;
+  cell.lobes[1].weight = 0.5f;
+
+  /* 3. Verify vMF x phase convolution normalization, unbiasedness, and off-axis protection
+   *    across g in {-0.7, 0.0, 0.5, 0.85, 0.95}. */
+  const float test_gs[5] = {-0.7f, 0.0f, 0.5f, 0.85f, 0.95f};
+  std::mt19937 rng(3401);
+  std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+  for (float g : test_gs) {
+    GuidingVolumeDist vdist;
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P, D, g, 2, 1.0f, &vdist));
+    TEST_EXPECT_TRUE(vdist.valid);
+    float sum_w = 0.0f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      sum_w += vdist.prod_weight[k];
+      TEST_EXPECT_TRUE(isfinite_safe(vdist.prod_kappa[k]) && vdist.prod_kappa[k] >= GUIDING_KAPPA_MIN);
+      TEST_EXPECT_NEAR(len(vdist.prod_mu[k]), 1.0f, 1.0e-4f);
+    }
+    TEST_EXPECT_NEAR(sum_w, 1.0f, 1.0e-5f);
+
+    if (g >= 0.85f) {
+      /* Forward lobe (+Z) must dominate convolution weight over 90-deg off-axis lobe (+X),
+       * while the off-axis lobe stays accurately centered on +X (not dragged off-target!). */
+      TEST_EXPECT_TRUE(vdist.prod_weight[0] > 0.90f);
+      TEST_EXPECT_TRUE(dot(vdist.prod_mu[1], make_float3(1.0f, 0.0f, 0.0f)) > 0.98f);
+    }
+    if (g <= -0.6f) {
+      /* Backward scattering: off-axis lobe at 90 deg has higher HG value than +Z forward lobe. */
+      TEST_EXPECT_TRUE(vdist.prod_weight[1] > vdist.prod_weight[0]);
+    }
+
+    /* 40k-sample one-sample MIS unbiasedness check: E[p_HG(wo) / q_mix(wo)] == 1.000. */
+    constexpr int kSamples = 40000;
+    double sum_est = 0.0;
+    double sum_sq = 0.0;
+    for (int i = 0; i < kSamples; ++i) {
+      const float u_pick = u01(rng);
+      const float2 u2 = make_float2(u01(rng), u01(rng));
+      float3 wo;
+      float p_hg;
+      float p_guide;
+      if (u_pick < vdist.alpha) {
+        const float u_lobe = u_pick / vdist.alpha;
+        p_guide = guiding_volume_dist_sample(&vdist, make_float3(u2.x, u2.y, u_lobe), &wo);
+        p_hg = phase_henyey_greenstein(dot(D, wo), g);
+      }
+      else {
+        wo = phase_henyey_greenstein_sample(D, g, u2, &p_hg);
+        p_guide = guiding_volume_dist_pdf(&vdist, wo);
+      }
+      const float q_mix = vdist.alpha * p_guide + (1.0f - vdist.alpha) * p_hg;
+      const double est = (double)p_hg / (double)q_mix;
+      sum_est += est;
+      sum_sq += est * est;
+    }
+    const double mean = sum_est / kSamples;
+    const double var = std::max(0.0, sum_sq / kSamples - mean * mean);
+    const double se = std::sqrt(var / kSamples);
+    TEST_EXPECT_TRUE(std::fabs(mean - 1.0) < 3.5 * se + 1.0e-3);
+  }
+
+  /* 4. Similarity prior for deep scatter orders (b > 16) + cumulative weight guard:
+   *    alpha smoothly attenuates monotonically as b ramps from 16 to 32 AND shuts off cleanly
+   *    once unguided_throughput drops <= 0.35 (unclamped) or <= 0.65 (indirect clamping). */
+  {
+    GuidingVolumeDist d_shallow, d_mid, d_deep, d_guarded;
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P, D, 0.85f, 8, 1.0f, &d_shallow));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P, D, 0.85f, 24, 1.0f, &d_mid));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P, D, 0.85f, 36, 1.0f, &d_deep));
+    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg, P, D, 0.85f, 8, 0.30f, &d_guarded));
+    TEST_EXPECT_TRUE(d_mid.alpha < d_shallow.alpha && d_deep.alpha < d_mid.alpha);
+    /* Relaxed eff_g at b=36 gives higher weight to off-axis lobe 1 than at b=8. */
+    TEST_EXPECT_TRUE(d_deep.prod_weight[1] > d_shallow.prod_weight[1]);
+
+    /* Clamped mode (sample_clamp_indirect=10.0) tightens weight guard to 0.65 and stays monotonic. */
+    base_kg.data.integrator.sample_clamp_indirect = 10.0f;
+    ThreadKernelGlobalsCPU kg_clamp_val(base_kg, nullptr, prof, 0);
+    KernelGlobals kg_c = &kg_clamp_val;
+    GuidingVolumeDist dc_shallow, dc_mid, dc_deep, dc_guarded;
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.85f, 8, 1.0f, &dc_shallow));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.85f, 24, 1.0f, &dc_mid));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg_c, P, D, 0.85f, 36, 1.0f, &dc_deep));
+    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg_c, P, D, 0.85f, 8, 0.60f, &dc_guarded));
+    TEST_EXPECT_TRUE(dc_mid.alpha < dc_shallow.alpha && dc_deep.alpha < dc_mid.alpha);
+    TEST_EXPECT_TRUE(dc_shallow.alpha < d_shallow.alpha);
+  }
+}
+
+static void run_test_dwivedi_sss_illumination_steering_unbiasedness()
+{
+  std::vector<GuidingCoarseCell> cread(256);
+  std::vector<GuidingCoarseStats> cwrite(256);
+  std::vector<GuidingReadCell> fread(1024);
+  std::vector<GuidingWriteStats> fwrite(1024);
+  std::vector<GuidingVisStats> vis(1024);
+  Profiler prof;
+  KernelGlobalsCPU base_kg = {};
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-4.0f, -4.0f, -4.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 10.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = 256u;
+  base_kg.data.integrator.guiding_fine_capacity = 1024u;
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vis.data();
+  base_kg.guiding_vis_stats.width = (int)vis.size();
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 P = make_float3(0.25f, 0.25f, 0.25f);
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+  const uint32_t handle = guiding_resolve_cell(kg, P, zero_float3(), true, true, nullptr);
+  const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
+  GuidingReadCell &cell = fread[fine_idx];
+
+  /* 1. Untrained cell falls back cleanly to stock N and zero bias. */
+  {
+    float3 ng;
+    float bias;
+    bool two_way;
+    float bfrac;
+    guiding_subsurface_dwivedi_params(kg, P, N, &ng, &bias, &two_way, &bfrac);
+    TEST_EXPECT_NEAR(dot(ng, N), 1.0f, 1.0e-5f);
+    TEST_EXPECT_NEAR(bias, 0.0f, 1.0e-5f);
+    TEST_EXPECT_TRUE(!two_way);
+  }
+
+  /* 2. Strongly backlit cell (-Z exit radiance): high positive back_bias & two-way activation. */
+  cell.flags |= GUIDING_CELL_FLAG_TRAINED;
+  cell.sample_count = 64.0f;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    cell.lobes[k].mu_oct = guiding_oct_encode(make_float3(0.0f, 0.0f, -1.0f));
+    cell.lobes[k].kappa = 20.0f;
+    cell.lobes[k].weight = (k == 0) ? 0.96f : 0.008f;
+    cell.lobes[k].inv_mean_dist = 0.0f;
+  }
+  {
+    float3 ng;
+    float bias;
+    bool two_way;
+    float bfrac;
+    guiding_subsurface_dwivedi_params(kg, P, N, &ng, &bias, &two_way, &bfrac);
+    TEST_EXPECT_TRUE(bias > 2.0f);
+    TEST_EXPECT_TRUE(two_way);
+    TEST_EXPECT_TRUE(bfrac > 0.75f);
+  }
+
+  /* 3. Side-lit 3D geometry (+X illumination when N = +Z): N_guide tilts smoothly toward +X. */
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    cell.lobes[k].mu_oct = guiding_oct_encode(normalize(make_float3(0.95f, 0.0f, 0.31f)));
+    cell.lobes[k].kappa = 16.0f;
+    cell.lobes[k].weight = (k == 0) ? 0.95f : 0.01f;
+  }
+  float3 steered_N = N;
+  float steered_bias = 0.0f;
+  bool steered_two_way = false;
+  float steered_bfrac = 0.0f;
+  guiding_subsurface_dwivedi_params(
+      kg, P, N, &steered_N, &steered_bias, &steered_two_way, &steered_bfrac);
+  TEST_EXPECT_TRUE(steered_N.x > 0.55f);
+  TEST_EXPECT_NEAR(len(steered_N), 1.0f, 1.0e-5f);
+
+  /* 4. Unbiasedness of tilted 3D two-way Dwivedi step estimator (direction + free-flight MIS):
+   *    For a slab boundary at t_hit = 0.6 along every ray, E[T(t_hit) / pdf_mix] must equal
+   *    exact exp(-sigma_t * t_hit) for arbitrary tilted N_guide and backward_fraction = 0.88! */
+  {
+    const float sigma_t = 3.5f;
+    const float alpha_ss = 0.92f;
+    const float v = 1.0f / sqrtf(1.0f - powf(alpha_ss, 2.44294f - 0.0215813f * alpha_ss +
+                                                           0.578637f / alpha_ss));
+    const float phase_log = logf((v + 1.0f) / (v - 1.0f));
+    const float g = 0.4f;
+    const float guided_frac = 0.75f;
+    const float back_frac = 0.88f;
+    const float t_wall = 0.45f;
+    const float3 D_in = normalize(make_float3(-0.2f, 0.3f, -0.93f));
+    const double exact_T = std::exp(-(double)(sigma_t * t_wall));
+
+    std::mt19937 rng(3402);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    constexpr int kTrials = 80000;
+    double sum_est = 0.0;
+    double sum_sq = 0.0;
+
+    for (int i = 0; i < kTrials; ++i) {
+      const bool guided = (u01(rng) < guided_frac);
+      const bool guide_back = (u01(rng) < back_frac);
+      const float2 u_dir = make_float2(u01(rng), u01(rng));
+      const float u_t = u01(rng);
+
+      float cos_theta;
+      float hg_pdf;
+      float3 newD;
+      if (guided) {
+        cos_theta = v - (v + 1.0f) * expf(-u_dir.x * phase_log);
+        if (guide_back) {
+          cos_theta = -cos_theta;
+        }
+        const float phi = M_2PI_F * u_dir.y;
+        const float sin_theta = safe_sqrtf(1.0f - cos_theta * cos_theta);
+        float3 T, B;
+        make_orthonormals(steered_N, &T, &B);
+        newD = safe_normalize(T * (sin_theta * cosf(phi)) + B * (sin_theta * sinf(phi)) +
+                              steered_N * cos_theta);
+        hg_pdf = phase_henyey_greenstein(dot(D_in, newD), g);
+      }
+      else {
+        newD = phase_henyey_greenstein_sample(D_in, g, u_dir, &hg_pdf);
+        cos_theta = dot(newD, steered_N);
+      }
+
+      const float fwd_pf = M_1_2PI_F * (1.0f / ((v - cos_theta) * phase_log)) / hg_pdf;
+      const float bwd_pf = M_1_2PI_F * (1.0f / ((v + cos_theta) * phase_log)) / hg_pdf;
+      const float fwd_str = 1.0f - cos_theta / v;
+      const float bwd_str = 1.0f + cos_theta / v;
+      float sample_st = sigma_t;
+      if (guided) {
+        sample_st *= guide_back ? bwd_str : fwd_str;
+      }
+
+      const float t_sample = -logf(1.0f - u_t) / sample_st;
+      const bool hit = (t_sample >= t_wall);
+      if (hit) {
+        const float T_val = expf(-sigma_t * t_wall);
+        const float p_class = T_val;
+        const float p_fwd = expf(-(fwd_str * sigma_t) * t_wall) * fwd_pf;
+        const float p_bwd = expf(-(bwd_str * sigma_t) * t_wall) * bwd_pf;
+        const float p_guided = (1.0f - back_frac) * p_fwd + back_frac * p_bwd;
+        const float p_mix = (1.0f - guided_frac) * p_class + guided_frac * p_guided;
+        const double est = (double)T_val / (double)p_mix;
+        sum_est += est;
+        sum_sq += est * est;
+      }
+    }
+
+    const double mean = sum_est / kTrials;
+    const double var = std::max(0.0, sum_sq / kTrials - mean * mean);
+    const double se = std::sqrt(var / kTrials);
+    TEST_EXPECT_TRUE(std::fabs(mean - exact_T) < 3.5 * se + 1.0e-3);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -1116,6 +1441,16 @@ TEST(IntegratorGuidingStandalone, ADRRSLobeAwareContinuityAndMixedUnbiasedness)
 {
   run_test_adrrs_lobe_aware_continuity_and_mixed_unbiasedness();
 }
+
+TEST(IntegratorGuidingStandalone, VolumeGuidingVMFPhaseAndSimilarity)
+{
+  run_test_volume_guiding_vmf_phase_and_similarity();
+}
+
+TEST(IntegratorGuidingStandalone, DwivediSSSIlluminationSteeringUnbiasedness)
+{
+  run_test_dwivedi_sss_illumination_steering_unbiasedness();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -1132,6 +1467,8 @@ int main()
   ccl::run_test_adrrs_gpu_pool_saturation_and_rollback();
   ccl::run_test_adrrs_backpressure_and_weight_window_unbiasedness();
   ccl::run_test_adrrs_lobe_aware_continuity_and_mixed_unbiasedness();
+  ccl::run_test_volume_guiding_vmf_phase_and_similarity();
+  ccl::run_test_dwivedi_sss_illumination_steering_unbiasedness();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

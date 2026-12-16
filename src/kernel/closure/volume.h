@@ -112,8 +112,7 @@ ccl_device bool volume_phase_equal(const ccl_private ShaderClosure *c1,
   return false;
 }
 
-/* Approximate phase functions as Henyey-Greenstein for volume guiding.
- * TODO: This is not ideal, we should use RIS guiding for non-HG phase functions. */
+/* Approximate phase functions as Henyey-Greenstein for volume guiding. */
 ccl_device float volume_phase_get_g(const ccl_private ShaderVolumeClosure *svc)
 {
   switch (svc->type) {
@@ -125,9 +124,44 @@ ccl_device float volume_phase_get_g(const ccl_private ShaderVolumeClosure *svc)
       return 0.0f;
     case CLOSURE_VOLUME_DRAINE_ID:
       /* Approximate as HG, TODO */
-      return ((ccl_private DraineVolume *)svc)->g;
+      return ((const ccl_private DraineVolume *)svc)->g;
     case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID:
-      return ((ccl_private HenyeyGreensteinVolume *)svc)->g;
+      return ((const ccl_private HenyeyGreensteinVolume *)svc)->g;
+    default:
+      return 0.0f;
+  }
+}
+
+/* First-moment effective anisotropy <cos(theta)> bounded to [-0.95, 0.95] for vMF x phase
+ * product importance sampling across HG, Draine, Mie (HG+Draine), Rayleigh, and Fournier-Forand. */
+ccl_device_inline float volume_phase_get_effective_g(const ccl_private ShaderVolumeClosure *svc)
+{
+  switch (svc->type) {
+    case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID: {
+      const float g = ((const ccl_private HenyeyGreensteinVolume *)svc)->g;
+      return clamp(g, -0.95f, 0.95f);
+    }
+    case CLOSURE_VOLUME_DRAINE_ID: {
+      const ccl_private DraineVolume *v = (const ccl_private DraineVolume *)svc;
+      const float g = clamp(v->g, -0.99f, 0.99f);
+      const float a = fmaxf(v->alpha, 0.0f);
+      const float g2 = g * g;
+      /* Exact Legendre first moment <cos theta> of Draine(g, alpha). */
+      const float num = 1.0f + a * (3.0f + 2.0f * g2) * 0.2f;
+      const float den = 1.0f + a * (1.0f + 2.0f * g2) * (1.0f / 3.0f);
+      return clamp(g * (num / fmaxf(den, 1.0e-5f)), -0.95f, 0.95f);
+    }
+    case CLOSURE_VOLUME_RAYLEIGH_ID:
+      return 0.0f;
+    case CLOSURE_VOLUME_FOURNIER_FORAND_ID: {
+      const ccl_private FournierForandVolume *v = (const ccl_private FournierForandVolume *)svc;
+      const float d90 = phase_fournier_forand_delta(v->c1, 0.5f);
+      const float denom = 2.0f * (d90 - 1.0f);
+      const float B = (fabsf(denom) > 1.0e-5f) ?
+                          clamp((powf(fmaxf(d90, 1.0e-4f), -v->c2) - 1.0f) / denom, 0.0f, 0.5f) :
+                          0.05f;
+      return clamp(1.0f - 2.0f * B, 0.0f, 0.92f);
+    }
     default:
       return 0.0f;
   }

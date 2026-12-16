@@ -580,6 +580,21 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   Spectrum sigma_t_star = sigma_t_org - sigma_s_org + sigma_s_star;
 #  endif
 
+  /* P3.4 Illumination-Steered Dwivedi SSS: read deterministic 3D illumination drift axis and
+   * front-vs-back log-irradiance bias from the spatial-hash adjoint cache once per walk pass. */
+  float3 N_guide = N;
+  float dwivedi_back_bias = 0.0f;
+  bool steered_two_way = false;
+  float steered_back_frac = 0.0f;
+#  if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
+    guiding_subsurface_dwivedi_params(
+        kg, P, N, &N_guide, &dwivedi_back_bias, &steered_two_way, &steered_back_frac);
+  }
+#  endif
+
 #  ifdef __KERNEL_GPU__
   if (kernel_data.bvh.have_sss_groups && group_index > 0u && start_bounce > 0 &&
       active_object != object)
@@ -648,15 +663,34 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
     float backward_stretching = 1.0f;
 
     const bool sample_scatter_dir = !skip_scatter_dir;
+    const bool use_two_way = have_opposite_interface || steered_two_way;
+    /* When illumination steering identifies a strong lighting gradient in isotropic / similarity
+     * SSS (|cur_anisotropy| < 0.05), raise early-bounce Dwivedi usage smoothly up to 0.75 without
+     * ever inflating isotropic Dwivedi on strongly anisotropic early bounces (where eval_dwivedi /
+     * hg_pdf could otherwise spike). Shared identically in sampling & MIS PDF! */
+    float eff_guided_fraction = cur_guided_fraction;
+    if (fabsf(dwivedi_back_bias) > 0.5f && fabsf(cur_anisotropy) < 0.05f) {
+      const float bias_t = clamp((fabsf(dwivedi_back_bias) - 0.5f) / 2.0f, 0.0f, 1.0f);
+      eff_guided_fraction = fminf(cur_guided_fraction + 0.25f * bias_t, 0.75f);
+    }
     if (sample_scatter_dir) {
       const bool guided = (path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_GUIDE_STRATEGY) <
-                           cur_guided_fraction);
+                           eff_guided_fraction);
 
       bool guide_backward = false;
       if (have_opposite_interface) {
         const float x = clamp(dot(ray.P - P, -N), 0.0f, opposite_distance);
         backward_fraction = 1.0f /
-                            (1.0f + expf((opposite_distance - 2.0f * x) / diffusion_length));
+                            (1.0f + expf((opposite_distance - 2.0f * x) / diffusion_length -
+                                         dwivedi_back_bias));
+        if (dwivedi_back_bias != 0.0f) {
+          backward_fraction = clamp(backward_fraction, 0.05f, 0.95f);
+        }
+        guide_backward = path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_GUIDE_DIRECTION) <
+                         backward_fraction;
+      }
+      else if (steered_two_way) {
+        backward_fraction = steered_back_frac;
         guide_backward = path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_GUIDE_DIRECTION) <
                          backward_fraction;
       }
@@ -669,14 +703,14 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
         if (guide_backward) {
           cos_theta = -cos_theta;
         }
-        const float3 newD = direction_from_cosine(N, cos_theta, rand_scatter.y);
+        const float3 newD = direction_from_cosine(N_guide, cos_theta, rand_scatter.y);
         hg_pdf = phase_henyey_greenstein(dot(ray.D, newD), cur_anisotropy);
         ray.D = newD;
       }
       else {
         const float3 newD = phase_henyey_greenstein_sample(
             ray.D, cur_anisotropy, rand_scatter, &hg_pdf);
-        cos_theta = dot(newD, N);
+        cos_theta = dot(newD, N_guide);
         ray.D = newD;
       }
 
@@ -754,7 +788,7 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       Spectrum guided_pdf = subsurface_random_walk_pdf(
           forward_stretching * cur_sigma_t, t, hit, nullptr);
 
-      if (have_opposite_interface) {
+      if (use_two_way) {
         const Spectrum back_pdf = subsurface_random_walk_pdf(
             backward_stretching * cur_sigma_t, t, hit, nullptr);
         guided_pdf = mix(
@@ -764,7 +798,7 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
         guided_pdf *= forward_pdf_factor;
       }
 
-      pdf = mix(pdf, guided_pdf, cur_guided_fraction);
+      pdf = mix(pdf, guided_pdf, eff_guided_fraction);
     }
 
     throughput *= (hit ? transmittance : cur_sigma_s * transmittance) / dot(channel_pdf, pdf);
@@ -879,14 +913,21 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   if (hit) {
     kernel_assert(isfinite_safe(throughput));
 
-    guiding_record_bssrdf_bounce(
-        kg,
-        state,
-        1.0f,
-        N,
-        D,
-        safe_divide_color(throughput, INTEGRATOR_STATE(state, path, throughput)),
-        INTEGRATOR_STATE(state, subsurface, albedo));
+#  if defined(__KERNEL_GUIDING__)
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding)
+    {
+      float3 N_exit = N;
+      if (kernel_data.integrator.train_guiding) {
+        N_exit = subsurface_hit_world_normal(
+            kg, ss_isect.hits[0].object, ss_isect.hits[0].prim, time);
+        if (dot(N_exit, ray.D) < 0.0f) {
+          N_exit = -N_exit;
+        }
+      }
+      guiding_record_bssrdf_exit(kg, state, P, ray.P, N_exit, throughput);
+    }
+#  endif
 
     INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
     return SUBSURFACE_WALK_HIT;
