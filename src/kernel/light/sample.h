@@ -372,6 +372,7 @@ ccl_device_inline bool light_sample_from_volume_segment(KernelGlobals kg,
                                                         ccl_private LightSample *ls)
 {
   const int runtime_flags = SR_BSDF_HAS_TRANSMISSION;
+  ls->vis_cluster_code = 0u;
 
 #ifdef __LIGHT_TREE__
   if (kernel_data.integrator.use_light_tree) {
@@ -401,18 +402,23 @@ ccl_device bool light_sample_from_position(KernelGlobals kg,
                                            const int runtime_flags,
                                            const int bounce,
                                            const uint32_t path_flag,
-                                           ccl_private LightSample *ls)
+                                           ccl_private LightSample *ls,
+                                           const uint32_t vis_mask_cell = 0xFFFFFFFFu)
 {
+  ls->vis_cluster_code = 0u;
   /* Randomly select a light. */
 #ifdef __LIGHT_TREE__
   if (kernel_data.integrator.use_light_tree) {
-    if (!light_tree_sample<false>(kg, rand.z, P, N, 0.0f, object_receiver, runtime_flags, ls)) {
+    if (!light_tree_sample<false>(
+            kg, rand.z, P, N, 0.0f, object_receiver, runtime_flags, ls, vis_mask_cell))
+    {
       return false;
     }
   }
   else
 #endif
   {
+    (void)vis_mask_cell;
     if (!light_distribution_sample(kg, rand.z, ls)) {
       return false;
     }
@@ -492,6 +498,15 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
     const uint prim_offset = kernel_data_fetch(object_prim_offset, sd->object);
     const uint triangle = kernel_data_fetch(triangle_to_tree,
                                             sd->prim - prim_offset + lookup_offset);
+#  if defined(__KERNEL_GUIDING__)
+    const uint32_t vis_mask_cell =
+        ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+         kernel_data.integrator.use_guiding) ?
+            guiding_get_light_tree_vis_mask(kg, INTEGRATOR_STATE(state, guiding, prev_cell_idx)) :
+            0xFFFFFFFFu;
+#  else
+    const uint32_t vis_mask_cell = 0xFFFFFFFFu;
+#  endif
 
     pdf *= light_tree_pdf(kg,
                           ray_P,
@@ -501,7 +516,8 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
                           path_flag,
                           sd->object,
                           triangle,
-                          light_link_receiver_forward(kg, state));
+                          light_link_receiver_forward(kg, state),
+                          vis_mask_cell);
   }
   else
 #endif
@@ -533,6 +549,15 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
   if (kernel_data.integrator.use_light_tree) {
     const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
     const float dt = INTEGRATOR_STATE(state, ray, previous_dt);
+#  if defined(__KERNEL_GUIDING__)
+    const uint32_t vis_mask_cell =
+        ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+         kernel_data.integrator.use_guiding) ?
+            guiding_get_light_tree_vis_mask(kg, INTEGRATOR_STATE(state, guiding, prev_cell_idx)) :
+            0xFFFFFFFFu;
+#  else
+    const uint32_t vis_mask_cell = 0xFFFFFFFFu;
+#  endif
     pdf *= light_tree_pdf(kg,
                           P,
                           N,
@@ -541,7 +566,8 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
                           path_flag,
                           0,
                           kernel_data_fetch(light_to_tree, object_id),
-                          light_link_receiver_forward(kg, state));
+                          light_link_receiver_forward(kg, state),
+                          vis_mask_cell);
   }
   else
 #endif
@@ -588,6 +614,15 @@ ccl_device_inline float light_sample_mis_weight_forward_background(
     const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
     const float dt = INTEGRATOR_STATE(state, ray, previous_dt);
     const uint light = kernel_data_fetch(light_to_tree, kernel_data.background.object_index);
+#  if defined(__KERNEL_GUIDING__)
+    const uint32_t vis_mask_cell =
+        ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+         kernel_data.integrator.use_guiding) ?
+            guiding_get_light_tree_vis_mask(kg, INTEGRATOR_STATE(state, guiding, prev_cell_idx)) :
+            0xFFFFFFFFu;
+#  else
+    const uint32_t vis_mask_cell = 0xFFFFFFFFu;
+#  endif
     pdf *= light_tree_pdf(kg,
                           ray_P,
                           N,
@@ -596,7 +631,8 @@ ccl_device_inline float light_sample_mis_weight_forward_background(
                           path_flag,
                           0,
                           light,
-                          light_link_receiver_forward(kg, state));
+                          light_link_receiver_forward(kg, state),
+                          vis_mask_cell);
   }
   else
 #endif

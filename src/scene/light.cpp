@@ -778,6 +778,14 @@ static void light_tree_node_copy_to_device(KernelLightTreeNode &knode,
 
   knode.bit_trail = node.bit_trail;
   knode.bit_skip = 0;
+  knode.vis_cluster_code = node.vis_cluster_code;
+  knode.pad[0] = 0;
+  knode.pad[1] = 0;
+  knode.vis_mask = node.vis_mask;
+  knode.pad2[0] = 0;
+  knode.pad2[1] = 0;
+  knode.pad2[2] = 0;
+  knode.pad2[3] = 0;
   knode.type = static_cast<LightTreeNodeType>(node.type);
 
   if (node.is_leaf() || node.is_distant()) {
@@ -992,6 +1000,8 @@ static std::pair<int, LightTreeMeasure> light_tree_specialize_nodes_flatten(
     else {
       new_node.make_distant(first_emitter, num_emitters);
     }
+    new_node.vis_cluster_code = node->vis_cluster_code;
+    new_node.vis_mask = node->vis_mask;
   }
   else {
     assert(node->is_inner());
@@ -1036,6 +1046,8 @@ static std::pair<int, LightTreeMeasure> light_tree_specialize_nodes_flatten(
 
     left_child = left_index;
     right_child = right_index;
+    new_node.vis_cluster_code = node->vis_cluster_code;
+    new_node.vis_mask = knodes[left_index].vis_mask | knodes[right_index].vis_mask;
   }
 
   /* Convert to kernel node. */

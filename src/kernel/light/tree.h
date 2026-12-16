@@ -27,6 +27,10 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifndef GUIDING_LIGHT_VIS_FLOOR
+#  define GUIDING_LIGHT_VIS_FLOOR 0.05f
+#endif
+
 /* Cosine of the angle subtended by the smallest enclosing sphere of the node bounding box. */
 ccl_device float light_tree_cos_bound_subtended_angle(const KernelBoundingBox bbox,
                                                       const float3 centroid,
@@ -694,7 +698,8 @@ ccl_device bool get_left_probability(KernelGlobals kg,
                                      const bool has_transmission,
                                      const int left_index,
                                      const int right_index,
-                                     ccl_private float &left_probability)
+                                     ccl_private float &left_probability,
+                                     const uint32_t vis_mask_cell = 0xFFFFFFFFu)
 {
   const ccl_global KernelLightTreeNode *left = &kernel_data_fetch(light_tree_nodes, left_index);
   const ccl_global KernelLightTreeNode *right = &kernel_data_fetch(light_tree_nodes, right_index);
@@ -721,6 +726,24 @@ ccl_device bool get_left_probability(KernelGlobals kg,
                                     0.5f * (float(max_left_importance > 0) +
                                             float(max_right_importance == 0.0f));
   left_probability = 0.5f * (probability_max + probability_min);
+
+  /* P3.2 Symmetric Boolean-OR sub-slice visibility reweighting (surface NEE/MIS only).
+   * Reweighting the child branch probabilities directly (rather than raw min/max importances)
+   * cleanly prunes occluded distant suns and mixed min_importance == 0 clusters down to the
+   * 0.05 defensive floor while preserving exact stock probabilities when both children match. */
+  if (!in_volume_segment && vis_mask_cell != 0xFFFFFFFFu) {
+    const float left_vis = (left->vis_mask == 0u || (vis_mask_cell & left->vis_mask) != 0u) ?
+                               1.0f :
+                               GUIDING_LIGHT_VIS_FLOOR;
+    const float right_vis = (right->vis_mask == 0u || (vis_mask_cell & right->vis_mask) != 0u) ?
+                                1.0f :
+                                GUIDING_LIGHT_VIS_FLOOR;
+    if (left_vis != right_vis) {
+      const float w_left = left_probability * left_vis;
+      const float w_right = (1.0f - left_probability) * right_vis;
+      left_probability = w_left / (w_left + w_right);
+    }
+  }
   return true;
 }
 
@@ -747,7 +770,8 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
                                   float t,
                                   const int object_receiver,
                                   const int runtime_flags,
-                                  ccl_private LightSample *ls)
+                                  ccl_private LightSample *ls,
+                                  const uint32_t vis_mask_cell = 0xFFFFFFFFu)
 {
   if (!kernel_data.integrator.use_direct_light) {
     return false;
@@ -759,6 +783,7 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
   int selected_emitter = -1;
   int node_index = light_tree_root_node_index(kg, object_receiver);
   float rand_selection = rand;
+  ls->vis_cluster_code = 0u;
 
   float3 local_P = P;
 
@@ -767,6 +792,10 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
     const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes, node_index);
 
     if (is_leaf(knode)) {
+      if (!in_volume_segment && knode->vis_cluster_code != 0u) {
+        ls->vis_cluster_code = knode->vis_cluster_code;
+      }
+
       /* At a leaf node, we pick an emitter. */
       selected_emitter = light_tree_cluster_select_emitter<in_volume_segment>(
           kg, rand_selection, local_P, N_or_D, t, has_transmission, &node_index, &pdf_selection);
@@ -789,8 +818,15 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
     const int right_index = knode->inner.right_child;
 
     float left_prob;
-    if (!get_left_probability<in_volume_segment>(
-            kg, local_P, N_or_D, t, has_transmission, left_index, right_index, left_prob))
+    if (!get_left_probability<in_volume_segment>(kg,
+                                                 local_P,
+                                                 N_or_D,
+                                                 t,
+                                                 has_transmission,
+                                                 left_index,
+                                                 right_index,
+                                                 left_prob,
+                                                 vis_mask_cell))
     {
       return false; /* Both child nodes have zero importance. */
     }
@@ -818,7 +854,8 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
                                 const uint32_t path_flag,
                                 const int object_emitter,
                                 const uint index_emitter,
-                                const int object_receiver)
+                                const int object_receiver,
+                                const uint32_t vis_mask_cell = 0xFFFFFFFFu)
 {
   const bool has_transmission = (path_flag & PATH_RAY_MIS_HAD_TRANSMISSION);
 
@@ -907,7 +944,7 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
 
     float left_prob;
     if (!get_left_probability<in_volume_segment>(
-            kg, P, N, dt, has_transmission, left_index, right_index, left_prob))
+            kg, P, N, dt, has_transmission, left_index, right_index, left_prob, vis_mask_cell))
     {
       return 0.0f;
     }
@@ -935,18 +972,19 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
                                 const uint32_t path_flag,
                                 const int emitter_object,
                                 const uint emitter_id,
-                                const int object_receiver)
+                                const int object_receiver,
+                                const uint32_t vis_mask_cell = 0xFFFFFFFFu)
 {
   if (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) {
     const float3 D_times_t = N;
     const float3 D = normalize(D_times_t);
     P = P - D_times_t;
     return light_tree_pdf<true>(
-        kg, P, D, dt, path_flag, emitter_object, emitter_id, object_receiver);
+        kg, P, D, dt, path_flag, emitter_object, emitter_id, object_receiver, 0xFFFFFFFFu);
   }
 
   return light_tree_pdf<false>(
-      kg, P, N, 0.0f, path_flag, emitter_object, emitter_id, object_receiver);
+      kg, P, N, 0.0f, path_flag, emitter_object, emitter_id, object_receiver, vis_mask_cell);
 }
 
 CCL_NAMESPACE_END

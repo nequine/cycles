@@ -28,6 +28,7 @@ struct LightSample {
   int group;           /* lightgroup */
   LightType type;      /* type of light */
   int emitter_id;      /* index in the emitter array */
+  uint8_t vis_cluster_code; /* P3.2 Light-Tree top-level cluster code (1..63, 0 = untracked) */
 };
 
 /* Result of evaluating a light from an intersection. */

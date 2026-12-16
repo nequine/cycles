@@ -1480,6 +1480,7 @@ void PathTrace::set_guiding_params(const GuidingParams &guiding_params, const bo
       device_scene_->guiding_coarse_write.zero_to_device();
       device_scene_->guiding_cells_read.zero_to_device();
       device_scene_->guiding_cells_write.zero_to_device();
+      device_scene_->guiding_vis_stats.zero_to_device();
     }
   }
 }

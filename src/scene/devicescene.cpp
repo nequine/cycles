@@ -88,6 +88,10 @@ DeviceScene::DeviceScene(Device *device)
                           "guiding_cells_write",
                           MEM_GLOBAL,
                           MEM_FLAG_PER_DEVICE | MEM_FLAG_NO_HOST_FALLBACK),
+      guiding_vis_stats(device,
+                        "guiding_vis_stats",
+                        MEM_GLOBAL,
+                        MEM_FLAG_PER_DEVICE | MEM_FLAG_NO_HOST_FALLBACK),
       image_textures(device, "image_textures", MEM_GLOBAL),
       /* These are read-write for the texture cache, so need to be per device
        * and without host fallback to avoid race conditions between devices

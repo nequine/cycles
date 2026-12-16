@@ -24,6 +24,9 @@
 #ifndef __KERNEL_GUIDING__
 #  define __KERNEL_GUIDING__
 #endif
+#ifndef __LIGHT_TREE__
+#  define __LIGHT_TREE__
+#endif
 
 #include "util/defines.h"
 #include "util/types.h"
@@ -36,6 +39,7 @@
 #include "kernel/closure/bsdf_microfacet.h"
 #include "kernel/closure/bsdf.h"
 #include "kernel/integrator/guiding.h"
+#include "kernel/light/tree.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -144,6 +148,7 @@ static void run_test_parallax_cas_and_thin_wall_isolation()
   std::vector<GuidingCoarseStats> cwrite(256);
   std::vector<GuidingReadCell> fread(1024);
   std::vector<GuidingWriteStats> fwrite(1024);
+  std::vector<GuidingVisStats> vstats(1024);
   Profiler prof;
   KernelGlobalsCPU base_kg{};
   base_kg.guiding_coarse_read.data = cread.data();
@@ -154,6 +159,8 @@ static void run_test_parallax_cas_and_thin_wall_isolation()
   base_kg.guiding_cells_read.width = (int)fread.size();
   base_kg.guiding_cells_write.data = fwrite.data();
   base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
   base_kg.data.integrator.use_guiding = 1;
   base_kg.data.integrator.train_guiding = 1;
   base_kg.data.integrator.use_surface_guiding = 1;
@@ -247,6 +254,7 @@ static void run_test_em_training_and_kl_autogating()
   std::vector<GuidingCoarseStats> cwrite(64);
   std::vector<GuidingReadCell> fread(256);
   std::vector<GuidingWriteStats> fwrite(256);
+  std::vector<GuidingVisStats> vstats(256);
   Profiler prof;
   KernelGlobalsCPU base_kg{};
   base_kg.guiding_coarse_read.data = cread.data();
@@ -257,6 +265,8 @@ static void run_test_em_training_and_kl_autogating()
   base_kg.guiding_cells_read.width = (int)fread.size();
   base_kg.guiding_cells_write.data = fwrite.data();
   base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
   base_kg.data.integrator.use_guiding = 1;
   base_kg.data.integrator.train_guiding = 1;
   base_kg.data.integrator.use_surface_guiding = 1;
@@ -338,6 +348,274 @@ static void run_test_em_training_and_kl_autogating()
   const float3 learned_mu = guiding_oct_decode(cell_door.lobes[best_k].mu_oct);
   TEST_EXPECT_TRUE(dot(learned_mu, door_dir) > 0.996f); /* < 5 deg */
   TEST_EXPECT_TRUE(cell_door.lobes[best_k].kappa > 10.0f);
+}
+
+static void run_test_light_tree_vis_cas_and_cluster_codes()
+{
+  /* 1. Binary-heap cluster code to 32-bit slice mask checks (deep, shallow, distant). */
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(0u, false) == 0u);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(64u, false) == 0u);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(1u, false) == 0xFFFFFFFFu);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(1u, true) == 0x7FFFFFFFu);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(63u, true) == 0x80000000u);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(63u, false) == 0x80000000u);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(32u, false) == 0x00000001u);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(34u, true) == 0x00000004u);
+  /* Depth 2 prefix 1 => code (1<<2)|1 = 5 => base = 1<<3 = 8, span = 8 => bits 8..15. */
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(5u, true) == 0x0000FF00u);
+  /* Depth 4 prefix 15 => code 31 => base = 30, span = 2 => bits 30..31 masked to bit 30 when distant. */
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(31u, false) == 0xC0000000u);
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(31u, true) == 0x40000000u);
+
+  /* 2. Commutative word merge saturation check. */
+  const uint32_t wa = (25u) | ((0x80u | 12u) << 8u) | (5u << 16u) | (32u << 24u);
+  const uint32_t wb = (20u) | (30u << 8u) | ((0x80u | 6u) << 16u) | (10u << 24u);
+  const uint32_t mab = guiding_merge_vis_stats_word(wa, wb);
+  const uint32_t mba = guiding_merge_vis_stats_word(wb, wa);
+  TEST_EXPECT_TRUE(mab == mba);
+  TEST_EXPECT_TRUE((mab & 0xFFu) == 32u);
+  TEST_EXPECT_TRUE(((mab >> 8u) & 0xFFu) == (0x80u | 32u));
+  TEST_EXPECT_TRUE(((mab >> 16u) & 0xFFu) == (0x80u | 11u));
+  TEST_EXPECT_TRUE(((mab >> 24u) & 0xFFu) == 32u);
+
+  /* 3. 8-thread carry-free saturating 32-bit CAS hammer (6,000 misses -> stops at 32, 0 carry!). */
+  std::vector<GuidingCoarseCell> cread(64);
+  std::vector<GuidingCoarseStats> cwrite(64);
+  std::vector<GuidingReadCell> fread(256);
+  std::vector<GuidingWriteStats> fwrite(256);
+  std::vector<GuidingVisStats> vstats(256);
+  Profiler prof;
+  KernelGlobalsCPU base_kg{};
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.num_distant_lights = 1;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-10.0f, -10.0f, -10.0f, 1.0f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = (int)cread.size();
+  base_kg.data.integrator.guiding_fine_capacity = (int)fread.size();
+
+  ThreadKernelGlobalsCPU kg(base_kg, nullptr, prof, 0);
+  float3 center;
+  const uint32_t h = guiding_resolve_cell(
+      &kg, make_float3(0.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, &center);
+  TEST_EXPECT_TRUE(h != GUIDING_CELL_INVALID);
+  const uint32_t cidx = GUIDING_HANDLE_GET_INDEX(h);
+
+  std::vector<std::thread> pool;
+  for (int t = 0; t < 8; ++t) {
+    pool.emplace_back([&, t]() {
+      IntegratorStateCPU st{};
+      st.guiding.current_cell_idx = h;
+      st.guiding.prev_cell_idx = GUIDING_CELL_INVALID; /* Bounce-0 primary hit! */
+      for (int i = 0; i < 750; ++i) {
+        guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 32u | 0u); /* 6000 misses on c=0 */
+        guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 32u | 2u); /* 6000 misses on c=2 */
+        guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 63u);      /* 6000 misses on distant */
+      }
+      if (t == 7) {
+        /* Late sticky pass on cluster 2 after saturation, on bounce-0 (parent_cell_idx == INVALID)! */
+        st.shadow.shadow_path.flag = 0u;
+        st.shadow.shadow_path.throughput = one_spectrum();
+        st.shadow.shadow_guiding.parent_cell_idx = GUIDING_CELL_INVALID;
+        st.shadow.shadow_guiding.parent_splat_scale = 0.0f;
+        guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 32u | 2u);
+        guiding_record_direct_light(&kg, &st.shadow);
+      }
+    });
+  }
+  for (auto &th : pool) {
+    th.join();
+  }
+
+  const uint32_t w0 = vstats[cidx].cluster_bytes[0];
+  TEST_EXPECT_TRUE((w0 & 0xFFu) == GUIDING_VIS_MAX_ATTEMPTS);           /* c=0 saturated at 32, 0x80 == 0 */
+  TEST_EXPECT_TRUE(((w0 >> 8u) & 0xFFu) == 0u);                         /* c=1 received 0 carry bleed */
+  TEST_EXPECT_TRUE(((w0 >> 16u) & 0xFFu) == (0x80u | GUIDING_VIS_MAX_ATTEMPTS)); /* c=2 sticky pass + 32 */
+  TEST_EXPECT_TRUE(((vstats[cidx].cluster_bytes[7] >> 24u) & 0xFFu) == GUIDING_VIS_MAX_ATTEMPTS);
+
+  /* 4. EM M-step updates light_tree_vis_mask even with 0 vMF splats (bounce-0 direct-light cell). */
+  integrator_guiding_update_em(&kg, (int)cidx, 4);
+  const uint32_t mask = fread[cidx].light_tree_vis_mask;
+  TEST_EXPECT_TRUE((mask & (1u << 0u)) == 0u);  /* c=0 occluded -> cleared */
+  TEST_EXPECT_TRUE((mask & (1u << 1u)) != 0u);  /* c=1 untested -> stays visible */
+  TEST_EXPECT_TRUE((mask & (1u << 2u)) != 0u);  /* c=2 sticky-passed -> stays visible */
+  TEST_EXPECT_TRUE((mask & 0x80000000u) == 0u); /* c=31 distant occluded -> cleared */
+
+  /* 5. All-32-occluded fallback restores 0xFFFFFFFFu so traversal stays well-conditioned. */
+  for (uint32_t w = 0u; w < 8u; ++w) {
+    vstats[cidx].cluster_bytes[w] = 0x10101010u; /* 16 misses, 0 sticky pass on every cluster */
+  }
+  integrator_guiding_update_em(&kg, (int)cidx, 8);
+  TEST_EXPECT_TRUE(fread[cidx].light_tree_vis_mask == 0xFFFFFFFFu);
+}
+
+static void run_test_light_tree_vis_sample_pdf_symmetry()
+{
+  /* Build a synthetic Light Tree with 8 local point lights (depths 2..3) + 1 distant sun
+   * (bit 31, code 63) and verify:
+   *  - Discrete probability mass conservation sum_e P(e) == 1.0 +- 1e-5
+   *  - Exact parity between light_tree_sample().pdf_selection and light_tree_pdf()
+   *  - Effective pruning of occluded branches even when min_importance == 0. */
+  std::vector<KernelLight> klights(9);
+  std::vector<KernelLightTreeEmitter> kemitters(9);
+  /* Nodes:
+   *   0: root (left=1 local, right=15 distant)
+   *   1: local root (left=2 [e0..3], right=3 [e4..7])
+   *   2: inner (left=4 [e0..1], right=5 [e2..3])
+   *   3: inner (left=6 [e4..5], right=7 [e6..7])
+   *   4..7: inner (each splits into 2 single-emitter leaves 8..15 -> wait 4..7 -> 8..15, distant=16) */
+  std::vector<KernelLightTreeNode> knodes(17);
+  memset(klights.data(), 0, klights.size() * sizeof(KernelLight));
+  memset(kemitters.data(), 0, kemitters.size() * sizeof(KernelLightTreeEmitter));
+  memset(knodes.data(), 0, knodes.size() * sizeof(KernelLightTreeNode));
+
+  /* Place 8 identical point lights in a ring at distance 4m above the surface P=(0,0,0), N=(0,0,1). */
+  for (int i = 0; i < 8; ++i) {
+    const float ang = (float)i * (M_2PI_F / 8.0f);
+    const float3 pos = make_float3(3.0f * std::cos(ang), 3.0f * std::sin(ang), 2.5f);
+    klights[i].type = LIGHT_POINT;
+    klights[i].co = pos;
+    klights[i].object_id = i;
+    klights[i].strength[0] = klights[i].strength[1] = klights[i].strength[2] = 10.0f;
+    klights[i].spot.radius = 0.25f;
+
+    kemitters[i].theta_o = M_PI_F;
+    kemitters[i].theta_e = M_PI_2_F;
+    kemitters[i].energy = 10.0f;
+    kemitters[i].light.id = ~i;
+    kemitters[i].object_id = i;
+    /* bit_trail: bit 0 = 0 (left of root), bit 1 = (i>>2)&1, bit 2 = (i>>1)&1, bit 3 = i&1 */
+    kemitters[i].bit_trail = (((i >> 2) & 1) << 1) | (((i >> 1) & 1) << 2) | ((i & 1) << 3);
+
+    const int leaf_idx = 8 + i;
+    knodes[leaf_idx].type = LIGHT_TREE_LEAF;
+    knodes[leaf_idx].num_emitters = 1;
+    knodes[leaf_idx].leaf.first_emitter = i;
+    knodes[leaf_idx].energy = 10.0f;
+    knodes[leaf_idx].bbox.min = pos - make_float3(0.25f);
+    knodes[leaf_idx].bbox.max = pos + make_float3(0.25f);
+    knodes[leaf_idx].bcone.axis = make_float3(0.0f, 0.0f, -1.0f);
+    knodes[leaf_idx].bcone.theta_o = M_PI_F;
+    knodes[leaf_idx].bcone.theta_e = M_PI_2_F;
+    /* Local depth 3, prefix i in 0..7 => code = 8 | i, span = 4 bits [i*4 .. i*4+3], masked to 31 bits. */
+    knodes[leaf_idx].vis_cluster_code = (uint8_t)(8u | (uint32_t)i);
+    knodes[leaf_idx].vis_mask = ((0xFu << (uint32_t)(i * 4)) & 0x7FFFFFFFu);
+  }
+
+  /* Distant sun light (emitter 8, node 16, bit_trail = 1, cluster_code = 63, vis_mask = 0x80000000).
+   * In Cycles, klight->co is the light emission direction (-Z shines down onto N=+Z surface). */
+  klights[8].type = LIGHT_SUN;
+  klights[8].co = normalize(make_float3(-0.2f, -0.1f, -0.97f));
+  klights[8].object_id = 8;
+  klights[8].strength[0] = klights[8].strength[1] = klights[8].strength[2] = 2.0f;
+  kemitters[8].theta_o = 0.0f;
+  kemitters[8].theta_e = 0.01f;
+  kemitters[8].energy = 2.0f;
+  kemitters[8].light.id = ~8;
+  kemitters[8].object_id = 8;
+  kemitters[8].bit_trail = 1;
+  knodes[16].type = LIGHT_TREE_DISTANT;
+  knodes[16].num_emitters = 1;
+  knodes[16].leaf.first_emitter = 8;
+  knodes[16].energy = 2.0f;
+  knodes[16].bcone.axis = klights[8].co;
+  knodes[16].bcone.theta_o = 0.0f;
+  knodes[16].bcone.theta_e = 0.01f;
+  knodes[16].vis_cluster_code = 63u;
+  knodes[16].vis_mask = 0x80000000u;
+
+  auto make_inner = [&](int idx, int l, int r, uint8_t code) {
+    knodes[idx].type = LIGHT_TREE_INNER;
+    knodes[idx].num_emitters = -1;
+    knodes[idx].inner.left_child = l;
+    knodes[idx].inner.right_child = r;
+    knodes[idx].energy = knodes[l].energy + knodes[r].energy;
+    knodes[idx].bbox.min = min(knodes[l].bbox.min, knodes[r].bbox.min);
+    knodes[idx].bbox.max = max(knodes[l].bbox.max, knodes[r].bbox.max);
+    knodes[idx].bcone.axis = make_float3(0.0f, 0.0f, -1.0f);
+    knodes[idx].bcone.theta_o = M_PI_F;
+    knodes[idx].bcone.theta_e = M_PI_2_F;
+    knodes[idx].vis_cluster_code = code;
+    knodes[idx].vis_mask = knodes[l].vis_mask | knodes[r].vis_mask;
+  };
+  make_inner(4, 8, 9, 4u);
+  make_inner(5, 10, 11, 5u);
+  make_inner(6, 12, 13, 6u);
+  make_inner(7, 14, 15, 7u);
+  make_inner(2, 4, 5, 2u);
+  make_inner(3, 6, 7, 3u);
+  make_inner(1, 2, 3, 1u);
+  make_inner(0, 1, 16, 1u);
+
+  Profiler prof;
+  KernelGlobalsCPU base_kg{};
+  base_kg.lights.data = klights.data();
+  base_kg.lights.width = (int)klights.size();
+  base_kg.light_tree_emitters.data = kemitters.data();
+  base_kg.light_tree_emitters.width = (int)kemitters.size();
+  base_kg.light_tree_nodes.data = knodes.data();
+  base_kg.light_tree_nodes.width = (int)knodes.size();
+  base_kg.data.integrator.use_direct_light = 1;
+  base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.num_lights = 9;
+  base_kg.data.integrator.num_distant_lights = 1;
+  ThreadKernelGlobalsCPU kg(base_kg, nullptr, prof, 0);
+
+  const float3 P = make_float3(0.0f, 0.0f, 0.0f);
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+  const uint32_t test_masks[4] = {
+      0xFFFFFFFFu,         /* All visible */
+      0x0000000Fu,         /* Only local light 0 visible (lights 1..7 + distant occluded!) */
+      0x80000000u,         /* Only distant sun visible (all local lights occluded!) */
+      0x7FFFFFFFu,         /* All local visible, distant sun occluded */
+  };
+
+  for (uint32_t vis_mask : test_masks) {
+    /* 1. Exact probability mass conservation across all 9 emitters. */
+    double pdf_sum = 0.0;
+    float emitter_pdfs[9];
+    for (int e = 0; e < 9; ++e) {
+      emitter_pdfs[e] = light_tree_pdf<false>(&kg, P, N, 0.0f, 0u, 0, (uint)e, OBJECT_NONE, vis_mask);
+      TEST_EXPECT_TRUE(emitter_pdfs[e] > 0.0f);
+      pdf_sum += (double)emitter_pdfs[e];
+    }
+    TEST_EXPECT_NEAR(pdf_sum, 1.0, 1.0e-5);
+
+    /* 2. Exact ULP-level parity between light_tree_sample and light_tree_pdf + unbiasedness. */
+    double mc_sum = 0.0;
+    const int M = 4096;
+    for (int s = 0; s < M; ++s) {
+      const float r = ((float)s + 0.5f) / (float)M;
+      LightSample ls{};
+      TEST_EXPECT_TRUE(light_tree_sample<false>(&kg, r, P, N, 0.0f, OBJECT_NONE, 0, &ls, vis_mask));
+      TEST_EXPECT_TRUE(ls.emitter_id >= 0 && ls.emitter_id < 9);
+      TEST_EXPECT_NEAR(ls.pdf_selection, emitter_pdfs[ls.emitter_id], 1.0e-6);
+      TEST_EXPECT_TRUE(ls.vis_cluster_code == knodes[ls.emitter_id < 8 ? (8 + ls.emitter_id) : 16].vis_cluster_code);
+      mc_sum += 1.0 / (double)ls.pdf_selection;
+    }
+    /* E[1 / P(e)] == number of emitters (9.0) for any valid normalized discrete distribution! */
+    TEST_EXPECT_NEAR(mc_sum / (double)M, 9.0, 0.25);
+
+    /* 3. Verify strong visibility pruning when only light 0 is visible (min_importance == 0 case!). */
+    if (vis_mask == 0x0000000Fu) {
+      TEST_EXPECT_TRUE(emitter_pdfs[0] > 0.70f);
+    }
+    if (vis_mask == 0x80000000u) {
+      TEST_EXPECT_TRUE(emitter_pdfs[8] > 0.80f);
+    }
+  }
 }
 
 static void run_test_adversarial_defensive_ris_unbiasedness()
@@ -440,6 +718,16 @@ TEST(IntegratorGuidingStandalone, AdversarialDefensiveRISUnbiasedness)
 {
   run_test_adversarial_defensive_ris_unbiasedness();
 }
+
+TEST(IntegratorGuidingStandalone, LightTreeVisCASAndClusterCodes)
+{
+  run_test_light_tree_vis_cas_and_cluster_codes();
+}
+
+TEST(IntegratorGuidingStandalone, LightTreeVisSamplePDFSymmetry)
+{
+  run_test_light_tree_vis_sample_pdf_symmetry();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -451,6 +739,8 @@ int main()
   ccl::run_test_parallax_cas_and_thin_wall_isolation();
   ccl::run_test_em_training_and_kl_autogating();
   ccl::run_test_adversarial_defensive_ris_unbiasedness();
+  ccl::run_test_light_tree_vis_cas_and_cluster_codes();
+  ccl::run_test_light_tree_vis_sample_pdf_symmetry();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

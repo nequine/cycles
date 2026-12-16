@@ -420,6 +420,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
 
     const bool need_alloc = (dscene->guiding_coarse_read.size() != coarse_cap) ||
                             (dscene->guiding_cells_read.size() != fine_cap) ||
+                            (dscene->guiding_vis_stats.size() != fine_cap) ||
                             (dscene->guiding_coarse_read.device_pointer == 0);
     if (need_alloc) {
       memset(dscene->guiding_coarse_read.alloc(coarse_cap),
@@ -434,21 +435,27 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       memset(dscene->guiding_cells_write.alloc(fine_cap),
              0,
              (size_t)fine_cap * sizeof(GuidingWriteStats));
+      memset(dscene->guiding_vis_stats.alloc(fine_cap),
+             0,
+             (size_t)fine_cap * sizeof(GuidingVisStats));
       /* copy_to_device() binds MEM_GLOBAL pointers into KernelGlobals/KernelParams on all backends. */
       dscene->guiding_coarse_read.copy_to_device();
       dscene->guiding_coarse_write.copy_to_device();
       dscene->guiding_cells_read.copy_to_device();
       dscene->guiding_cells_write.copy_to_device();
+      dscene->guiding_vis_stats.copy_to_device();
       dscene->guiding_coarse_read.clear_modified();
       dscene->guiding_coarse_write.clear_modified();
       dscene->guiding_cells_read.clear_modified();
       dscene->guiding_cells_write.clear_modified();
+      dscene->guiding_vis_stats.clear_modified();
     }
     else if (reanchor) {
       dscene->guiding_coarse_read.zero_to_device();
       dscene->guiding_coarse_write.zero_to_device();
       dscene->guiding_cells_read.zero_to_device();
       dscene->guiding_cells_write.zero_to_device();
+      dscene->guiding_vis_stats.zero_to_device();
     }
   }
   else {
@@ -461,6 +468,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     dscene->guiding_coarse_write.free();
     dscene->guiding_cells_read.free();
     dscene->guiding_cells_write.free();
+    dscene->guiding_vis_stats.free();
   }
 
   kintegrator->sample_clamp_direct = (sample_clamp_direct == 0.0f) ? FLT_MAX :
@@ -570,6 +578,7 @@ void Integrator::device_free(Device * /*unused*/, DeviceScene *dscene, bool forc
   dscene->guiding_coarse_write.free_if_need_realloc(force_free);
   dscene->guiding_cells_read.free_if_need_realloc(force_free);
   dscene->guiding_cells_write.free_if_need_realloc(force_free);
+  dscene->guiding_vis_stats.free_if_need_realloc(force_free);
 }
 
 bool Integrator::is_modified() const

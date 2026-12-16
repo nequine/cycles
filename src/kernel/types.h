@@ -1725,10 +1725,20 @@ struct KernelLightTreeNode {
   /* Bits to skip in the bit trail, to skip nodes in for specialized trees. */
   uint8_t bit_skip;
 
+  /* Precomputed P3.2 Light-Tree visibility cluster code (1..63, or 0 for mesh subtrees). */
+  uint8_t vis_cluster_code;
+
   /* Padding. */
-  uint8_t pad[11];
+  uint8_t pad[2];
+
+  /* Precomputed P3.2 visibility bit slice (union of descendant cluster bits, 0 for mesh subtrees). */
+  uint32_t vis_mask;
+
+  /* Padding. */
+  uint8_t pad2[4];
 };
 static_assert_align(KernelLightTreeNode, 16);
+static_assert(sizeof(KernelLightTreeNode) == 80, "KernelLightTreeNode must remain 80 bytes");
 
 enum KernelVolumeControlFlag {
   KERNEL_VOLUME_CONTROL_NONE = 0,
@@ -1844,6 +1854,13 @@ typedef struct ccl_align(16) GuidingWriteStats {
   float pad2;
 } GuidingWriteStats;
 static_assert(sizeof(GuidingWriteStats) == 160, "GuidingWriteStats must be 160 bytes");
+
+/* Lock-free 32-byte per-fine-cell Light-Tree visibility accumulator (P3.2).
+ * Each byte holds: bit 7 (0x80) = sticky PASSED flag, bits 0..5 = saturating attempt count <= 32. */
+typedef struct ccl_align(16) GuidingVisStats {
+  uint32_t cluster_bytes[8];
+} GuidingVisStats;
+static_assert(sizeof(GuidingVisStats) == 32, "GuidingVisStats must be 32 bytes");
 
 struct KernelLightTreeEmitter {
   /* Bounding cone. */

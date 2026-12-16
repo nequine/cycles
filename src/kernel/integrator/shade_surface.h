@@ -314,6 +314,7 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
         (prev_h != GUIDING_CELL_INVALID && prev_scale > 0.0f && unlit_avg > 1.0e-8f) ?
             (prev_scale / unlit_avg) :
             0.0f;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
   }
 #endif
 
@@ -559,6 +560,16 @@ ccl_device
     const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
     const uint bounce = INTEGRATOR_STATE(state, path, bounce);
     const float3 rand_light = path_state_rng_3D(kg, rng_state, PRNG_LIGHT);
+#if defined(__KERNEL_GUIDING__)
+    const uint32_t vis_mask_cell =
+        ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+         kernel_data.integrator.use_guiding) ?
+            guiding_get_light_tree_vis_mask(kg,
+                                            INTEGRATOR_STATE(state, guiding, current_cell_idx)) :
+            0xFFFFFFFFu;
+#else
+    const uint32_t vis_mask_cell = 0xFFFFFFFFu;
+#endif
 
     if (!light_sample_from_position(kg,
                                     rand_light,
@@ -569,7 +580,8 @@ ccl_device
                                     sd->runtime_flag,
                                     bounce,
                                     path_flag,
-                                    &ls))
+                                    &ls,
+                                    vis_mask_cell))
     {
       return SHADER_EVAL_EMPTY;
     }
@@ -670,6 +682,10 @@ ccl_device
       ls.group,
       mnee_vertex_count,
       is_constant_light_shader);
+
+  if (mnee_vertex_count == 0) {
+    guiding_record_light_tree_attempt(kg, state, shadow_state, ls.vis_cluster_code);
+  }
 
   if (is_transmission) {
 #ifdef __VOLUME__

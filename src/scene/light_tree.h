@@ -249,6 +249,10 @@ struct LightTreeNode {
   LightTreeLightLink light_link;
   uint bit_trail;
   int object_id;
+  /* Precomputed P3.2 Light-Tree visibility cluster code (1..63) and 32-bit slice mask.
+   * Zero for mesh light subtrees (represented by their parent top-level leaf). */
+  uint32_t vis_mask = 0;
+  uint8_t vis_cluster_code = 0;
 
   /* A bitmask of `LightTreeNodeType`, as in the building process an instance node can also be a
    * leaf or an inner node. */

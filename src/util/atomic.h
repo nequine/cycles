@@ -181,7 +181,8 @@ template<class T> ccl_device_inline uint32_t atomic_fetch_and_dec_uint32(device 
   return atomic_fetch_sub_explicit((device metal::atomic_uint *)p, 1, metal::memory_order_relaxed);
 }
 
-template<class T> ccl_device_inline uint32_t atomic_fetch_and_or_uint32(device T *p, const int x)
+template<class T>
+ccl_device_inline uint32_t atomic_fetch_and_or_uint32(device T *p, const uint32_t x)
 {
   return atomic_fetch_or_explicit((device metal::atomic_uint *)p, x, metal::memory_order_relaxed);
 }
@@ -244,7 +245,7 @@ template<class T> ccl_device_inline uint32_t atomic_fetch_and_dec_uint32(threadg
 }
 
 template<class T>
-ccl_device_inline uint32_t atomic_fetch_and_or_uint32(threadgroup T *p, const int x)
+ccl_device_inline uint32_t atomic_fetch_and_or_uint32(threadgroup T *p, const uint32_t x)
 {
   return atomic_fetch_or_explicit(
       (threadgroup metal::atomic_uint *)p, x, metal::memory_order_relaxed);

@@ -443,6 +443,51 @@ LightTreeNode *LightTree::build(Scene *scene, DeviceScene *dscene)
    * try to use the same root as the default tree. */
   root_->light_link.shareable = false;
 
+  /* Precompute top-level P3.2 visibility cluster codes (1..63) and 32-bit slice masks.
+   * Distant light leaf reserves bit 31 (cluster code 63) whenever distant lights exist;
+   * the local + mesh light subtree occupies bits 0..30 (or 0..31 when no distant lights exist).
+   * Mesh subtrees keep vis_mask = 0 and vis_cluster_code = 0 so top-level masks never alias
+   * onto per-triangle mesh subtrees. */
+  const bool has_distant = (num_distant_lights > 0);
+  LightTreeNode *local_root = root_->get_inner().children[left].get();
+  LightTreeNode *distant_root = root_->get_inner().children[right].get();
+  if (distant_root && has_distant) {
+    distant_root->vis_cluster_code = 63u;
+    distant_root->vis_mask = 0x80000000u;
+  }
+  if (local_root) {
+    auto assign_local_vis = [&](auto &&self,
+                                LightTreeNode *node,
+                                const uint32_t depth,
+                                const uint32_t prefix) -> void {
+      const uint32_t d = (depth < 5u) ? depth : 5u;
+      uint32_t p = prefix & ((1u << d) - 1u);
+      if (d == 5u && has_distant && p == 31u) {
+        p = 30u;
+      }
+      node->vis_cluster_code = (uint8_t)((1u << d) | p);
+      const uint32_t span = 1u << (5u - d);
+      const uint32_t base = p << (5u - d);
+      const uint32_t raw_mask = (span >= 32u) ? 0xFFFFFFFFu : (((1u << span) - 1u) << base);
+      node->vis_mask = has_distant ? (raw_mask & 0x7FFFFFFFu) : raw_mask;
+      if (node->is_inner()) {
+        const uint32_t next_d = (depth < 5u) ? (depth + 1u) : 5u;
+        const uint32_t left_p = (depth < 5u) ? (prefix << 1u) : p;
+        const uint32_t right_p = (depth < 5u) ? ((prefix << 1u) | 1u) : p;
+        if (node->get_inner().children[left]) {
+          self(self, node->get_inner().children[left].get(), next_d, left_p);
+        }
+        if (node->get_inner().children[right]) {
+          self(self, node->get_inner().children[right].get(), next_d, right_p);
+        }
+      }
+    };
+    assign_local_vis(assign_local_vis, local_root, 0u, 0u);
+  }
+  root_->vis_cluster_code = 1u;
+  root_->vis_mask = (local_root ? local_root->vis_mask : 0u) |
+                    (distant_root ? distant_root->vis_mask : 0u);
+
   std::move(distant_lights_.begin(), distant_lights_.end(), std::back_inserter(emitters_));
 
   return root_.get();
