@@ -373,23 +373,28 @@ static void run_test_light_tree_vis_cas_and_cluster_codes()
   TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(31u, false) == 0xC0000000u);
   TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(31u, true) == 0x40000000u);
 
-  /* 2. Commutative word merge saturation check. */
-  const uint32_t wa = (25u) | ((0x80u | 12u) << 8u) | (5u << 16u) | (32u << 24u);
-  const uint32_t wb = (20u) | (30u << 8u) | ((0x80u | 6u) << 16u) | (10u << 24u);
+  /* 2. Commutative word merge saturation check (4-bit attempts [0..15] + 4-bit passes [0..15]). */
+  const uint32_t wa = (0x0Au) | (0x48u << 8u) | (0x25u << 16u) | (0x0Fu << 24u);
+  const uint32_t wb = (0x0Au) | (0x8Cu << 8u) | (0x36u << 16u) | (0x0Au << 24u);
   const uint32_t mab = guiding_merge_vis_stats_word(wa, wb);
   const uint32_t mba = guiding_merge_vis_stats_word(wb, wa);
   TEST_EXPECT_TRUE(mab == mba);
-  TEST_EXPECT_TRUE((mab & 0xFFu) == 32u);
-  TEST_EXPECT_TRUE(((mab >> 8u) & 0xFFu) == (0x80u | 32u));
-  TEST_EXPECT_TRUE(((mab >> 16u) & 0xFFu) == (0x80u | 11u));
-  TEST_EXPECT_TRUE(((mab >> 24u) & 0xFFu) == 32u);
+  /* lane 0: att=10+10->15, pas=0 */
+  TEST_EXPECT_TRUE((mab & 0xFFu) == 0x0Fu);
+  /* lane 1: att=8+12=20->15, pas=4+8=12 -> scaled (12*15+10)/20 = 9 */
+  TEST_EXPECT_TRUE(((mab >> 8u) & 0xFFu) == ((9u << 4u) | 15u));
+  /* lane 2: att=5+6=11, pas=2+3=5 (unscaled) */
+  TEST_EXPECT_TRUE(((mab >> 16u) & 0xFFu) == ((5u << 4u) | 11u));
+  /* lane 3: att=15+10->15, pas=0 */
+  TEST_EXPECT_TRUE(((mab >> 24u) & 0xFFu) == 0x0Fu);
 
-  /* 3. 8-thread carry-free saturating 32-bit CAS hammer (6,000 misses -> stops at 32, 0 carry!). */
+  /* 3. 8-thread carry-free saturating 32-bit CAS hammer (6,000 misses -> stops at 15, 0 carry!). */
   std::vector<GuidingCoarseCell> cread(64);
   std::vector<GuidingCoarseStats> cwrite(64);
   std::vector<GuidingReadCell> fread(256);
   std::vector<GuidingWriteStats> fwrite(256);
   std::vector<GuidingVisStats> vstats(256);
+  std::vector<GuidingVisRead> vread(256);
   Profiler prof;
   KernelGlobalsCPU base_kg{};
   base_kg.guiding_coarse_read.data = cread.data();
@@ -402,6 +407,8 @@ static void run_test_light_tree_vis_cas_and_cluster_codes()
   base_kg.guiding_cells_write.width = (int)fwrite.size();
   base_kg.guiding_vis_stats.data = vstats.data();
   base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_vis_read.data = vread.data();
+  base_kg.guiding_vis_read.width = (int)vread.size();
   base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
   base_kg.data.integrator.use_guiding = 1;
   base_kg.data.integrator.use_guiding_adrrs = 1;
@@ -427,20 +434,17 @@ static void run_test_light_tree_vis_cas_and_cluster_codes()
       IntegratorStateCPU st{};
       st.guiding.current_cell_idx = h;
       st.guiding.prev_cell_idx = GUIDING_CELL_INVALID; /* Bounce-0 primary hit! */
+      st.shadow.shadow_path.flag = 0u;
+      st.shadow.shadow_path.throughput = one_spectrum();
+      st.shadow.shadow_guiding.parent_cell_idx = GUIDING_CELL_INVALID;
+      st.shadow.shadow_guiding.parent_splat_scale = 0.0f;
       for (int i = 0; i < 750; ++i) {
         guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 32u | 0u); /* 6000 misses on c=0 */
-        guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 32u | 2u); /* 6000 misses on c=2 */
+        guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 32u | 2u); /* 100% passes on c=2 */
+        guiding_record_direct_light(&kg, &st.shadow);
         guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 63u);      /* 6000 misses on distant */
       }
-      if (t == 7) {
-        /* Late sticky pass on cluster 2 after saturation, on bounce-0 (parent_cell_idx == INVALID)! */
-        st.shadow.shadow_path.flag = 0u;
-        st.shadow.shadow_path.throughput = one_spectrum();
-        st.shadow.shadow_guiding.parent_cell_idx = GUIDING_CELL_INVALID;
-        st.shadow.shadow_guiding.parent_splat_scale = 0.0f;
-        guiding_record_light_tree_attempt(&kg, &st, &st.shadow, 32u | 2u);
-        guiding_record_direct_light(&kg, &st.shadow);
-      }
+      (void)t;
     });
   }
   for (auto &th : pool) {
@@ -448,22 +452,37 @@ static void run_test_light_tree_vis_cas_and_cluster_codes()
   }
 
   const uint32_t w0 = vstats[cidx].cluster_bytes[0];
-  TEST_EXPECT_TRUE((w0 & 0xFFu) == GUIDING_VIS_MAX_ATTEMPTS);           /* c=0 saturated at 32, 0x80 == 0 */
-  TEST_EXPECT_TRUE(((w0 >> 8u) & 0xFFu) == 0u);                         /* c=1 received 0 carry bleed */
-  TEST_EXPECT_TRUE(((w0 >> 16u) & 0xFFu) == (0x80u | GUIDING_VIS_MAX_ATTEMPTS)); /* c=2 sticky pass + 32 */
+  TEST_EXPECT_TRUE((w0 & 0xFFu) == GUIDING_VIS_MAX_ATTEMPTS); /* c=0: att=15, pas=0 */
+  TEST_EXPECT_TRUE(((w0 >> 8u) & 0xFFu) == 0u);               /* c=1: 0 carry bleed */
+  const uint32_t c2_byte = (w0 >> 16u) & 0xFFu;
+  TEST_EXPECT_TRUE((c2_byte & 0x0Fu) == GUIDING_VIS_MAX_ATTEMPTS); /* c=2: att=15 */
+  TEST_EXPECT_TRUE(((c2_byte >> 4u) & 0x0Fu) >= 12u &&
+                   ((c2_byte >> 4u) & 0x0Fu) <= GUIDING_VIS_MAX_ATTEMPTS); /* c=2: pas<=att */
   TEST_EXPECT_TRUE(((vstats[cidx].cluster_bytes[7] >> 24u) & 0xFFu) == GUIDING_VIS_MAX_ATTEMPTS);
+  /* Once saturated:
+   *  - 0/15 occluded cluster (c=0) stops recording attempts (ATTEMPT_RECORDED_BIT==0) while
+   *    returning RESCUE_ZERO_PASS_BIT so a rare passing exploration ray can rescue false pruning.
+   *  - Saturated passed cluster (c=2) returns 0u (zero atomics in both attempt and pass). */
+  const uint32_t c0_sat = guiding_record_light_tree_attempt_cell(&kg, cidx, 32u | 0u);
+  TEST_EXPECT_TRUE((c0_sat & GUIDING_VIS_ATTEMPT_RECORDED_BIT) == 0u);
+  TEST_EXPECT_TRUE((c0_sat & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u);
+  TEST_EXPECT_TRUE(guiding_record_light_tree_attempt_cell(&kg, cidx, 32u | 2u) == 0u);
 
-  /* 4. EM M-step updates light_tree_vis_mask even with 0 vMF splats (bounce-0 direct-light cell). */
+  /* 4. EM M-step updates light_tree_vis_mask + GuidingVisRead even with 0 vMF splats. */
   integrator_guiding_update_em(&kg, (int)cidx, 4);
   const uint32_t mask = fread[cidx].light_tree_vis_mask;
-  TEST_EXPECT_TRUE((mask & (1u << 0u)) == 0u);  /* c=0 occluded -> cleared */
-  TEST_EXPECT_TRUE((mask & (1u << 1u)) != 0u);  /* c=1 untested -> stays visible */
-  TEST_EXPECT_TRUE((mask & (1u << 2u)) != 0u);  /* c=2 sticky-passed -> stays visible */
-  TEST_EXPECT_TRUE((mask & 0x80000000u) == 0u); /* c=31 distant occluded -> cleared */
+  TEST_EXPECT_TRUE((mask & (1u << 0u)) == 0u);  /* c=0 occluded -> q=0 (bit cleared) */
+  TEST_EXPECT_TRUE((mask & (1u << 1u)) != 0u);  /* c=1 untested -> q=15 (stays full) */
+  TEST_EXPECT_TRUE((mask & 0x80000000u) == 0u); /* c=31 distant occluded -> q=0 */
+  const GuidingVisRead vr = guiding_get_light_tree_vis_nibbles(&kg, h, mask);
+  TEST_EXPECT_TRUE((vr.words[0] & 0xFu) == 0u);
+  TEST_EXPECT_TRUE(((vr.words[0] >> 4u) & 0xFu) == 15u);
+  TEST_EXPECT_TRUE(((vr.words[0] >> 8u) & 0xFu) >= 12u);
+  TEST_EXPECT_TRUE(((vr.words[3] >> 28u) & 0xFu) == 0u);
 
   /* 5. All-32-occluded fallback restores 0xFFFFFFFFu so traversal stays well-conditioned. */
   for (uint32_t w = 0u; w < 8u; ++w) {
-    vstats[cidx].cluster_bytes[w] = 0x10101010u; /* 16 misses, 0 sticky pass on every cluster */
+    vstats[cidx].cluster_bytes[w] = 0x0F0F0F0Fu; /* 15 misses, 0 passes on every cluster */
   }
   integrator_guiding_update_em(&kg, (int)cidx, 8);
   TEST_EXPECT_TRUE(fread[cidx].light_tree_vis_mask == 0xFFFFFFFFu);
@@ -1749,6 +1768,314 @@ static void run_test_tier1_overhead_elimination()
   }
 }
 
+static void run_test_tier2_precision_and_coherence()
+{
+  /* 1. Compact struct sizes & exact product identity check (Tier 2.4). */
+  TEST_EXPECT_TRUE(sizeof(GuidingSurfaceDist) <= 72);
+  TEST_EXPECT_TRUE(sizeof(GuidingVisRead) == 16);
+  TEST_EXPECT_TRUE(sizeof(GuidingWriteStats) == 160);
+
+  /* 2. Hemispherical cosine mean boundary checks (Tier 2.1). */
+  TEST_EXPECT_NEAR(guiding_vmf_hemi_cos_mean(0.0f, 0.5f), 0.25f, 1.0e-5f);
+  TEST_EXPECT_NEAR(guiding_vmf_hemi_cos_mean(512.0f, 0.8f), 0.8f, 5.0e-3f);
+  TEST_EXPECT_TRUE(guiding_vmf_hemi_cos_mean(512.0f, -0.8f) < 0.01f);
+
+  /* 3. Variance-optimal 1D Newton per-cell alpha:
+   *    (a) Narrow bright doorway splats drive alpha UP toward GUIDING_ALPHA_MAX.
+   *    (b) Mismatched/off-lobe bright splats (where guiding hurts variance) drive alpha DOWN
+   *        and trigger variance-based auto-gating. */
+  constexpr uint32_t kCoarseCap = 64u;
+  constexpr uint32_t kFineCap = 256u;
+  std::vector<GuidingCoarseCell> cread(kCoarseCap);
+  std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+  std::vector<GuidingReadCell> fread(kFineCap);
+  std::vector<GuidingWriteStats> fwrite(kFineCap);
+  std::vector<GuidingVisStats> vstats(kFineCap);
+  std::vector<GuidingVisRead> vread(kFineCap);
+  std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.surface_guiding_probability = 0.5f;
+  base_kg.data.integrator.guiding_auto_gate_kl = 0.42f;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+  base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_vis_read.data = vread.data();
+  base_kg.guiding_vis_read.width = (int)vread.size();
+  base_kg.guiding_em_summary.data = summary.data();
+  base_kg.guiding_em_summary.width = (int)summary.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 N_up = make_float3(0.0f, 1.0f, 0.0f);
+  const float3 door_dir = safe_normalize(make_float3(0.55f, 0.72f, 0.42f));
+  float3 door_center = zero_float3();
+  const uint32_t h_door = guiding_resolve_cell(
+      kg, make_float3(0.25f, 0.25f, 0.25f), N_up, false, true, &door_center);
+  TEST_EXPECT_TRUE(h_door != GUIDING_CELL_INVALID);
+  const uint32_t idx_door = GUIDING_HANDLE_GET_INDEX(h_door);
+
+  /* Wave 1: train narrow doorway lobe. */
+  for (int i = 0; i < 64; ++i) {
+    guiding_splat_radiance(kg, h_door, guiding_oct_encode(door_dir), 5.0f, 20.0f, true);
+  }
+  fwrite[idx_door].num_queries = 64u;
+  integrator_guiding_update_em(kg, (int)idx_door, 4);
+  const float alpha_w1 = fread[idx_door].guiding_alpha;
+  TEST_EXPECT_TRUE(alpha_w1 > 0.20f);
+
+  /* Verify exact algebraic product identity for O(1) rad_pdf against direct 6-lobe PDF! */
+  GuidingSurfaceDist sdist{};
+  TEST_EXPECT_TRUE(guiding_surface_dist_init(
+      kg, h_door, door_center, door_center, N_up, 2.1885f, 1.0f, 1.0f, &sdist));
+  {
+    const float3 probe_dirs[3] = {
+        door_dir, safe_normalize(N_up + 0.3f * door_dir), safe_normalize(make_float3(-0.3f, 0.9f, 0.2f))};
+    for (int p = 0; p < 3; ++p) {
+      float direct_rad = 0.0f;
+      for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+        const GuidingVMFLobe l = fread[idx_door].lobes[k];
+        direct_rad += l.weight * guiding_vmf_pdf(guiding_oct_decode(l.mu_oct), l.kappa, probe_dirs[p]);
+      }
+      const float fast_rad = guiding_surface_dist_rad_pdf(kg, &sdist, probe_dirs[p]);
+      const float rel_err = fabsf(fast_rad - direct_rad) / fmaxf(direct_rad, 1.0e-3f);
+      TEST_EXPECT_TRUE(rel_err < 0.04f);
+    }
+  }
+
+  /* Wave 2 & 3: consistent doorway splats push Newton alpha higher toward GUIDING_ALPHA_MAX. */
+  for (int w = 0; w < 2; ++w) {
+    for (int i = 0; i < 64; ++i) {
+      guiding_splat_radiance(kg, h_door, guiding_oct_encode(door_dir), 5.0f, 20.0f, true);
+    }
+    fwrite[idx_door].num_queries = 64u;
+    integrator_guiding_update_em(kg, (int)idx_door, 8 << w);
+  }
+  TEST_EXPECT_TRUE(fread[idx_door].guiding_alpha > alpha_w1);
+  TEST_EXPECT_TRUE(fread[idx_door].guiding_alpha >= 0.75f);
+
+  /* (b) Cell where guiding lobe points to +X but all bright radiance actually arrives from -X
+   *     (p_g << p_b): Newton derivative S'(alpha) > 0 must drive alpha down and gate off! */
+  const uint32_t h_bad = guiding_resolve_cell(
+      kg, make_float3(4.25f, 0.25f, 0.25f), N_up, false, true, nullptr);
+  TEST_EXPECT_TRUE(h_bad != GUIDING_CELL_INVALID);
+  const uint32_t idx_bad = GUIDING_HANDLE_GET_INDEX(h_bad);
+  const float3 lobe_wrong = safe_normalize(make_float3(0.85f, 0.52f, 0.0f));
+  const float3 light_opp = safe_normalize(make_float3(-0.85f, 0.52f, 0.0f));
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    fread[idx_bad].lobes[k].mu_oct = guiding_oct_encode(lobe_wrong);
+    fread[idx_bad].lobes[k].kappa = 25.0f;
+    fread[idx_bad].lobes[k].weight = (k == 0) ? 0.99f : 0.002f;
+    fread[idx_bad].lobes[k].inv_mean_dist = 0.0f;
+  }
+  fread[idx_bad].flags = GUIDING_CELL_FLAG_TRAINED;
+  fread[idx_bad].sample_count = 32.0f;
+  fread[idx_bad].irradiance_est = 2.0f;
+  fread[idx_bad].indirect_irradiance_est = 2.0f;
+  fread[idx_bad].guiding_alpha = 0.22f;
+  for (int i = 0; i < 48; ++i) {
+    guiding_splat_radiance(kg, h_bad, guiding_oct_encode(light_opp), 10.0f, 10.0f, true);
+  }
+  fwrite[idx_bad].num_queries = 48u;
+  integrator_guiding_update_em(kg, (int)idx_bad, 8);
+  TEST_EXPECT_TRUE(fread[idx_bad].guiding_alpha < 0.01f);
+  TEST_EXPECT_TRUE((fread[idx_bad].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
+
+  /* 4. Stratified ADRRS Splitting (Tier 2.2):
+   *    - Bijection & uniformity across k in {2, 3, 4}
+   *    - 2x2 grid coverage at K=4
+   *    - Exact zero-bias & >3x variance reduction on smooth 2D integral. */
+  for (int k = 2; k <= 4; ++k) {
+    int counts[4] = {0, 0, 0, 0};
+    for (uint32_t s = 0; s < 1200u; ++s) {
+      uint32_t seen = 0u;
+      for (int i = 0; i < k; ++i) {
+        const int p = adrrs_permute_index(i, k, hash_hp_seeded_uint(s, 0x1234567u * (uint32_t)k));
+        TEST_EXPECT_TRUE(p >= 0 && p < k);
+        seen |= (1u << p);
+        if (i == 0) {
+          counts[p]++;
+        }
+      }
+      TEST_EXPECT_TRUE(seen == ((1u << k) - 1u));
+    }
+    const float expected = 1200.0f / (float)k;
+    for (int b = 0; b < k; ++b) {
+      TEST_EXPECT_TRUE(fabsf((float)counts[b] - expected) < 60.0f);
+    }
+  }
+
+  /* 2D Monte Carlo unbiasedness + variance reduction at K=4:
+   *   I = integral_{[0,1]^2} sin(0.5 * pi * x) * cos(0.5 * pi * y) dx dy = (2/pi)^2 = 4/pi^2. */
+  const double exact_I = 4.0 / (double(M_PI_F) * double(M_PI_F));
+  constexpr int N_TRIALS = 8000;
+  double sum_strat = 0.0, sum2_strat = 0.0;
+  double sum_indep = 0.0, sum2_indep = 0.0;
+  uint32_t rng = 0x51A7F1EDu;
+  auto next_u = [&]() -> float {
+    rng = rng * 1664525u + 1013904223u;
+    return float(rng >> 8u) * (1.0f / 16777216.0f);
+  };
+  for (int t = 0; t < N_TRIALS; ++t) {
+    const uint32_t s_seed = hash_hp_seeded_uint((uint32_t)t, 0xCAFEBABEu);
+    double est_s = 0.0;
+    double est_i = 0.0;
+    uint32_t quad_mask = 0u;
+    for (int i = 0; i < 4; ++i) {
+      const float2 u_raw = make_float2(next_u(), next_u());
+      const float2 u_st = adrrs_stratify_2D(u_raw, i, 4, s_seed);
+      quad_mask |= (1u << (((u_st.x >= 0.5f) ? 1u : 0u) | ((u_st.y >= 0.5f) ? 2u : 0u)));
+      est_s += 0.25 * double(sinf(0.5f * M_PI_F * u_st.x) * cosf(0.5f * M_PI_F * u_st.y));
+      est_i += 0.25 * double(sinf(0.5f * M_PI_F * u_raw.x) * cosf(0.5f * M_PI_F * u_raw.y));
+    }
+    TEST_EXPECT_TRUE(quad_mask == 0xFu);
+    sum_strat += est_s;
+    sum2_strat += est_s * est_s;
+    sum_indep += est_i;
+    sum2_indep += est_i * est_i;
+  }
+  const double mean_s = sum_strat / double(N_TRIALS);
+  const double var_s = (sum2_strat / double(N_TRIALS)) - mean_s * mean_s;
+  const double mean_i = sum_indep / double(N_TRIALS);
+  const double var_i = (sum2_indep / double(N_TRIALS)) - mean_i * mean_i;
+  const double se_s = std::sqrt(var_s / double(N_TRIALS));
+  TEST_EXPECT_TRUE(std::abs(mean_s - exact_I) < 3.5 * se_s);
+  TEST_EXPECT_TRUE(var_i > 3.0 * var_s);
+
+  /* 5. 4-Bit Fractional Light-Tree Visibility (Tier 2.3):
+   *    Verify monotonic quantization (0/15 < 3/15 < 8/15 < 15/15) AND exact sample/PDF symmetry
+   *    on a partial-occlusion cluster (20% visible) vs a 100%-visible cluster. */
+  const uint32_t h_vis = guiding_resolve_cell(
+      kg, make_float3(-3.25f, 0.25f, 0.25f), N_up, false, true, nullptr);
+  TEST_EXPECT_TRUE(h_vis != GUIDING_CELL_INVALID);
+  const uint32_t idx_vis = GUIDING_HANDLE_GET_INDEX(h_vis);
+  /* Pack cluster 0: 0/15, cluster 1: 3/15, cluster 2: 8/15, cluster 3: 15/15. */
+  vstats[idx_vis].cluster_bytes[0] = (0x0Fu) | (0x3Fu << 8u) | (0x8Fu << 16u) | (0xFFu << 24u);
+  integrator_guiding_update_em(kg, (int)idx_vis, 8);
+  const uint32_t vm = fread[idx_vis].light_tree_vis_mask;
+  TEST_EXPECT_TRUE(vm != 0xFFFFFFFFu);
+  const GuidingVisRead vq = guiding_get_light_tree_vis_nibbles(kg, h_vis, vm);
+  const float fv0 = light_tree_eval_vis_nibbles(vq, 1u << 0u);
+  const float fv1 = light_tree_eval_vis_nibbles(vq, 1u << 1u);
+  const float fv2 = light_tree_eval_vis_nibbles(vq, 1u << 2u);
+  const float fv3 = light_tree_eval_vis_nibbles(vq, 1u << 3u);
+  TEST_EXPECT_NEAR(fv0, GUIDING_LIGHT_VIS_FLOOR, 1.0e-5f);
+  /* Cauchy-Schwarz sqrt(p_vis): sqrt(3.75/15.75) ~= 0.488, sqrt(8.75/15.75) ~= 0.745. */
+  TEST_EXPECT_TRUE(fv1 > 0.40f && fv1 < 0.58f);
+  TEST_EXPECT_TRUE(fv2 > 0.65f && fv2 < 0.85f);
+  TEST_EXPECT_NEAR(fv3, 1.0f, 1.0e-5f);
+  TEST_EXPECT_TRUE(fv0 < fv1 && fv1 < fv2 && fv2 < fv3);
+
+  /* Verify per-cell max-normalization & one-time zero-pass false-pruning rescue:
+   * A cell with cluster 0 at 0/15 and cluster 1 at 3/15 (only visible cluster) must normalize
+   * cluster 1 to 1.0 (full 20:1 pruning vs cluster 0), and a saturated 0/15 cluster must emit
+   * GUIDING_VIS_RESCUE_ZERO_PASS_BIT and transition 0/15 -> 1/15 once when a shadow ray passes. */
+  const uint32_t h_vis2 = guiding_resolve_cell(
+      kg, make_float3(-5.25f, 0.25f, 0.25f), N_up, false, true, nullptr);
+  TEST_EXPECT_TRUE(h_vis2 != GUIDING_CELL_INVALID);
+  const uint32_t idx_vis2 = GUIDING_HANDLE_GET_INDEX(h_vis2);
+  vstats[idx_vis2].cluster_bytes[0] = (0x0Fu) | (0x3Fu << 8u);
+  integrator_guiding_update_em(kg, (int)idx_vis2, 8);
+  const uint32_t vm2 = fread[idx_vis2].light_tree_vis_mask;
+  const GuidingVisRead vq2 = guiding_get_light_tree_vis_nibbles(kg, h_vis2, vm2);
+  TEST_EXPECT_NEAR(light_tree_eval_vis_nibbles(vq2, 1u << 0u), GUIDING_LIGHT_VIS_FLOOR, 1.0e-5f);
+  TEST_EXPECT_NEAR(light_tree_eval_vis_nibbles(vq2, 1u << 1u), 1.0f, 1.0e-5f);
+  const uint32_t rflags = guiding_record_light_tree_attempt_cell(kg, idx_vis2, 32u);
+  TEST_EXPECT_TRUE((rflags & GUIDING_VIS_ATTEMPT_RECORDED_BIT) == 0u);
+  TEST_EXPECT_TRUE((rflags & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u);
+  guiding_record_light_tree_pass_cell(kg, idx_vis2, 32u, true);
+  TEST_EXPECT_TRUE((vstats[idx_vis2].cluster_bytes[0] & 0xFFu) == 0x1Fu);
+  /* Subsequent attempts on rescued 1/15 cluster must incur zero atomics (flags == 0). */
+  TEST_EXPECT_TRUE(guiding_record_light_tree_attempt_cell(kg, idx_vis2, 32u) == 0u);
+
+  /* Verify exact discrete PDF conservation & sample/PDF parity with fractional GuidingVisRead. */
+  std::vector<KernelLight> klights(2);
+  std::vector<KernelLightTreeEmitter> kemitters(2);
+  std::vector<KernelLightTreeNode> knodes(3);
+  memset(klights.data(), 0, klights.size() * sizeof(KernelLight));
+  memset(kemitters.data(), 0, kemitters.size() * sizeof(KernelLightTreeEmitter));
+  memset(knodes.data(), 0, knodes.size() * sizeof(KernelLightTreeNode));
+  for (int i = 0; i < 2; ++i) {
+    klights[i].type = LIGHT_POINT;
+    klights[i].co = make_float3((i == 0) ? -2.0f : 2.0f, 3.0f, 0.0f);
+    klights[i].object_id = i;
+    klights[i].strength[0] = klights[i].strength[1] = klights[i].strength[2] = 10.0f;
+    klights[i].spot.radius = 0.2f;
+    kemitters[i].theta_o = M_PI_F;
+    kemitters[i].theta_e = M_PI_2_F;
+    kemitters[i].energy = 10.0f;
+    kemitters[i].light.id = ~i;
+    kemitters[i].object_id = i;
+    kemitters[i].bit_trail = i;
+    knodes[1 + i].type = LIGHT_TREE_LEAF;
+    knodes[1 + i].energy = 10.0f;
+    knodes[1 + i].num_emitters = 1;
+    knodes[1 + i].leaf.first_emitter = i;
+    knodes[1 + i].bbox.min = klights[i].co - make_float3(0.2f);
+    knodes[1 + i].bbox.max = klights[i].co + make_float3(0.2f);
+    knodes[1 + i].bcone.axis = make_float3(0.0f, -1.0f, 0.0f);
+    knodes[1 + i].bcone.theta_o = M_PI_F;
+    knodes[1 + i].bcone.theta_e = M_PI_2_F;
+    knodes[1 + i].vis_cluster_code = (uint8_t)(32u + i);
+    knodes[1 + i].vis_mask = (i == 0) ? (1u << 1u) : (1u << 3u); /* 20%-vis vs 100%-vis */
+  }
+  knodes[0].type = LIGHT_TREE_INNER;
+  knodes[0].energy = 20.0f;
+  knodes[0].inner.left_child = 1;
+  knodes[0].inner.right_child = 2;
+  knodes[0].bbox.min = make_float3(-2.2f, 2.8f, -0.2f);
+  knodes[0].bbox.max = make_float3(2.2f, 3.2f, 0.2f);
+  knodes[0].bcone.axis = make_float3(0.0f, -1.0f, 0.0f);
+  knodes[0].bcone.theta_o = M_PI_F;
+  knodes[0].bcone.theta_e = M_PI_2_F;
+  knodes[0].vis_cluster_code = 1u;
+  knodes[0].vis_mask = knodes[1].vis_mask | knodes[2].vis_mask;
+
+  KernelGlobalsCPU lt_base{};
+  lt_base.lights.data = klights.data();
+  lt_base.lights.width = (int)klights.size();
+  lt_base.light_tree_emitters.data = kemitters.data();
+  lt_base.light_tree_emitters.width = (int)kemitters.size();
+  lt_base.light_tree_nodes.data = knodes.data();
+  lt_base.light_tree_nodes.width = (int)knodes.size();
+  lt_base.data.integrator.use_direct_light = 1;
+  lt_base.data.integrator.use_light_tree = 1;
+  ThreadKernelGlobalsCPU lt_kg(lt_base, nullptr, prof, 0);
+
+  const float p0 = light_tree_pdf<false>(&lt_kg, zero_float3(), N_up, 0.0f, 0u, 0, 0u, OBJECT_NONE, vm, vq);
+  const float p1 = light_tree_pdf<false>(&lt_kg, zero_float3(), N_up, 0.0f, 0u, 0, 1u, OBJECT_NONE, vm, vq);
+  TEST_EXPECT_NEAR(p0 + p1, 1.0f, 1.0e-5f);
+  /* 20%-visible cluster must receive ~fv1 / (fv1 + 1.0) ~ 19% weight (NOT binary 50%!). */
+  TEST_EXPECT_NEAR(p0, fv1 / (fv1 + fv3), 1.0e-5f);
+  for (int s = 0; s < 32; ++s) {
+    LightSample ls{};
+    const float r = ((float)s + 0.5f) / 32.0f;
+    TEST_EXPECT_TRUE(light_tree_sample<false>(&lt_kg, r, zero_float3(), N_up, 0.0f, OBJECT_NONE, 0, &ls, vm, vq));
+    const float expected_p = (ls.emitter_id == 0) ? p0 : p1;
+    TEST_EXPECT_NEAR(ls.pdf_selection, expected_p, 1.0e-6f);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -1814,6 +2141,11 @@ TEST(IntegratorGuidingStandalone, Tier1OverheadElimination)
 {
   run_test_tier1_overhead_elimination();
 }
+
+TEST(IntegratorGuidingStandalone, Tier2PrecisionAndCoherence)
+{
+  run_test_tier2_precision_and_coherence();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -1834,6 +2166,7 @@ int main()
   ccl::run_test_dwivedi_sss_illumination_steering_unbiasedness();
   ccl::run_test_p35_runtime_flags_summary_and_cloud_cutoff();
   ccl::run_test_tier1_overhead_elimination();
+  ccl::run_test_tier2_precision_and_coherence();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

@@ -562,14 +562,19 @@ ccl_device
     const uint bounce = INTEGRATOR_STATE(state, path, bounce);
     const float3 rand_light = path_state_rng_3D(kg, rng_state, PRNG_LIGHT);
 #if defined(__KERNEL_GUIDING__)
+    const uint32_t vis_cell_handle = INTEGRATOR_STATE(state, guiding, current_cell_idx);
     const uint32_t vis_mask_cell =
         ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
          kernel_data.integrator.use_guiding) ?
-            guiding_get_light_tree_vis_mask(kg,
-                                            INTEGRATOR_STATE(state, guiding, current_cell_idx)) :
+            guiding_get_light_tree_vis_mask(kg, vis_cell_handle) :
             0xFFFFFFFFu;
+    const GuidingVisRead vis_q_cell =
+        (vis_mask_cell != 0xFFFFFFFFu) ?
+            guiding_get_light_tree_vis_nibbles(kg, vis_cell_handle, vis_mask_cell) :
+            GuidingVisRead{{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
 #else
     const uint32_t vis_mask_cell = 0xFFFFFFFFu;
+    const GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
 #endif
 
     if (!light_sample_from_position(kg,
@@ -582,7 +587,8 @@ ccl_device
                                     bounce,
                                     path_flag,
                                     &ls,
-                                    vis_mask_cell))
+                                    vis_mask_cell,
+                                    vis_q_cell))
     {
       return SHADER_EVAL_EMPTY;
     }
@@ -730,7 +736,10 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     ccl_private ShaderData *sd,
     const ccl_private RNGState *rng_state,
     const ccl_private GuidingSurfaceDist *guiding_dist = nullptr,
-    ccl_private float *out_sampled_alpha = nullptr)
+    ccl_private float *out_sampled_alpha = nullptr,
+    const int split_i = 0,
+    const int num_splits = 1,
+    const uint32_t split_seed = 0u)
 {
   if (out_sampled_alpha != nullptr) {
     *out_sampled_alpha = 0.0f;
@@ -741,6 +750,15 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   }
 
   float3 rand_bsdf = path_state_rng_3D(kg, rng_state, PRNG_SURFACE_BSDF);
+#if defined(__KERNEL_GUIDING__)
+  if (num_splits > 1) {
+    rand_bsdf = adrrs_stratify_3D(rand_bsdf, split_i, num_splits, split_seed);
+  }
+#else
+  (void)split_i;
+  (void)num_splits;
+  (void)split_seed;
+#endif
   const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(sd, &rand_bsdf);
 
 #ifdef __SUBSURFACE__
@@ -767,10 +785,13 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   float bsdf_avg_roughness_squared = 0.0f;
 
 #if defined(__KERNEL_GUIDING__)
-  const float rand_bsdf_guiding =
-      (guiding_dist != nullptr && guiding_dist->valid) ?
-          path_state_rng_1D(kg, rng_state, PRNG_SURFACE_BSDF_GUIDING) :
-          1.0f;
+  const bool have_valid_guiding = (guiding_dist != nullptr && guiding_dist->valid);
+  float rand_bsdf_guiding =
+      have_valid_guiding ? path_state_rng_1D(kg, rng_state, PRNG_SURFACE_BSDF_GUIDING) : 1.0f;
+  if (num_splits > 1 && have_valid_guiding) {
+    rand_bsdf_guiding = adrrs_stratify_1D(
+        rand_bsdf_guiding, split_i, num_splits, hash_hp_seeded_uint(split_seed, 0x165667B1u));
+  }
   label = surface_shader_bsdf_unified_sample_closure(kg,
                                                      sd,
                                                      sc,
@@ -785,7 +806,10 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
                                                      &bsdf_sampled_roughness,
                                                      &bsdf_eta,
                                                      rng_state,
-                                                     bsdf_avg_roughness_squared);
+                                                     bsdf_avg_roughness_squared,
+                                                     split_i,
+                                                     num_splits,
+                                                     split_seed);
 
   if (bsdf_pdf == 0.0f || bsdf_eval_is_zero(&bsdf_eval)) {
     return LABEL_NONE;
@@ -1179,6 +1203,12 @@ ccl_device int integrate_surface(KernelGlobals kg,
 
     const uint32_t parent_rng_pixel = rng_state.rng_pixel;
     const int parent_bounce = INTEGRATOR_STATE(state, path, bounce);
+    const uint32_t split_seed =
+        (actual_splits > 1) ?
+            hash_hp_seeded_uint(parent_rng_pixel,
+                                ((uint32_t)parent_bounce * 0x9E3779B9u) ^
+                                    ((uint32_t)rng_state.rng_offset * 0x85EBCA6Bu) ^ 0xD1B54A35u) :
+            0u;
     if (actual_splits > 1) {
       const float inv_splits = 1.0f / (float)actual_splits;
       INTEGRATOR_STATE_WRITE(state, path, throughput) *= inv_splits;
@@ -1223,8 +1253,15 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #  endif
 
       float sampled_alpha = 0.0f;
-      int branch_label = integrate_surface_bsdf_bssrdf_bounce(
-          kg, target_state, &sd, &branch_rng, guiding_dist_ptr, &sampled_alpha);
+      int branch_label = integrate_surface_bsdf_bssrdf_bounce(kg,
+                                                              target_state,
+                                                              &sd,
+                                                              &branch_rng,
+                                                              guiding_dist_ptr,
+                                                              &sampled_alpha,
+                                                              split_i,
+                                                              actual_splits,
+                                                              split_seed);
 
       if (split_i == 0 && adrrs.defer_rr_post_bsdf) {
         branch_label = adrrs_apply_post_bsdf_rr(

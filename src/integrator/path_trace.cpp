@@ -1485,6 +1485,9 @@ void PathTrace::set_guiding_params(const GuidingParams &guiding_params, const bo
       device_scene_->guiding_cells_read.zero_to_device();
       device_scene_->guiding_cells_write.zero_to_device();
       device_scene_->guiding_vis_stats.zero_to_device();
+      if (device_scene_->guiding_vis_read.size() > 0) {
+        device_scene_->guiding_vis_read.zero_to_device();
+      }
       if (device_scene_->guiding_em_summary.size() > 0) {
         device_scene_->guiding_em_summary.zero_to_device();
       }

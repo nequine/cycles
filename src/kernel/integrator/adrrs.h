@@ -73,6 +73,108 @@ ccl_device_forceinline uint32_t adrrs_branch_rng_pixel(const uint32_t parent_rng
   return hash_hp_seeded_uint(parent_rng_pixel, seed);
 }
 
+/* Tier 2.2: Exact uniform random permutation of {0..k-1} for k in {1..4}.
+ * Preserves exact Uniform[0, 1) marginal distribution for every individual split branch (including
+ * branch 0 which feeds guiding training splats) while stratifying all K split branches cleanly. */
+ccl_device_forceinline int adrrs_permute_index(const int idx, const int k, const uint32_t seed)
+{
+  if (k <= 1) {
+    return 0;
+  }
+  if (k == 2) {
+    return idx ^ (int)(seed & 1u);
+  }
+  if (k == 3) {
+    const uint32_t p = seed % 6u;
+    if (p == 0u) {
+      return idx;
+    }
+    if (p == 1u) {
+      return (idx == 0) ? 0 : (3 - idx);
+    }
+    if (p == 2u) {
+      return (idx == 2) ? 2 : (1 - idx);
+    }
+    if (p == 3u) {
+      return (idx == 0) ? 1 : ((idx == 1) ? 2 : 0);
+    }
+    if (p == 4u) {
+      return (idx == 0) ? 2 : (idx - 1);
+    }
+    return 2 - idx;
+  }
+  /* k == 4: exact 3-step Fisher-Yates across all 24 permutations. */
+  int p[4] = {0, 1, 2, 3};
+  uint32_t s = seed;
+  {
+    const int j = (int)(s & 3u);
+    const int tmp = p[0];
+    p[0] = p[j];
+    p[j] = tmp;
+    s = hash_hp_seeded_uint(s, 0x9E3779B9u);
+  }
+  {
+    const int j = 1 + (int)(s % 3u);
+    const int tmp = p[1];
+    p[1] = p[j];
+    p[j] = tmp;
+    s = hash_hp_seeded_uint(s, 0x85EBCA6Bu);
+  }
+  {
+    const int j = 2 + (int)(s & 1u);
+    const int tmp = p[2];
+    p[2] = p[j];
+    p[j] = tmp;
+  }
+  return p[idx & 3];
+}
+
+ccl_device_forceinline float adrrs_stratify_1D(const float u,
+                                               const int split_i,
+                                               const int num_splits,
+                                               const uint32_t seed)
+{
+  if (num_splits <= 1) {
+    return u;
+  }
+  const int stratum = adrrs_permute_index(split_i, num_splits, seed);
+  return fminf(((float)stratum + u) / (float)num_splits, 0.99999994f);
+}
+
+ccl_device_forceinline float2 adrrs_stratify_2D(const float2 u,
+                                                const int split_i,
+                                                const int num_splits,
+                                                const uint32_t seed)
+{
+  if (num_splits <= 1) {
+    return u;
+  }
+  if (num_splits == 4) {
+    /* Exact 2x2 2D grid stratification across all 4 split branches. */
+    const int cell = adrrs_permute_index(split_i, 4, seed);
+    return make_float2(fminf(((float)(cell & 1) + u.x) * 0.5f, 0.99999994f),
+                       fminf(((float)(cell >> 1) + u.y) * 0.5f, 0.99999994f));
+  }
+  /* Latin-Hypercube 2D stratification for K in {2, 3}. */
+  return make_float2(
+      adrrs_stratify_1D(u.x, split_i, num_splits, seed),
+      adrrs_stratify_1D(u.y, split_i, num_splits, hash_hp_seeded_uint(seed, 0xC2B2AE35u)));
+}
+
+ccl_device_forceinline float3 adrrs_stratify_3D(const float3 u,
+                                                const int split_i,
+                                                const int num_splits,
+                                                const uint32_t seed)
+{
+  if (num_splits <= 1) {
+    return u;
+  }
+  const float2 xy = adrrs_stratify_2D(make_float2(u.x, u.y), split_i, num_splits, seed);
+  const float z = adrrs_stratify_1D(
+      u.z, split_i, num_splits, hash_hp_seeded_uint(seed, 0x27D4EB2Fu));
+  return make_float3(xy.x, xy.y, z);
+}
+
 /* Loop-free, contention-safe bounded atomic main-path pool allocator with exact rollback.
  * Returns number of granted slots in [0, requested] and writes their contiguous base index
  * into *out_base. Provably zero slot overlaps, zero out-of-bounds indices, and exact

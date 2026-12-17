@@ -757,7 +757,8 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
   if (strcmp(name, "data") == 0) {
     /* We need this value for shared memory size when launching integrator_sort_bucket_pass
      * and integrator_sort_write_pass kernels. */
-    scene_max_shaders_ = static_cast<const KernelData *>(host)->max_shaders;
+    const KernelData *kdata = static_cast<const KernelData *>(host);
+    scene_max_shaders_ = max(kdata->max_sort_keys, kdata->max_shaders);
   }
 
   /* Update data storage pointers in launch parameters. */

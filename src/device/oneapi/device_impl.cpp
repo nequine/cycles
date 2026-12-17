@@ -629,7 +629,7 @@ void OneapiDevice::const_copy_to(const char *name, void *host, const size_t size
 
     /* We need this value when allocating local memory for integrator_sort_bucket_pass
      * and integrator_sort_write_pass kernels. */
-    scene_max_shaders_ = data->max_shaders;
+    scene_max_shaders_ = max(data->max_sort_keys, data->max_shaders);
 
 #  ifdef WITH_EMBREE_GPU
     if (embree_traversable != nullptr) {

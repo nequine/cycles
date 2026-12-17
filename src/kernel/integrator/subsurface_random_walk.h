@@ -588,7 +588,8 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   float steered_back_frac = 0.0f;
 #  if defined(__KERNEL_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-      kernel_data.integrator.use_guiding)
+      kernel_data.integrator.use_guiding &&
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_SSS) != 0)
   {
     guiding_subsurface_dwivedi_params(
         kg, P, N, &N_guide, &dwivedi_back_bias, &steered_two_way, &steered_back_frac);

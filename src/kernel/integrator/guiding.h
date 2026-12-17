@@ -90,13 +90,17 @@ CCL_NAMESPACE_BEGIN
 #define GUIDING_DEFAULT_COARSE_CAPACITY (1u << 16u) /* 65,536 coarse cells (2MB + 4MB) */
 #define GUIDING_DEFAULT_FINE_CAPACITY (1u << 18u)   /* 262,144 fine cells (32MB + 40MB) */
 
-/* P3.2 Light-Tree Visibility Sketch constants. */
+/* P3.2 / Tier 2.3 4-Bit Fractional Light-Tree Visibility Sketch constants.
+ * Each byte of GuidingVisStats packs: bits 0..3 = attempts [0..15], bits 4..7 = passes [0..15]. */
 #ifndef GUIDING_LIGHT_VIS_FLOOR
 #  define GUIDING_LIGHT_VIS_FLOOR 0.05f
 #endif
+#define GUIDING_VIS_MIN_SAMPLES 4u
 #define GUIDING_VIS_MIN_MISSES 10u
-#define GUIDING_VIS_MAX_ATTEMPTS 32u
-#define GUIDING_VIS_CELL_INDEX_MASK 0x03FFFFFFu
+#define GUIDING_VIS_MAX_ATTEMPTS 15u
+#define GUIDING_VIS_CELL_INDEX_MASK 0x00FFFFFFu
+#define GUIDING_VIS_RESCUE_ZERO_PASS_BIT (1u << 24u)
+#define GUIDING_VIS_ATTEMPT_RECORDED_BIT (1u << 25u)
 
 /* Fixed-point log2(1 + L) packing for GuidingCoarseCell::octant_lum_fp16[8].
  * 10 fractional bits => range [0, 63.999] stops with 0.001-stop resolution, zero fp16 type quirks. */
@@ -251,6 +255,16 @@ ccl_device_forceinline float3 guiding_vmf_sample(const float3 mu, const float ka
   return safe_normalize(T * (sin_theta * cos_phi) + B * (sin_theta * sin_phi) + mu * cos_theta);
 }
 
+/* Smooth closed-form estimate of E_{w ~ vMF(mu, kappa)}[max(dot(w, N), 0)].
+ * Exact at kappa -> 0 (0.25) and kappa -> inf (max(dot(mu, N), 0)), strictly positive for finite
+ * kappa, used to normalize product-guided density ratio u = pi * p_rad / c_bar in 1D Newton alpha. */
+ccl_device_forceinline float guiding_vmf_hemi_cos_mean(const float kappa, const float cos_mu_n)
+{
+  const float a = guiding_vmf_A3(kappa);
+  const float m = a * cos_mu_n;
+  return 0.5f * (m + safe_sqrtf(m * m + 0.25f * fmaxf(1.0f - a * a, 0.0f)));
+}
+
 /* Overflow-free log-space integral of product of two normalized vMF lobes:
  *   I = integral_{S^2} v(w; mu1, k1) * v(w; mu2, k2) dw
  *     = [k1 * k2 / (2*pi * kp)] * exp(kp - k1 - k2) * (1 - exp(-2*kp)) / ((1-exp(-2*k1))*(1-exp(-2*k2)))
@@ -270,8 +284,8 @@ ccl_device_forceinline float guiding_vmf_product_integral(const float k1,
   const float d1 = (k1 > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * k1), 1.0e-8f);
   const float d2 = (k2 > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * k2), 1.0e-8f);
   const float dp = (kp > 20.0f) ? 1.0f : fmaxf(1.0f - expf(-2.0f * kp), 1.0e-8f);
-  const float log_val = logf((k1 * k2 * M_1_2PI_F) / kp) + (kp - k1 - k2) + logf(dp / (d1 * d2));
-  return expf(fmaxf(log_val, -80.0f));
+  const float prefac = ((k1 * k2 * M_1_2PI_F) / kp) * (dp / (d1 * d2));
+  return prefac * expf(fmaxf(kp - k1 - k2, -80.0f));
 }
 
 /* --------------------------------------------------------------------------
@@ -647,10 +661,11 @@ struct GuidingSurfaceDist {
   uint32_t prod_mu_oct[GUIDING_VMF_NUM_LOBES];
   uint32_t prod_kw[GUIDING_VMF_NUM_LOBES];
 
-  packed_float3 cell_offset; /* cell_center - P for parallax-shifted rad_pdf in RIS */
-  uint32_t fine_idx;         /* Index into guiding_cells_read (already L1-hot) */
-  float alpha;               /* Online auto-gated guiding probability in [0, ALPHA_MAX] */
-  float non_sing_prob;       /* Sum of non-singular BSDF closure weights / total weights */
+  uint32_t bsdf_mu_oct; /* Representative BSDF lobe mean mu_b (for O(1) exact rad_pdf in RIS) */
+  float bsdf_kappa;     /* Representative BSDF lobe kappa_b */
+  float prod_norm_Z;    /* Exact sum_k (w_k * I(kappa_k, kappa_b, kappa_p)) */
+  float alpha;          /* Online auto-gated guiding probability in [0, ALPHA_MAX] */
+  float non_sing_prob;  /* Sum of non-singular BSDF closure weights / total weights */
   bool valid;
 };
 
@@ -764,8 +779,9 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   }
 
   const float3 offset = cell_center - P;
-  dist->cell_offset = offset;
-  dist->fine_idx = fine_idx;
+  const uint32_t mu_b_oct = guiding_oct_encode(mu_b);
+  dist->bsdf_mu_oct = mu_b_oct;
+  dist->bsdf_kappa = kappa_b;
   float3 mup_arr[GUIDING_VMF_NUM_LOBES];
   float prod_k_arr[GUIDING_VMF_NUM_LOBES];
   float pw_arr[GUIDING_VMF_NUM_LOBES];
@@ -802,12 +818,13 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   }
 
   if (sum_prod_w > 1.0e-12f) {
+    dist->prod_norm_Z = sum_prod_w;
     guiding_pack_product_lobes(
         mup_arr, prod_k_arr, pw_arr, sum_prod_w, dist->prod_mu_oct, dist->prod_kw);
   }
   else {
     /* Degenerate backside-only radiance: fall back cleanly to cosine/uniform weights. */
-    const uint32_t mu_b_oct = guiding_oct_encode(mu_b);
+    dist->prod_norm_Z = 0.0f;
     const uint32_t base_w = 65535u / (uint32_t)GUIDING_VMF_NUM_LOBES;
     const uint32_t rem_w = 65535u - base_w * (uint32_t)GUIDING_VMF_NUM_LOBES;
     for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
@@ -849,36 +866,27 @@ ccl_device_forceinline
   return pdf;
 }
 
-ccl_device_noinline float guiding_surface_dist_rad_pdf(
-    KernelGlobals kg, const ccl_private GuidingSurfaceDist *dist, const float3 wo)
+/* Tier 2.4: Exact algebraic product identity for O(1), zero-VRAM-reload incident radiance PDF:
+ *   p_rad(wo) * v(wo; mu_b, kappa_b) == prod_norm_Z * p_prod(wo)
+ * Replaces 128B global GuidingReadCell reloads + 6 parallax shifts + 6 vMF evaluations per RIS
+ * candidate with a single vMF evaluation + divide (exact for diffuse kappa_b = 2.1885 where
+ * min v_b = 0.0087 >> 1e-4, and smoothly bounded on glossy backsides). */
+ccl_device_forceinline float guiding_surface_dist_rad_pdf_from_prod(
+    const ccl_private GuidingSurfaceDist *dist, const float3 wo, const float prod_pdf)
 {
-#if defined(__KERNEL_GUIDING__)
-  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[dist->fine_idx];
-  float pdf = 0.0f;
-  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-    const GuidingVMFLobe lobe = cell->lobes[k];
-    if (lobe.weight <= 0.0f) {
-      continue;
-    }
-    float3 mu = guiding_oct_decode(lobe.mu_oct);
-    float kappa = clamp(lobe.kappa, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
-    if (lobe.inv_mean_dist > 1.0e-5f) {
-      const float3 d_vec = mu + make_float3(dist->cell_offset) * lobe.inv_mean_dist;
-      const float d_len = len(d_vec);
-      if (d_len > 0.15f) {
-        mu = d_vec / d_len;
-        kappa = clamp(kappa * (d_len * d_len), GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
-      }
-    }
-    pdf += lobe.weight * guiding_vmf_pdf(mu, kappa, wo);
+  if (dist->prod_norm_Z <= 1.0e-12f) {
+    return M_1_4PI_F;
   }
-  return pdf;
-#else
-  (void)kg;
-  (void)dist;
-  (void)wo;
-  return M_1_4PI_F;
-#endif
+  const float v_b = guiding_vmf_pdf(guiding_oct_decode(dist->bsdf_mu_oct), dist->bsdf_kappa, wo);
+  return fminf((dist->prod_norm_Z * prod_pdf) / fmaxf(v_b, 1.0e-4f), GUIDING_KAPPA_MAX * M_1_2PI_F);
+}
+
+ccl_device_forceinline float guiding_surface_dist_rad_pdf(
+    ccl_attr_maybe_unused KernelGlobals kg,
+    const ccl_private GuidingSurfaceDist *dist,
+    const float3 wo)
+{
+  return guiding_surface_dist_rad_pdf_from_prod(dist, wo, guiding_surface_dist_pdf(dist, wo));
 }
 
 #ifdef __KERNEL_GPU__
@@ -1105,16 +1113,27 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
     atomic_add_and_fetch_float(&wstats->lobe_sum_inv_d[lobe_idx], w * inv_d);
   }
   else {
-    /* Soft EM responsibilities across top-2 lobes (keeps atomic pressure low while splitting modes). */
+    /* Soft EM responsibilities across top-2 lobes (keeps atomic pressure low while splitting modes).
+     * Simultaneously accumulate p_rad and exact analytical product normalizer Z_prod in the same
+     * 6-lobe pass for online 1D Newton variance-optimal alpha estimation on surface cells. */
+    const bool track_var_alpha = ((flags & GUIDING_CELL_FLAG_VOLUME) == 0u) &&
+                                 (rcell->guiding_alpha > 0.05f) && (irr_raw > 1.0e-7f) &&
+                                 (cos_n > 1.0e-4f);
     int best0 = 0;
     int best1 = 1;
     float p0 = -1.0f;
     float p1 = -1.0f;
+    float p_rad_sum = 0.0f;
+    float z_prod_sum = 0.0f;
     for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
       const GuidingVMFLobe lobe = rcell->lobes[k];
-      const float pk = lobe.weight * guiding_vmf_pdf(guiding_oct_decode(lobe.mu_oct),
-                                                     lobe.kappa,
-                                                     dir);
+      const float3 lmu = guiding_oct_decode(lobe.mu_oct);
+      const float pk = lobe.weight * guiding_vmf_pdf(lmu, lobe.kappa, dir);
+      if (track_var_alpha && lobe.weight > 0.0f) {
+        p_rad_sum += pk;
+        const float kp = len(lmu * lobe.kappa + cell_N * 2.1885f);
+        z_prod_sum += lobe.weight * guiding_vmf_product_integral(lobe.kappa, 2.1885f, kp);
+      }
       if (pk > p0) {
         p1 = p0;
         best1 = best0;
@@ -1124,6 +1143,24 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
       else if (pk > p1) {
         p1 = pk;
         best1 = k;
+      }
+    }
+
+    if (track_var_alpha && z_prod_sum > 1.0e-8f) {
+      const float alpha0 = rcell->guiding_alpha;
+      const float p_b = cos_n * M_1_PI_F;
+      const float p_g = (p_rad_sum * guiding_vmf_pdf(cell_N, 2.1885f, dir)) / z_prod_sum;
+      const float q_a0 = (1.0f - alpha0) * p_b + alpha0 * p_g;
+      if (q_a0 > 1.0e-5f) {
+        const float r_var = (p_b - p_g) / q_a0;
+        const float uncap_fac = (q_a0 < M_1_4PI_F) ? (M_1_4PI_F / q_a0) : 1.0f;
+        const float scale_E = fmaxf(
+            rcell->indirect_irradiance_est, fmaxf(rcell->irradiance_est * 0.25f, 1.0e-3f));
+        const float y_norm = fminf((irr_raw * uncap_fac) / scale_E, 16.0f);
+        const float y2 = (y_norm * y_norm) * thin_scale;
+        atomic_add_and_fetch_float(&wstats->sum_irradiance_sq, y2);
+        atomic_add_and_fetch_float(&wstats->sum_irradiance_sq_guided, y2 * r_var);
+        atomic_add_and_fetch_float(&wstats->sum_irradiance_sq_bsdf, y2 * r_var * r_var);
       }
     }
 
@@ -1306,14 +1343,15 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
     return;
   }
 
-  /* P3.2 Light-Tree Visibility Sketch M-Step: update immutable read-table bitmask from the
-   * persistent carry-free GuidingVisStats accumulator BEFORE any early returns for vMF splats,
-   * so bounce-0 direct-light cells and KL-gated cells still prune occluded light clusters. */
+  /* P3.2 / Tier 2.3 4-Bit Fractional Light-Tree Visibility Sketch M-Step:
+   * Update immutable read-table bitmask + 32x4-bit fractional visibility nibbles BEFORE any early
+   * returns for vMF splats, so bounce-0 direct-light and KL-gated cells still prune occluded and
+   * partially occluded light clusters smoothly in [GUIDING_LIGHT_VIS_FLOOR, 1.0]. */
   if (kernel_data.integrator.use_light_tree) {
     const ccl_global GuidingVisStats *vstats = &kernel_data_array(guiding_vis_stats)[fine_idx];
     /* If this is a newly subdivided fine child, consult the read-only GuidingVisStats of its
-     * parent coarse fallback cell so splits inherit proven whole-coarse-cell occlusions with zero
-     * warmup amnesia while still allowing fine-child sticky passes to override immediately. */
+     * parent coarse fallback cell so splits inherit proven coarse-cell occlusion smoothly until
+     * the fine child gathers >= GUIDING_VIS_MIN_SAMPLES of its own trials. */
     const ccl_global GuidingVisStats *pstats = nullptr;
     const uint32_t vis_flags = cell->flags;
     if ((vis_flags & GUIDING_CELL_FLAG_IS_FINE) != 0u) {
@@ -1331,48 +1369,118 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
       }
     }
     uint32_t new_vis_mask = 0xFFFFFFFFu;
+    GuidingVisRead vis_q = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+
+    /* Pass 1: compute per-cluster Cauchy-Schwarz fractional visibility weight sqrt(p_vis)
+     * and track max_vis_w across proven-visible (eff_pas > 0) clusters in this cell.
+     * Normalizing proven-visible weights by max_vis_w preserves the exact Cauchy-Schwarz
+     * sqrt(p_i)/sqrt(p_j) allocation between partially- and fully-visible clusters while
+     * maintaining the full 20:1 pruning contrast against proven-occluded (0/10+) clusters
+     * even when a visible light shares a light-tree leaf with occluded neighbors. */
+    float raw_w[32];
+    uint8_t raw_state[32]; /* 0 = untested (q=15), 1 = proven occluded (q=0), 2 = pas>0, 3 = 0-pass soft */
+    float max_vis_w = 0.0f;
+    bool any_stats = false;
     for (uint32_t w = 0u; w < 8u; ++w) {
       const uint32_t word = vstats->cluster_bytes[w];
       const uint32_t pword = pstats ? pstats->cluster_bytes[w] : 0u;
+      const uint32_t base = w * 4u;
       if ((word | pword) == 0u) {
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+          raw_w[base + lane] = 1.0f;
+          raw_state[base + lane] = 0u;
+        }
         continue;
       }
-      const uint32_t base = w * 4u;
-      const uint32_t b0 = word & 0xFFu;
-      const uint32_t b1 = (word >> 8u) & 0xFFu;
-      const uint32_t b2 = (word >> 16u) & 0xFFu;
-      const uint32_t b3 = (word >> 24u) & 0xFFu;
-      const uint32_t p0 = pword & 0xFFu;
-      const uint32_t p1 = (pword >> 8u) & 0xFFu;
-      const uint32_t p2 = (pword >> 16u) & 0xFFu;
-      const uint32_t p3 = (pword >> 24u) & 0xFFu;
-      if ((b0 & 0x80u) == 0u &&
-          ((b0 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES ||
-           ((p0 & 0x80u) == 0u && (p0 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES)))
-      {
-        new_vis_mask &= ~(1u << (base + 0u));
-      }
-      if ((b1 & 0x80u) == 0u &&
-          ((b1 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES ||
-           ((p1 & 0x80u) == 0u && (p1 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES)))
-      {
-        new_vis_mask &= ~(1u << (base + 1u));
-      }
-      if ((b2 & 0x80u) == 0u &&
-          ((b2 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES ||
-           ((p2 & 0x80u) == 0u && (p2 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES)))
-      {
-        new_vis_mask &= ~(1u << (base + 2u));
-      }
-      if ((b3 & 0x80u) == 0u &&
-          ((b3 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES ||
-           ((p3 & 0x80u) == 0u && (p3 & 0x3Fu) >= GUIDING_VIS_MIN_MISSES)))
-      {
-        new_vis_mask &= ~(1u << (base + 3u));
+      any_stats = true;
+      for (uint32_t lane = 0u; lane < 4u; ++lane) {
+        const uint32_t b = (word >> (lane * 8u)) & 0xFFu;
+        const uint32_t pb = (pword >> (lane * 8u)) & 0xFFu;
+        uint32_t eff_att = b & 0x0Fu;
+        uint32_t eff_pas = (b >> 4u) & 0x0Fu;
+        const uint32_t patt = pb & 0x0Fu;
+        const uint32_t ppas = (pb >> 4u) & 0x0Fu;
+        if (eff_pas == 0u && eff_att < GUIDING_VIS_MIN_MISSES && patt >= GUIDING_VIS_MIN_SAMPLES) {
+          eff_att += patt;
+          eff_pas += ppas;
+        }
+        if (eff_att < GUIDING_VIS_MIN_SAMPLES) {
+          raw_w[base + lane] = 1.0f;
+          raw_state[base + lane] = 0u;
+        }
+        else if (eff_att >= GUIDING_VIS_MIN_MISSES && eff_pas == 0u) {
+          raw_w[base + lane] = 0.0f;
+          raw_state[base + lane] = 1u;
+        }
+        else {
+          const float p_vis = ((float)eff_pas + 0.75f) / ((float)eff_att + 0.75f);
+          const float w_vis = safe_sqrtf(p_vis);
+          raw_w[base + lane] = w_vis;
+          if (eff_pas > 0u) {
+            raw_state[base + lane] = 2u;
+            max_vis_w = fmaxf(max_vis_w, w_vis);
+          }
+          else {
+            raw_state[base + lane] = 3u;
+          }
+        }
       }
     }
-    if (new_vis_mask == 0u) {
-      new_vis_mask = 0xFFFFFFFFu;
+
+    if (any_stats) {
+      const float inv_max_vis_w = (max_vis_w > 1.0e-4f) ? (1.0f / max_vis_w) : 1.0f;
+      uint32_t min_q = 15u;
+      uint32_t max_q = 0u;
+      for (uint32_t w = 0u; w < 8u; ++w) {
+        const uint32_t base = w * 4u;
+        const uint32_t rw = w >> 1u;
+        const uint32_t rshift_base = (w & 1u) * 16u;
+        uint32_t nib_pack = 0u;
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+          const uint32_t c = base + lane;
+          const uint8_t st = raw_state[c];
+          uint32_t q = 15u;
+          if (st == 1u) {
+            q = 0u;
+          }
+          else if (st == 2u) {
+            const float w_norm = fminf(raw_w[c] * inv_max_vis_w, 1.0f);
+            const float norm_v = (w_norm - GUIDING_LIGHT_VIS_FLOOR) /
+                                 (1.0f - GUIDING_LIGHT_VIS_FLOOR);
+            q = (uint32_t)clamp((int32_t)floorf(norm_v * 15.0f + 0.5f), 1, 15);
+          }
+          else if (st == 3u) {
+            const float norm_v = (raw_w[c] - GUIDING_LIGHT_VIS_FLOOR) /
+                                 (1.0f - GUIDING_LIGHT_VIS_FLOOR);
+            q = (uint32_t)clamp((int32_t)floorf(norm_v * 15.0f + 0.5f), 1, 15);
+          }
+          if (q < 15u) {
+            new_vis_mask &= ~(1u << c);
+          }
+          min_q = min(min_q, q);
+          max_q = max(max_q, q);
+          nib_pack |= (q << (lane * 4u));
+        }
+        const uint32_t half_mask = 0xFFFFu << rshift_base;
+        vis_q.words[rw] = (vis_q.words[rw] & ~half_mask) | (nib_pack << rshift_base);
+      }
+      /* If every cluster has identical visibility (e.g. 1-light scene or all-occluded cell),
+       * light-tree reweighting is a no-op -> keep fast-path mask 0xFFFFFFFFu (zero VRAM reads). */
+      if (min_q == max_q) {
+        new_vis_mask = 0xFFFFFFFFu;
+        vis_q.words[0] = 0xFFFFFFFFu;
+        vis_q.words[1] = 0xFFFFFFFFu;
+        vis_q.words[2] = 0xFFFFFFFFu;
+        vis_q.words[3] = 0xFFFFFFFFu;
+      }
+      if (new_vis_mask != 0xFFFFFFFFu) {
+#  ifndef __KERNEL_GPU__
+        if (kg->guiding_vis_read.data != nullptr)
+#  endif
+        {
+          kernel_data_array(guiding_vis_read)[fine_idx] = vis_q;
+        }
+      }
     }
     cell->light_tree_vis_mask = new_vis_mask;
   }
@@ -1399,12 +1507,16 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   }
   const float wave_sum_irr = stats->sum_irradiance;
   const float wave_sum_irr_ind = stats->sum_irradiance_indirect;
+  const float wave_var_s0 = stats->sum_irradiance_sq;
+  const float wave_var_g = stats->sum_irradiance_sq_guided;
+  const float wave_var_h2 = stats->sum_irradiance_sq_bsdf;
   const float wave_sum_w = stats->sum_weight;
   const uint32_t wave_splats = stats->num_splats;
   const uint32_t wave_queries = stats->num_queries;
   const bool is_sss_cell = (stats->sss_queries != 0u);
   stats->sum_irradiance = 0.0f;
   stats->sum_irradiance_indirect = 0.0f;
+  stats->sum_irradiance_sq = 0.0f;
   stats->sum_irradiance_sq_guided = 0.0f;
   stats->sum_irradiance_sq_bsdf = 0.0f;
   stats->sum_weight = 0.0f;
@@ -1660,14 +1772,48 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
     cell->guiding_alpha = 0.0f;
   }
   else {
-    /* Smoothly ramp alpha with directional concentration. Anchor the ramp at 0.15 nats so
-     * raising the surface auto-gate threshold never weakens guiding_alpha on active cells. */
+    /* Smoothly ramp alpha with directional concentration as wave-1 warm-start prior. Anchor the
+     * ramp at 0.15 nats so raising the surface auto-gate threshold never weakens active cells. */
     const float kl_t = clamp((kl_est - 0.15f) / 1.25f, 0.0f, 1.0f);
     const float target_alpha = is_vol_cell ? (user_prob * (0.45f + 0.70f * kl_t)) :
                                              (user_prob * (0.35f + 1.15f * kl_t));
-    const float max_alpha = is_vol_cell ? 0.65f : GUIDING_ALPHA_MAX;
-    cell->guiding_alpha = (user_prob > 0.0f) ? clamp(target_alpha, GUIDING_ALPHA_MIN, max_alpha) :
-                                               0.0f;
+    const float max_alpha = is_vol_cell ? 0.65f :
+                                          clamp(user_prob * 1.70f, 0.0f, GUIDING_ALPHA_MAX);
+    const float kl_alpha = (user_prob > 0.0f) ? clamp(target_alpha, GUIDING_ALPHA_MIN, max_alpha) :
+                                                0.0f;
+
+    /* Tier 2.1: Online 1D Newton variance-optimal per-cell alpha refinement for trained surface
+     * cells using exact unbiased second-moment derivatives S'(alpha0) and S''(alpha0).
+     * Upward excursion is smoothly bounded on low-KL cells (kl_est < 1.0) to prevent multi-bounce
+     * (1-alpha)^-b defensive-tail fireflies on open skies / directly-lit walls, while high-KL
+     * indirect-only cells (kl_est >= 1.0) retain full [0, max_alpha] range. */
+    if (!is_vol_cell && was_trained && prev_alpha > 0.05f && wave_var_s0 > 1.0e-6f &&
+        wave_splats >= 12u && user_prob > 0.0f)
+    {
+      const float kl_high_t = clamp((kl_est - 0.50f) / 0.35f, 0.0f, 1.0f);
+      const float cell_max_alpha = mix(fminf(max_alpha, kl_alpha + 0.08f), max_alpha, kl_high_t);
+      const float delta_a = clamp(
+          -wave_var_g / (2.0f * wave_var_h2 + 0.5f * wave_var_s0), -0.25f, 0.25f);
+      const float newton_alpha = clamp(prev_alpha + delta_a, 0.0f, cell_max_alpha);
+
+      if (gate_kl > 0.0f && completed_samples >= 8 && wave_splats >= 24u &&
+          wave_var_g > 0.05f * wave_var_s0 &&
+          (newton_alpha < 0.08f ||
+           (kl_est < 0.75f && wave_var_g > 0.08f * wave_var_s0 && newton_alpha < 0.22f)))
+      {
+        /* Guiding provably increases variance above BSDF sampling in this cell -> auto-gate off. */
+        new_flags |= GUIDING_CELL_FLAG_GATED_OFF;
+        cell->guiding_alpha = 0.0f;
+      }
+      else {
+        const float opt_conf = clamp(((float)wave_splats - 12.0f) / 36.0f, 0.25f, 1.0f);
+        cell->guiding_alpha = clamp(
+            mix(kl_alpha, newton_alpha, opt_conf), 0.08f, cell_max_alpha);
+      }
+    }
+    else {
+      cell->guiding_alpha = kl_alpha;
+    }
   }
 
   cell->flags = new_flags;
@@ -1724,8 +1870,8 @@ ccl_device_forceinline uint32_t guiding_cluster_code_to_mask(const uint32_t clus
   return has_distant ? (raw_mask & 0x7FFFFFFFu) : raw_mask;
 }
 
-/* Commutative merge of two packed 4-cluster visibility words (bit 7 = sticky pass,
- * bits 0..5 = saturating attempt count <= GUIDING_VIS_MAX_ATTEMPTS). */
+/* Commutative merge of two packed 4-cluster visibility words (bits 0..3 = attempts <= 15,
+ * bits 4..7 = passes <= attempts). Scales proportionally when merged attempts exceed 15. */
 ccl_device_forceinline uint32_t guiding_merge_vis_stats_word(const uint32_t dst,
                                                              const uint32_t src)
 {
@@ -1734,18 +1880,22 @@ ccl_device_forceinline uint32_t guiding_merge_vis_stats_word(const uint32_t dst,
     const uint32_t shift = b * 8u;
     const uint32_t db = (dst >> shift) & 0xFFu;
     const uint32_t sb = (src >> shift) & 0xFFu;
-    const uint32_t sticky = (db | sb) & 0x80u;
-    uint32_t count = (db & 0x3Fu) + (sb & 0x3Fu);
-    if (count > GUIDING_VIS_MAX_ATTEMPTS) {
-      count = GUIDING_VIS_MAX_ATTEMPTS;
+    uint32_t att = (db & 0x0Fu) + (sb & 0x0Fu);
+    uint32_t pas = ((db >> 4u) & 0x0Fu) + ((sb >> 4u) & 0x0Fu);
+    if (att > GUIDING_VIS_MAX_ATTEMPTS) {
+      pas = (pas * GUIDING_VIS_MAX_ATTEMPTS + (att >> 1u)) / att;
+      att = GUIDING_VIS_MAX_ATTEMPTS;
     }
-    out |= (sticky | count) << shift;
+    if (pas > att) {
+      pas = att;
+    }
+    out |= ((pas << 4u) | att) << shift;
   }
   return out;
 }
 
 /* Read barrier-immutable 32-bit Light-Tree visibility bitmask for a cell handle.
- * Returns 0xFFFFFFFFu (all visible) when guiding is inactive or handle is invalid. */
+ * Returns 0xFFFFFFFFu (all clusters at full 1.0 visibility) when guiding is inactive or invalid. */
 ccl_device_forceinline uint32_t guiding_get_light_tree_vis_mask(
     ccl_attr_maybe_unused KernelGlobals kg, ccl_attr_maybe_unused const uint32_t cell_handle)
 {
@@ -1765,26 +1915,53 @@ ccl_device_forceinline uint32_t guiding_get_light_tree_vis_mask(
 #endif
 }
 
+/* Fetch barrier-immutable 16-byte 4-bit fractional Light-Tree visibility table ONLY when
+ * vis_mask_cell != 0xFFFFFFFFu (zero memory traffic on unoccluded cells/scenes). */
+ccl_device_forceinline GuidingVisRead guiding_get_light_tree_vis_nibbles(
+    ccl_attr_maybe_unused KernelGlobals kg,
+    ccl_attr_maybe_unused const uint32_t cell_handle,
+    const uint32_t vis_mask_cell)
+{
+  GuidingVisRead all_vis = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+#if defined(__KERNEL_GUIDING__)
+  if (vis_mask_cell == 0xFFFFFFFFu || cell_handle == GUIDING_CELL_INVALID) {
+    return all_vis;
+  }
+  const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(cell_handle);
+  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+    return all_vis;
+  }
+#  ifndef __KERNEL_GPU__
+  if (kg->guiding_vis_read.data == nullptr) {
+    GuidingVisRead fallback_binary = {{0u, 0u, 0u, 0u}};
+    return fallback_binary;
+  }
+#  endif
+  return kernel_data_array(guiding_vis_read)[fine_idx];
+#else
+  (void)vis_mask_cell;
+  return all_vis;
+#endif
+}
+
 /* Record an NEE shadow-ray visibility attempt into GuidingVisStats via branchless SWAR
- * carry-free saturating 32-bit CAS, and pack (cluster_code, fine_idx) onto shadow_state so
- * unoccluded shadow hits can set the sticky-pass bit (0x80) in guiding_record_direct_light().
- * Marked noinline so Metal/LLVM does not unroll CAS loops into shade_surface. */
-ccl_device_noinline void guiding_record_light_tree_attempt_cell(KernelGlobals kg,
-                                                                const uint32_t cell_idx,
-                                                                const uint32_t cluster_code)
+ * carry-free 4-bit saturating CAS (bits 0..3 saturate cleanly at 15 with zero carry into bit 4).
+ * Returns bitmask of GUIDING_VIS_ATTEMPT_RECORDED_BIT (at least one lane incremented att) and/or
+ * GUIDING_VIS_RESCUE_ZERO_PASS_BIT (a saturated 0/15 lane can still be rescued once if a rare
+ * exploration ray passes, preventing permanent false pruning on mixed visible+occluded clusters). */
+ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobals kg,
+                                                                    const uint32_t cell_idx,
+                                                                    const uint32_t cluster_code)
 {
 #if defined(__KERNEL_GUIDING__)
   const bool has_distant = (kernel_data.integrator.num_distant_lights > 0);
   const uint32_t slice_mask = guiding_cluster_code_to_mask(cluster_code, has_distant);
   if (slice_mask == 0u) {
-    return;
+    return 0u;
   }
   ccl_global GuidingVisStats *vstats = &kernel_data_array(guiding_vis_stats)[cell_idx];
+  uint32_t flags_out = 0u;
 
-  /* Single flat loop over covered words with one non-blocking SWAR saturating CAS per word.
-   * Zero nested loops (critical for Apple Metal AGX LLVM compile time inside shade_surface).
-   * Under heavy contention at least one lane wins per step, saturating cleanly at 32 with zero
-   * carry bleed into bit 6/7 or neighbor cluster bytes. */
   uint32_t rem = slice_mask;
   uint32_t w = 0u;
   while (rem != 0u) {
@@ -1796,33 +1973,57 @@ ccl_device_noinline void guiding_record_light_tree_attempt_cell(KernelGlobals kg
                                ((nib & 8u) ? 0x01000000u : 0u);
       ccl_global uint32_t *word_ptr = &vstats->cluster_bytes[w];
       uint32_t cur = atomic_load_uint32(word_ptr);
-      const uint32_t done_b5 = ((cur >> 2u) | cur) & 0x20202020u;
-      const uint32_t add_mask = (((~done_b5) & 0x20202020u) >> 5u) & nib_lsb;
-      if (add_mask != 0u) {
+      for (int tries = 0; tries < 16; ++tries) {
+        /* Branchless SWAR check: low nibble == 0xF iff all 4 bits are 1. */
+        const uint32_t full_att = cur & (cur >> 1u) & (cur >> 2u) & (cur >> 3u) & 0x01010101u;
+        const uint32_t add_mask = ((~full_att) & 0x01010101u) & nib_lsb;
+        if (add_mask == 0u) {
+          /* Check if any saturated target lane still has pas == 0 (eligible for one-time rescue). */
+          const uint32_t has_pas = ((cur >> 4u) | (cur >> 5u) | (cur >> 6u) | (cur >> 7u)) &
+                                   0x01010101u;
+          if (((~has_pas) & full_att & nib_lsb) != 0u) {
+            flags_out |= GUIDING_VIS_RESCUE_ZERO_PASS_BIT;
+          }
+          break;
+        }
 #  ifdef __KERNEL_METAL__
-        atomic_compare_exchange_weak_explicit((device metal::atomic_uint *)word_ptr,
-                                              &cur,
-                                              cur + add_mask,
-                                              metal::memory_order_relaxed,
-                                              metal::memory_order_relaxed);
+        if (atomic_compare_exchange_weak_explicit((device metal::atomic_uint *)word_ptr,
+                                                  &cur,
+                                                  cur + add_mask,
+                                                  metal::memory_order_relaxed,
+                                                  metal::memory_order_relaxed))
+        {
+          flags_out |= GUIDING_VIS_ATTEMPT_RECORDED_BIT;
+          break;
+        }
 #  else
-        atomic_compare_and_swap_uint32(word_ptr, cur, cur + add_mask);
+        const uint32_t prev = atomic_compare_and_swap_uint32(word_ptr, cur, cur + add_mask);
+        if (prev == cur) {
+          flags_out |= GUIDING_VIS_ATTEMPT_RECORDED_BIT;
+          break;
+        }
+        cur = prev;
 #  endif
       }
     }
     rem >>= 4u;
     w++;
   }
+  return flags_out;
 #else
   (void)kg;
   (void)cell_idx;
   (void)cluster_code;
+  return 0u;
 #endif
 }
 
+/* Increment 4-bit pass counters (bits 4..7) in GuidingVisStats for clusters in slice_mask.
+ * When rescue_only is true (saturated 0/15 false-pruning rescue), only transitions pas 0 -> 1. */
 ccl_device_noinline void guiding_record_light_tree_pass_cell(KernelGlobals kg,
                                                              const uint32_t cell_idx,
-                                                             const uint32_t cluster_code)
+                                                             const uint32_t cluster_code,
+                                                             const bool rescue_only = false)
 {
 #if defined(__KERNEL_GUIDING__)
   const bool has_distant = (kernel_data.integrator.num_distant_lights > 0);
@@ -1833,13 +2034,41 @@ ccl_device_noinline void guiding_record_light_tree_pass_cell(KernelGlobals kg,
   while (rem != 0u) {
     const uint32_t nib = rem & 0xFu;
     if (nib != 0u) {
-      const uint32_t or_mask = ((nib & 1u) ? 0x00000080u : 0u) |
-                               ((nib & 2u) ? 0x00008000u : 0u) |
-                               ((nib & 4u) ? 0x00800000u : 0u) |
-                               ((nib & 8u) ? 0x80000000u : 0u);
-      /* Read-before-write fast path: zero atomics once sticky bit is already set. */
-      if ((atomic_load_uint32(&vstats->cluster_bytes[w]) & or_mask) != or_mask) {
-        atomic_fetch_and_or_uint32(&vstats->cluster_bytes[w], or_mask);
+      ccl_global uint32_t *word_ptr = &vstats->cluster_bytes[w];
+      uint32_t cur = atomic_load_uint32(word_ptr);
+      for (int tries = 0; tries < 16; ++tries) {
+        uint32_t add_mask = 0u;
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+          if ((nib & (1u << lane)) != 0u) {
+            const uint32_t byte_v = (cur >> (lane * 8u)) & 0xFFu;
+            const uint32_t att = byte_v & 0x0Fu;
+            const uint32_t pas = (byte_v >> 4u) & 0x0Fu;
+            if (rescue_only ? (pas == 0u && att > 0u) :
+                              (pas < att && pas < GUIDING_VIS_MAX_ATTEMPTS))
+            {
+              add_mask |= (0x10u << (lane * 8u));
+            }
+          }
+        }
+        if (add_mask == 0u) {
+          break;
+        }
+#  ifdef __KERNEL_METAL__
+        if (atomic_compare_exchange_weak_explicit((device metal::atomic_uint *)word_ptr,
+                                                  &cur,
+                                                  cur + add_mask,
+                                                  metal::memory_order_relaxed,
+                                                  metal::memory_order_relaxed))
+        {
+          break;
+        }
+#  else
+        const uint32_t prev = atomic_compare_and_swap_uint32(word_ptr, cur, cur + add_mask);
+        if (prev == cur) {
+          break;
+        }
+        cur = prev;
+#  endif
       }
     }
     rem >>= 4u;
@@ -1849,6 +2078,7 @@ ccl_device_noinline void guiding_record_light_tree_pass_cell(KernelGlobals kg,
   (void)kg;
   (void)cell_idx;
   (void)cluster_code;
+  (void)rescue_only;
 #endif
 }
 
@@ -1881,10 +2111,9 @@ ccl_device_forceinline void guiding_record_light_tree_attempt(
     return;
   }
 
+  const uint32_t rec_flags = guiding_record_light_tree_attempt_cell(kg, cell_idx, cluster_code);
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) =
-      ((cluster_code & 0x3Fu) << 26u) | (cell_idx & GUIDING_VIS_CELL_INDEX_MASK);
-
-  guiding_record_light_tree_attempt_cell(kg, cell_idx, cluster_code);
+      ((cluster_code & 0x3Fu) << 26u) | rec_flags | (cell_idx & GUIDING_VIS_CELL_INDEX_MASK);
 #endif
 }
 
@@ -2124,7 +2353,12 @@ ccl_device_forceinline void guiding_record_direct_light(
     const uint32_t cell_idx = nee_packed & GUIDING_VIS_CELL_INDEX_MASK;
     const uint32_t cluster_code = (nee_packed >> 26u) & 0x3Fu;
     if (cell_idx < kernel_data.integrator.guiding_fine_capacity && cluster_code != 0u) {
-      guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code);
+      if ((nee_packed & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code, false);
+      }
+      else if ((nee_packed & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code, true);
+      }
       if (INTEGRATOR_STATE(state, shadow_path, bounce) == 0) {
         const ccl_global GuidingReadCell *dcell = &kernel_data_array(guiding_cells_read)[cell_idx];
         if ((dcell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
@@ -2427,6 +2661,7 @@ ccl_device_noinline void guiding_subsurface_dwivedi_params(
   }
 
   float3 mean_dir = zero_float3();
+  float w_sum = 0.0f;
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
     const GuidingVMFLobe lobe = cell->lobes[k];
     if (lobe.weight <= 0.0f) {
@@ -2435,6 +2670,7 @@ ccl_device_noinline void guiding_subsurface_dwivedi_params(
     const float3 mu = guiding_oct_decode(lobe.mu_oct);
     const float a3 = guiding_vmf_A3(clamp(lobe.kappa, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX));
     mean_dir += mu * (lobe.weight * a3);
+    w_sum += lobe.weight;
   }
 
   const float R = len(mean_dir);
@@ -2448,20 +2684,11 @@ ccl_device_noinline void guiding_subsurface_dwivedi_params(
   const float3 D_align = (dot(D_illum, N) >= 0.0f) ? D_illum : -D_illum;
   const float3 N_guide = safe_normalize(mix(N, D_align, dir_strength * 0.85f));
 
-  /* Measure radiance weight along +N_guide (front/entry side) vs -N_guide (opposite/back side). */
-  float w_pos = 0.0f;
-  float w_neg = 0.0f;
-  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-    const GuidingVMFLobe lobe = cell->lobes[k];
-    if (lobe.weight <= 0.0f) {
-      continue;
-    }
-    const float3 mu = guiding_oct_decode(lobe.mu_oct);
-    const float a3 = guiding_vmf_A3(clamp(lobe.kappa, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX));
-    const float proj = a3 * dot(mu, N_guide);
-    w_pos += lobe.weight * (0.5f + 0.5f * proj);
-    w_neg += lobe.weight * (0.5f - 0.5f * proj);
-  }
+  /* Exact single-pass projection: sum_k w_k * (0.5 +/- 0.5 * a3_k * dot(mu_k, N_guide))
+   * == 0.5 * (w_sum +/- dot(mean_dir, N_guide)), eliminating the redundant 2nd 6-lobe loop. */
+  const float mean_proj = dot(mean_dir, N_guide);
+  const float w_pos = 0.5f * (w_sum + mean_proj);
+  const float w_neg = 0.5f * (w_sum - mean_proj);
 
   *out_N_guide = N_guide;
   *out_back_bias = conf * clamp(logf(fmaxf(w_neg, 0.02f) / fmaxf(w_pos, 0.02f)), -3.0f, 3.0f);
@@ -2514,8 +2741,14 @@ ccl_device_forceinline void guiding_record_bssrdf_bounce(
 
 /* Random-walk SSS exit hook: binds the 3D interior hash cell at P_in as prev_cell_idx with
  * drift direction safe_normalize(N_exit + 0.5 * d_hat), so direct NEE and indirect GI arriving
- * at P_exit automatically train the 3D Dwivedi illumination drift field for P_in. */
-ccl_device_forceinline void guiding_record_bssrdf_exit(
+ * at P_exit automatically train the 3D Dwivedi illumination drift field for P_in.
+ * Outlined on GPU so spatial-hash probing/atomics never spill registers in intersect_subsurface. */
+#ifdef __KERNEL_GPU__
+ccl_device_noinline
+#else
+ccl_device_forceinline
+#endif
+    void guiding_record_bssrdf_exit(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const float3 P_in,

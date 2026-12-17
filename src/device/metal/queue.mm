@@ -554,7 +554,8 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
 
       case DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS:
       case DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS: {
-        int key_count = metal_device_->launch_params->data.max_shaders;
+        int key_count = max(metal_device_->launch_params->data.max_sort_keys,
+                            metal_device_->launch_params->data.max_shaders);
         shared_mem_bytes = (int)round_up(key_count * sizeof(int), 16);
         break;
       }

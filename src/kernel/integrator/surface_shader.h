@@ -11,6 +11,7 @@
 
 #include "kernel/film/light_passes.h"
 
+#include "kernel/integrator/adrrs.h"
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/state_util.h"
 
@@ -507,8 +508,10 @@ ccl_device_noinline int surface_shader_bsdf_sample_closure(KernelGlobals kg,
 
 #if defined(__KERNEL_GUIDING__)
 /* Unified single-call-site surface BSDF + Guiding sampler:
- *  - Only ONE bsdf_sample() call site and ONE guided _surface_shader_bsdf_eval_mis() call site
- *    across unguided, Product MIS, and Streaming Defensive RIS so Metal AGX compilation stays fast. */
+ *  - Only ONE surface_shader_bsdf_sample_closure() call site and ONE guided
+ *    _surface_shader_bsdf_eval_mis() call site across unguided, Product MIS, and Streaming
+ *    Defensive RIS so Metal AGX register allocation & occupancy stay tight.
+ *  - Uses O(1) zero-VRAM-reload exact product rad_pdf for RIS candidates. */
 ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
     KernelGlobals kg,
     ccl_private ShaderData *sd,
@@ -524,7 +527,10 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
     ccl_private float2 *sampled_roughness,
     ccl_private float *eta,
     const ccl_private RNGState *rng_state,
-    ccl_private float &r_avg_roughness_squared)
+    ccl_private float &r_avg_roughness_squared,
+    const int split_i = 0,
+    const int num_splits = 1,
+    const uint32_t split_seed = 0u)
 {
   kernel_assert(CLOSURE_IS_BSDF(sc->type));
   r_avg_roughness_squared = 0.0f;
@@ -572,7 +578,8 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
     }
 
     if (c0_pdf > 0.0f) {
-      const float g_pdf = guiding_surface_dist_pdf(guiding_dist, *wo) * non_sing_prob;
+      const float prod_pdf = guiding_surface_dist_pdf(guiding_dist, *wo);
+      const float g_pdf = prod_pdf * non_sing_prob;
       const float q_mix = (1.0f - alpha) * c0_pdf + alpha * g_pdf;
       if (!use_ris) {
         *unguided_bsdf_pdf = c0_pdf;
@@ -583,7 +590,7 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
       }
       const float avg_f = average(bsdf_eval->sum);
       if (avg_f > 0.0f && q_mix > 1.0e-12f) {
-        const float rad_pdf = guiding_surface_dist_rad_pdf(kg, guiding_dist, *wo);
+        const float rad_pdf = guiding_surface_dist_rad_pdf_from_prod(guiding_dist, *wo, prod_pdf);
         const float p_hat = avg_f * ((1.0f - alpha) * M_1_2PI_F + alpha * fmaxf(rad_pdf, 0.0f));
         const float w0 = (1.0f - alpha) * (p_hat / q_mix);
         if (isfinite_safe(w0) && w0 > 0.0f) {
@@ -603,8 +610,12 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
 
   /* --- Single Guided Product sample + BSDF eval call site --- */
   if (do_guide_sample) {
-    const float3 rand_g = use_ris ? path_state_rng_3D(kg, rng_state, PRNG_SURFACE_RIS_GUIDING_0) :
-                                    rand_bsdf;
+    float3 rand_g = use_ris ? path_state_rng_3D(kg, rng_state, PRNG_SURFACE_RIS_GUIDING_0) :
+                              rand_bsdf;
+    if (use_ris && num_splits > 1) {
+      rand_g = adrrs_stratify_3D(
+          rand_g, split_i, num_splits, hash_hp_seeded_uint(split_seed, 0x94D049BBu));
+    }
     const float pick_u = use_ris ? path_state_rng_1D(kg, rng_state, PRNG_SURFACE_RIS_GUIDING_1) :
                                    (rand_g_sel / fmaxf(alpha, 1.0e-6f));
     float3 c1_wo;
@@ -635,7 +646,8 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
 
       const float avg_f = average(c1_eval.sum);
       if (c1_bsdf_pdf > 0.0f && avg_f > 0.0f && q_mix > 1.0e-12f) {
-        const float rad_pdf = guiding_surface_dist_rad_pdf(kg, guiding_dist, c1_wo);
+        const float rad_pdf = guiding_surface_dist_rad_pdf_from_prod(
+            guiding_dist, c1_wo, c1_guide_raw);
         const float p_hat = avg_f * ((1.0f - alpha) * M_1_2PI_F + alpha * fmaxf(rad_pdf, 0.0f));
         const float w1 = alpha * (p_hat / q_mix);
         if (isfinite_safe(w1) && w1 > 0.0f) {

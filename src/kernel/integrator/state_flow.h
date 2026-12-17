@@ -164,14 +164,40 @@ ccl_device_forceinline void integrator_shadow_path_cache_miss(
 
 /* Sort first by truncated state index (for good locality), then by key (for good coherence). */
 #  define INTEGRATOR_SORT_KEY(key, state) \
-    (key + kernel_data.max_shaders * (state / kernel_integrator_state.sort_partition_divisor))
+    ((key) + kernel_data.max_sort_keys * ((state) / kernel_integrator_state.sort_partition_divisor))
+
+/* Tier 2.4: Augment shader sort key with (bounce-1 ADRRS split cohort, 3D spatial tile) when
+ * guiding is active so SIMD-groups coalesce GuidingReadCell loads and ADRRS split loops. */
+ccl_device_forceinline uint32_t integrator_coherence_sort_key(KernelGlobals kg,
+                                                              ConstIntegratorState state,
+                                                              const uint32_t shader_key)
+{
+  const uint32_t subbuckets = kernel_data.sort_coherence_subbuckets;
+  if (subbuckets <= 1u) {
+    return shader_key;
+  }
+  const uint32_t bounce = INTEGRATOR_STATE(state, path, bounce);
+  const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
+  const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
+  const float hit_t = INTEGRATOR_STATE(state, isect, t);
+  const float3 hit_P = ray_P + ray_D * fminf(fmaxf(hit_t, 0.0f), 1.0e5f);
+  const float4 grid = kernel_data.integrator.guiding_grid_min_cell;
+  const float inv_cell = 1.0f / fmaxf(grid.w * 4.0f, 0.25f);
+  const uint32_t ix = (uint32_t)(int32_t)floorf((hit_P.x - grid.x) * inv_cell);
+  const uint32_t iy = (uint32_t)(int32_t)floorf((hit_P.y - grid.y) * inv_cell);
+  const uint32_t iz = (uint32_t)(int32_t)floorf((hit_P.z - grid.z) * inv_cell);
+  const uint32_t spatial_3 = (ix & 1u) | ((iy & 1u) << 1u) | ((iz & 1u) << 2u);
+  const uint32_t sub_key = (((bounce == 1u) ? 8u : 0u) | spatial_3) & (subbuckets - 1u);
+  return shader_key * subbuckets + sub_key;
+}
 
 ccl_device_forceinline void integrator_path_init_sorted(KernelGlobals kg,
                                                         IntegratorState state,
                                                         const DeviceKernel next_kernel,
                                                         const uint32_t key)
 {
-  const int key_ = INTEGRATOR_SORT_KEY(key, state);
+  const uint32_t eff_key = integrator_coherence_sort_key(kg, state, key);
+  const int key_ = INTEGRATOR_SORT_KEY(eff_key, state);
   atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
   INTEGRATOR_STATE_WRITE(state, path, shader_sort_key) = key_;
@@ -189,7 +215,8 @@ ccl_device_forceinline void integrator_path_next_sorted(KernelGlobals kg,
                                                         const DeviceKernel next_kernel,
                                                         const uint32_t key)
 {
-  const int key_ = INTEGRATOR_SORT_KEY(key, state);
+  const uint32_t eff_key = integrator_coherence_sort_key(kg, state, key);
+  const int key_ = INTEGRATOR_SORT_KEY(eff_key, state);
   atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
                               1);
   atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);

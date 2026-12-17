@@ -256,15 +256,16 @@ void PathTraceWorkGPU::alloc_integrator_queue()
 
 void PathTraceWorkGPU::alloc_integrator_sorting()
 {
-  num_sort_partitions_ = queue_->num_sort_partitions(max_num_paths_,
-                                                     device_scene_->data.max_shaders);
+  const uint max_sort_keys = max(device_scene_->data.max_sort_keys,
+                                 device_scene_->data.max_shaders);
+  num_sort_partitions_ = queue_->num_sort_partitions(max_num_paths_, max_sort_keys);
 
   integrator_state_gpu_.sort_partition_divisor = (int)divide_up(max_num_paths_,
                                                                 num_sort_partitions_);
 
   if (num_sort_partitions_ > 1 && queue_->supports_local_atomic_sort()) {
     /* Allocate array for partitioned shader sorting using local atomics. */
-    const int num_offsets = (device_scene_->data.max_shaders + 1) * num_sort_partitions_;
+    const int num_offsets = (max_sort_keys + 1) * num_sort_partitions_;
     if (integrator_shader_sort_partition_key_offsets_.size() < num_offsets) {
       integrator_shader_sort_partition_key_offsets_.alloc(num_offsets);
       integrator_shader_sort_partition_key_offsets_.zero_to_device();
@@ -278,7 +279,7 @@ void PathTraceWorkGPU::alloc_integrator_sorting()
   }
   else {
     /* Allocate arrays for shader sorting. */
-    const int sort_buckets = device_scene_->data.max_shaders * num_sort_partitions_;
+    const int sort_buckets = max_sort_keys * num_sort_partitions_;
     if (integrator_shader_sort_counter_.size() < sort_buckets) {
       integrator_shader_sort_counter_.alloc(sort_buckets);
       integrator_shader_sort_counter_.zero_to_device();
@@ -739,7 +740,9 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
   /* Compute prefix sum of number of active paths with each shader. */
   {
     const int work_size = 1;
-    int sort_buckets = device_scene_->data.max_shaders * num_sort_partitions_;
+    const uint max_sort_keys = max(device_scene_->data.max_sort_keys,
+                                   device_scene_->data.max_shaders);
+    int sort_buckets = max_sort_keys * num_sort_partitions_;
 
     const DeviceKernelArguments args(&d_counter, &d_prefix_sum, &sort_buckets);
 

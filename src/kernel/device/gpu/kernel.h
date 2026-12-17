@@ -546,7 +546,7 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
 
   gpu_parallel_sort_bucket_pass(num_states,
                                 partition_size,
-                                kernel_data.max_shaders,
+                                kernel_data.max_sort_keys,
                                 kernel_index,
                                 d_queued_kernel,
                                 d_shader_sort_key,
@@ -593,7 +593,7 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
                                partition_size,
                                num_states_limit,
                                indices,
-                               kernel_data.max_shaders,
+                               kernel_data.max_sort_keys,
                                kernel_index,
                                d_queued_kernel,
                                d_shader_sort_key,

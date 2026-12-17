@@ -657,6 +657,26 @@ void Scene::update_kernel_features()
   const uint max_closures = (params.background) ? get_max_closure_count() : MAX_CLOSURE;
   dscene.data.max_closures = max_closures;
   dscene.data.max_shaders = shaders.size();
+  /* Tier 2.4: Sub-bucket SHADE_SURFACE wavefront sort by (bounce-1 split cohort, 3D spatial tile)
+   * when guiding is active, keeping max_sort_keys < 256 so Metal/CUDA local-atomic sort stays
+   * partitioned and fast (< 1 KB threadgroup memory). */
+  uint sort_subbuckets = 1u;
+  if (integrator->get_use_guiding()) {
+    if (dscene.data.max_shaders <= 15u) {
+      sort_subbuckets = 16u;
+    }
+    else if (dscene.data.max_shaders <= 31u) {
+      sort_subbuckets = 8u;
+    }
+    else if (dscene.data.max_shaders <= 63u) {
+      sort_subbuckets = 4u;
+    }
+    else if (dscene.data.max_shaders <= 127u) {
+      sort_subbuckets = 2u;
+    }
+  }
+  dscene.data.sort_coherence_subbuckets = sort_subbuckets;
+  dscene.data.max_sort_keys = dscene.data.max_shaders * sort_subbuckets;
 
   /* Inform the device of the BVH limits. If this returns true, all BVHs
    * and kernels need to be rebuilt. */

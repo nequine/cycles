@@ -440,6 +440,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     const bool need_alloc = (dscene->guiding_coarse_read.size() != coarse_cap) ||
                             (dscene->guiding_cells_read.size() != fine_cap) ||
                             (dscene->guiding_vis_stats.size() != fine_cap) ||
+                            (dscene->guiding_vis_read.size() != fine_cap) ||
                             (dscene->guiding_em_summary.size() != GUIDING_EM_SUMMARY_SIZE) ||
                             (dscene->guiding_active_coarse.size() != coarse_cap) ||
                             (dscene->guiding_active_fine.size() != fine_cap) ||
@@ -461,6 +462,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       memset(dscene->guiding_vis_stats.alloc(fine_cap),
              0,
              (size_t)fine_cap * sizeof(GuidingVisStats));
+      memset(dscene->guiding_vis_read.alloc(fine_cap),
+             0xFF,
+             (size_t)fine_cap * sizeof(GuidingVisRead));
       memset(dscene->guiding_em_summary.alloc(GUIDING_EM_SUMMARY_SIZE),
              0,
              (size_t)GUIDING_EM_SUMMARY_SIZE * sizeof(uint));
@@ -473,6 +477,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       dscene->guiding_cells_read.copy_to_device();
       dscene->guiding_cells_write.copy_to_device();
       dscene->guiding_vis_stats.copy_to_device();
+      dscene->guiding_vis_read.copy_to_device();
       dscene->guiding_em_summary.copy_to_device();
       dscene->guiding_active_coarse.copy_to_device();
       dscene->guiding_active_fine.copy_to_device();
@@ -482,6 +487,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       dscene->guiding_cells_read.clear_modified();
       dscene->guiding_cells_write.clear_modified();
       dscene->guiding_vis_stats.clear_modified();
+      dscene->guiding_vis_read.clear_modified();
       dscene->guiding_em_summary.clear_modified();
       dscene->guiding_active_coarse.clear_modified();
       dscene->guiding_active_fine.clear_modified();
@@ -493,6 +499,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       dscene->guiding_cells_read.zero_to_device();
       dscene->guiding_cells_write.zero_to_device();
       dscene->guiding_vis_stats.zero_to_device();
+      dscene->guiding_vis_read.zero_to_device();
       dscene->guiding_em_summary.zero_to_device();
       dscene->guiding_active_counts.zero_to_device();
     }
@@ -509,6 +516,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     dscene->guiding_cells_read.free();
     dscene->guiding_cells_write.free();
     dscene->guiding_vis_stats.free();
+    dscene->guiding_vis_read.free();
     dscene->guiding_em_summary.free();
     dscene->guiding_active_coarse.free();
     dscene->guiding_active_fine.free();
@@ -623,6 +631,7 @@ void Integrator::device_free(Device * /*unused*/, DeviceScene *dscene, bool forc
   dscene->guiding_cells_read.free_if_need_realloc(force_free);
   dscene->guiding_cells_write.free_if_need_realloc(force_free);
   dscene->guiding_vis_stats.free_if_need_realloc(force_free);
+  dscene->guiding_vis_read.free_if_need_realloc(force_free);
   dscene->guiding_em_summary.free_if_need_realloc(force_free);
   dscene->guiding_active_coarse.free_if_need_realloc(force_free);
   dscene->guiding_active_fine.free_if_need_realloc(force_free);

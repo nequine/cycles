@@ -690,6 +690,38 @@ ccl_device int light_tree_cluster_select_emitter(KernelGlobals kg,
   return selected_index;
 }
 
+/* Tier 2.3: Evaluate 4-bit fractional visibility weight for a light-tree node covering bitmask
+ * `mask` from a barrier-immutable 16-byte GuidingVisRead table.
+ * Returns the maximum visibility across covered clusters: exact [0.05..1.0] fractional weight on
+ * single leaves & partially occluded light banks, while preserving full 20:1 pruning power on
+ * multi-room subtrees containing a mix of visible and fully occluded rooms. */
+ccl_device_forceinline float light_tree_eval_vis_nibbles(const GuidingVisRead vis_q,
+                                                         const uint32_t mask)
+{
+  if (mask == 0u) {
+    return 1.0f;
+  }
+  uint32_t max_q = 0u;
+  for (int w = 0; w < 4; ++w) {
+    uint32_t m = (mask >> (w * 8)) & 0xFFu;
+    if (m == 0u) {
+      continue;
+    }
+    const uint32_t word = vis_q.words[w];
+    while (m != 0u) {
+      const uint32_t bit = count_trailing_zeros(m);
+      const uint32_t q = (word >> (bit * 4u)) & 0xFu;
+      max_q = max(max_q, q);
+      if (max_q == 15u) {
+        return 1.0f;
+      }
+      m &= (m - 1u);
+    }
+  }
+  return GUIDING_LIGHT_VIS_FLOOR +
+         (1.0f - GUIDING_LIGHT_VIS_FLOOR) * ((float)max_q * (1.0f / 15.0f));
+}
+
 template<bool in_volume_segment>
 ccl_device bool get_left_probability(KernelGlobals kg,
                                      const float3 P,
@@ -699,7 +731,8 @@ ccl_device bool get_left_probability(KernelGlobals kg,
                                      const int left_index,
                                      const int right_index,
                                      ccl_private float &left_probability,
-                                     const uint32_t vis_mask_cell = 0xFFFFFFFFu)
+                                     const uint32_t vis_mask_cell = 0xFFFFFFFFu,
+                                     const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
 {
   const ccl_global KernelLightTreeNode *left = &kernel_data_fetch(light_tree_nodes, left_index);
   const ccl_global KernelLightTreeNode *right = &kernel_data_fetch(light_tree_nodes, right_index);
@@ -727,17 +760,22 @@ ccl_device bool get_left_probability(KernelGlobals kg,
                                             float(max_right_importance == 0.0f));
   left_probability = 0.5f * (probability_max + probability_min);
 
-  /* P3.2 Symmetric Boolean-OR sub-slice visibility reweighting (surface NEE/MIS only).
-   * Reweighting the child branch probabilities directly (rather than raw min/max importances)
-   * cleanly prunes occluded distant suns and mixed min_importance == 0 clusters down to the
-   * 0.05 defensive floor while preserving exact stock probabilities when both children match. */
+  /* P3.2 / Tier 2.3 Symmetric 4-bit fractional visibility reweighting (surface NEE/MIS only).
+   * When vis_q_cell is non-zero, evaluates smooth [0.05..1.0] fractional cluster visibility;
+   * when vis_q_cell is all-zero (legacy binary-mask callers/tests), falls back to binary mask. */
   if (!in_volume_segment && vis_mask_cell != 0xFFFFFFFFu) {
-    const float left_vis = (left->vis_mask == 0u || (vis_mask_cell & left->vis_mask) != 0u) ?
-                               1.0f :
-                               GUIDING_LIGHT_VIS_FLOOR;
-    const float right_vis = (right->vis_mask == 0u || (vis_mask_cell & right->vis_mask) != 0u) ?
-                                1.0f :
-                                GUIDING_LIGHT_VIS_FLOOR;
+    const bool have_nibbles = ((vis_q_cell.words[0] | vis_q_cell.words[1] | vis_q_cell.words[2] |
+                                vis_q_cell.words[3]) != 0u);
+    const float left_vis = have_nibbles ?
+                               light_tree_eval_vis_nibbles(vis_q_cell, left->vis_mask) :
+                               ((left->vis_mask == 0u || (vis_mask_cell & left->vis_mask) != 0u) ?
+                                    1.0f :
+                                    GUIDING_LIGHT_VIS_FLOOR);
+    const float right_vis =
+        have_nibbles ? light_tree_eval_vis_nibbles(vis_q_cell, right->vis_mask) :
+                       ((right->vis_mask == 0u || (vis_mask_cell & right->vis_mask) != 0u) ?
+                            1.0f :
+                            GUIDING_LIGHT_VIS_FLOOR);
     if (left_vis != right_vis) {
       const float w_left = left_probability * left_vis;
       const float w_right = (1.0f - left_probability) * right_vis;
@@ -771,7 +809,8 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
                                   const int object_receiver,
                                   const int runtime_flags,
                                   ccl_private LightSample *ls,
-                                  const uint32_t vis_mask_cell = 0xFFFFFFFFu)
+                                  const uint32_t vis_mask_cell = 0xFFFFFFFFu,
+                                  const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
 {
   if (!kernel_data.integrator.use_direct_light) {
     return false;
@@ -826,7 +865,8 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
                                                  left_index,
                                                  right_index,
                                                  left_prob,
-                                                 vis_mask_cell))
+                                                 vis_mask_cell,
+                                                 vis_q_cell))
     {
       return false; /* Both child nodes have zero importance. */
     }
@@ -855,7 +895,8 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
                                 const int object_emitter,
                                 const uint index_emitter,
                                 const int object_receiver,
-                                const uint32_t vis_mask_cell = 0xFFFFFFFFu)
+                                const uint32_t vis_mask_cell = 0xFFFFFFFFu,
+                                const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
 {
   const bool has_transmission = (path_flag & PATH_RAY_MIS_HAD_TRANSMISSION);
 
@@ -943,8 +984,16 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
     const int right_index = knode->inner.right_child;
 
     float left_prob;
-    if (!get_left_probability<in_volume_segment>(
-            kg, P, N, dt, has_transmission, left_index, right_index, left_prob, vis_mask_cell))
+    if (!get_left_probability<in_volume_segment>(kg,
+                                                 P,
+                                                 N,
+                                                 dt,
+                                                 has_transmission,
+                                                 left_index,
+                                                 right_index,
+                                                 left_prob,
+                                                 vis_mask_cell,
+                                                 vis_q_cell))
     {
       return 0.0f;
     }
@@ -973,7 +1022,8 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
                                 const int emitter_object,
                                 const uint emitter_id,
                                 const int object_receiver,
-                                const uint32_t vis_mask_cell = 0xFFFFFFFFu)
+                                const uint32_t vis_mask_cell = 0xFFFFFFFFu,
+                                const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
 {
   if (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) {
     const float3 D_times_t = N;
@@ -983,8 +1033,16 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
         kg, P, D, dt, path_flag, emitter_object, emitter_id, object_receiver, 0xFFFFFFFFu);
   }
 
-  return light_tree_pdf<false>(
-      kg, P, N, 0.0f, path_flag, emitter_object, emitter_id, object_receiver, vis_mask_cell);
+  return light_tree_pdf<false>(kg,
+                               P,
+                               N,
+                               0.0f,
+                               path_flag,
+                               emitter_object,
+                               emitter_id,
+                               object_receiver,
+                               vis_mask_cell,
+                               vis_q_cell);
 }
 
 CCL_NAMESPACE_END

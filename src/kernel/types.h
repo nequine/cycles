@@ -1435,6 +1435,10 @@ struct ccl_align(16) KernelData {
   uint max_closures;
   uint max_shaders;
   uint volume_stack_size;
+  /* Tier 2.4: Wavefront SHADE_SURFACE coherence sub-bucketing (fits in existing 12B alignment
+   * padding before KernelCamera; max_sort_keys == max_shaders when guiding is off). */
+  uint max_sort_keys;
+  uint sort_coherence_subbuckets;
 
   /* Always dynamic data members. */
   KernelCamera cam;
@@ -1845,23 +1849,36 @@ typedef struct ccl_align(16) GuidingWriteStats {
   float lobe_sum_inv_d[GUIDING_VMF_NUM_LOBES];
   float sum_irradiance;
   float sum_irradiance_indirect;
+  /* Online 1D Newton variance-optimal alpha moments (Tier 2.1):
+   *  - sum_irradiance_sq_guided : S'(alpha0) = sum y^2 * r(w)
+   *  - sum_irradiance_sq_bsdf   : 0.5 * S''(alpha0) = sum y^2 * r(w)^2
+   *  - sum_irradiance_sq        : S(alpha0) = sum y^2 */
   float sum_irradiance_sq_guided;
   float sum_irradiance_sq_bsdf;
   float sum_weight;
   uint32_t num_splats;
   uint32_t num_queries;
   uint32_t sss_queries;
-  float pad1;
+  float sum_irradiance_sq;
   float pad2;
 } GuidingWriteStats;
 static_assert(sizeof(GuidingWriteStats) == 160, "GuidingWriteStats must be 160 bytes");
 
-/* Lock-free 32-byte per-fine-cell Light-Tree visibility accumulator (P3.2).
- * Each byte holds: bit 7 (0x80) = sticky PASSED flag, bits 0..5 = saturating attempt count <= 32. */
+/* Lock-free 32-byte per-fine-cell Light-Tree visibility accumulator (P3.2 / Tier 2.3).
+ * Each byte holds: bits 0..3 = saturating attempt count [0..15],
+ *                  bits 4..7 = saturating pass count [0..15] (strictly <= attempts). */
 typedef struct ccl_align(16) GuidingVisStats {
   uint32_t cluster_bytes[8];
 } GuidingVisStats;
 static_assert(sizeof(GuidingVisStats) == 32, "GuidingVisStats must be 32 bytes");
+
+/* Barrier-immutable 16-byte per-fine-cell 4-bit fractional Light-Tree visibility table (Tier 2.3).
+ * Packs 32 x 4-bit quantized visibility levels q in [0..15] across 4 uint32 words
+ * (q=0 -> GUIDING_LIGHT_VIS_FLOOR, q=15 -> 1.0). Only fetched when light_tree_vis_mask != ~0u. */
+typedef struct ccl_align(16) GuidingVisRead {
+  uint32_t words[4];
+} GuidingVisRead;
+static_assert(sizeof(GuidingVisRead) == 16, "GuidingVisRead must be 16 bytes");
 
 /* Runtime-mutable (DONT_SPECIALIZE) guiding feature mask updated between waves
  * for navigation fast-path and per-feature scene-level auto-gating (P3.5). */
