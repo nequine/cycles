@@ -96,6 +96,18 @@ DeviceScene::DeviceScene(Device *device)
                          "guiding_em_summary",
                          MEM_GLOBAL,
                          MEM_FLAG_PER_DEVICE | MEM_FLAG_NO_HOST_FALLBACK),
+      guiding_active_coarse(device,
+                            "guiding_active_coarse",
+                            MEM_GLOBAL,
+                            MEM_FLAG_PER_DEVICE | MEM_FLAG_NO_HOST_FALLBACK),
+      guiding_active_fine(device,
+                          "guiding_active_fine",
+                          MEM_GLOBAL,
+                          MEM_FLAG_PER_DEVICE | MEM_FLAG_NO_HOST_FALLBACK),
+      guiding_active_counts(device,
+                            "guiding_active_counts",
+                            MEM_GLOBAL,
+                            MEM_FLAG_PER_DEVICE | MEM_FLAG_NO_HOST_FALLBACK),
       image_textures(device, "image_textures", MEM_GLOBAL),
       /* These are read-write for the texture cache, so need to be per device
        * and without host fallback to avoid race conditions between devices

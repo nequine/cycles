@@ -1373,18 +1373,33 @@ void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples, uint32_t
   }
 
   queue_->init_execution();
+  int dispatch_coarse = num_coarse;
+  int dispatch_fine = num_fine;
+  const bool use_active = (device_scene_->data.integrator.guiding_use_active_list != 0) &&
+                          (device_scene_->guiding_active_counts.size() >= 2);
+  if (use_active) {
+    queue_->copy_from_device(device_scene_->guiding_active_counts);
+    queue_->synchronize();
+    const uint *counts = device_scene_->guiding_active_counts.data();
+    dispatch_coarse = min((int)counts[0], num_coarse);
+    dispatch_fine = min((int)counts[1], num_fine);
+    if (dispatch_coarse <= 0 && dispatch_fine <= 0) {
+      return;
+    }
+  }
+
   const bool have_summary = (device_scene_->guiding_em_summary.size() >= GUIDING_EM_SUMMARY_SIZE);
   if (have_summary) {
     queue_->zero_to_device(device_scene_->guiding_em_summary);
   }
   const float split_thresh = 0.45f;
-  {
-    const DeviceKernelArguments args(&num_coarse, &split_thresh);
-    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_COARSE, num_coarse, args);
+  if (dispatch_coarse > 0) {
+    const DeviceKernelArguments args(&dispatch_coarse, &split_thresh);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_COARSE, dispatch_coarse, args);
   }
-  {
-    const DeviceKernelArguments args(&num_fine, &completed_samples);
-    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM, num_fine, args);
+  if (dispatch_fine > 0) {
+    const DeviceKernelArguments args(&dispatch_fine, &completed_samples);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM, dispatch_fine, args);
   }
   if (out_summary && have_summary) {
     queue_->copy_from_device(device_scene_->guiding_em_summary);
@@ -1438,8 +1453,10 @@ bool PathTraceWorkGPU::has_adrrs_splitting() const
 {
   return (device_scene_->data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
          device_scene_->data.integrator.use_guiding &&
-         device_scene_->data.integrator.use_guiding_adrrs && !has_shadow_catcher() &&
-         !device_scene_->data.bake.use;
+         device_scene_->data.integrator.use_guiding_adrrs &&
+         ((device_scene_->data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) !=
+          0) &&
+         !has_shadow_catcher() && !device_scene_->data.bake.use;
 }
 
 bool PathTraceWorkGPU::can_split_main_paths() const

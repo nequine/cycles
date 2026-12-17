@@ -86,7 +86,7 @@ CCL_NAMESPACE_BEGIN
 #define GUIDING_MIN_OCTANT_HITS 8u
 #define GUIDING_MIN_TRAIN_SPLATS 4u
 #define GUIDING_COARSE_SUBDIV_THRESH 0.45f
-#define GUIDING_DEFAULT_GATE_KL 0.15f
+#define GUIDING_DEFAULT_GATE_KL 0.42f
 #define GUIDING_DEFAULT_COARSE_CAPACITY (1u << 16u) /* 65,536 coarse cells (2MB + 4MB) */
 #define GUIDING_DEFAULT_FINE_CAPACITY (1u << 18u)   /* 262,144 fine cells (32MB + 40MB) */
 
@@ -376,6 +376,13 @@ ccl_device_inline uint32_t guiding_probe_coarse(KernelGlobals kg,
         atomic_store_uint32(&cell->key_hi, kh);
         atomic_thread_fence_release();
         atomic_store_uint32(&cell->key_lo, kl);
+        if (kernel_data.integrator.guiding_use_active_list != 0) {
+          const uint32_t slot = atomic_fetch_and_inc_uint32(
+              &kernel_data_array(guiding_active_counts)[0]);
+          if (slot < cap) {
+            kernel_data_array(guiding_active_coarse)[slot] = idx;
+          }
+        }
         return idx;
       }
       if (prev == GUIDING_KEY_LOCKED) {
@@ -446,6 +453,13 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
         atomic_store_uint32(&cell->key_hi, kh);
         atomic_thread_fence_release();
         atomic_store_uint32(&cell->key_lo, kl);
+        if (kernel_data.integrator.guiding_use_active_list != 0) {
+          const uint32_t slot = atomic_fetch_and_inc_uint32(
+              &kernel_data_array(guiding_active_counts)[1]);
+          if (slot < cap) {
+            kernel_data_array(guiding_active_fine)[slot] = idx;
+          }
+        }
         return idx;
       }
       if (prev == GUIDING_KEY_LOCKED) {
@@ -580,15 +594,63 @@ ccl_device_forceinline float3 guiding_cell_center_from_handle(KernelGlobals kg,
  * Stack-Local Parallax-Shifted & Analytical Product vMF Surface Distribution
  * -------------------------------------------------------------------------- */
 
-struct GuidingSurfaceDist {
-  float3 prod_mu[GUIDING_VMF_NUM_LOBES];
-  float prod_kappa[GUIDING_VMF_NUM_LOBES];
-  float prod_weight[GUIDING_VMF_NUM_LOBES];
+/* Compact packing for stack-local product vMF lobes (cuts GuidingSurfaceDist/GuidingVolumeDist
+ * GPU register footprint by ~2.5x-3x with zero bias because sample & PDF share exact decode).
+ *  low  16 bits: weight_u16 in [0..65535] (exact sum == 65535 across lobes)
+ *  high 16 bits: kappa_u16  in [0..65535] with scale 127.0 (step 0.0079, range [0, 516.0]) */
+ccl_device_forceinline uint32_t guiding_pack_kw(const uint32_t weight_u16, const float kappa)
+{
+  const uint32_t k_u16 = (uint32_t)clamp((int32_t)floorf(kappa * 127.0f + 0.5f), 0, 65535);
+  return (weight_u16 & 0xFFFFu) | (k_u16 << 16u);
+}
 
-  float3 cell_offset;     /* cell_center - P for parallax-shifted rad_pdf in RIS */
-  uint32_t fine_idx;      /* Index into guiding_cells_read (already L1-hot) */
-  float alpha;            /* Online auto-gated guiding probability in [0, ALPHA_MAX] */
-  float non_sing_prob;    /* Sum of non-singular BSDF closure weights / total weights */
+ccl_device_forceinline float guiding_unpack_weight(const uint32_t kw)
+{
+  return (float)(kw & 0xFFFFu) * (1.0f / 65535.0f);
+}
+
+ccl_device_forceinline float guiding_unpack_kappa(const uint32_t kw)
+{
+  return (float)(kw >> 16u) * (1.0f / 127.0f);
+}
+
+/* Quantize normalized lobe weights to exact-sum 16-bit integers (sum == 65535) and pack lobes. */
+ccl_device_forceinline void guiding_pack_product_lobes(const ccl_private float3 *mup,
+                                                       const ccl_private float *prod_k,
+                                                       const ccl_private float *pw,
+                                                       const float sum_prod_w,
+                                                       ccl_private uint32_t *out_mu_oct,
+                                                       ccl_private uint32_t *out_kw)
+{
+  const float inv_prod = 1.0f / sum_prod_w;
+  uint32_t w_u16[GUIDING_VMF_NUM_LOBES];
+  uint32_t sum_u16 = 0u;
+  int max_k = 0;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    const uint32_t q = (uint32_t)clamp(
+        (int32_t)floorf(pw[k] * inv_prod * 65535.0f + 0.5f), 0, 65535);
+    w_u16[k] = q;
+    sum_u16 += q;
+    if (q > w_u16[max_k]) {
+      max_k = k;
+    }
+  }
+  const int32_t adjusted = clamp((int32_t)w_u16[max_k] + (65535 - (int32_t)sum_u16), 0, 65535);
+  w_u16[max_k] = (uint32_t)adjusted;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    out_mu_oct[k] = guiding_oct_encode(mup[k]);
+    out_kw[k] = guiding_pack_kw(w_u16[k], prod_k[k]);
+  }
+}
+
+struct GuidingSurfaceDist {
+  uint32_t prod_mu_oct[GUIDING_VMF_NUM_LOBES];
+  uint32_t prod_kw[GUIDING_VMF_NUM_LOBES];
+
+  packed_float3 cell_offset; /* cell_center - P for parallax-shifted rad_pdf in RIS */
+  uint32_t fine_idx;         /* Index into guiding_cells_read (already L1-hot) */
+  float alpha;               /* Online auto-gated guiding probability in [0, ALPHA_MAX] */
+  float non_sing_prob;       /* Sum of non-singular BSDF closure weights / total weights */
   bool valid;
 };
 
@@ -704,6 +766,9 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   const float3 offset = cell_center - P;
   dist->cell_offset = offset;
   dist->fine_idx = fine_idx;
+  float3 mup_arr[GUIDING_VMF_NUM_LOBES];
+  float prod_k_arr[GUIDING_VMF_NUM_LOBES];
+  float pw_arr[GUIDING_VMF_NUM_LOBES];
   float sum_prod_w = 0.0f;
 
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
@@ -730,25 +795,24 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
     const float prod_i = guiding_vmf_product_integral(kappa, kappa_b, kp);
     const float pw = w * prod_i;
 
-    dist->prod_mu[k] = mup;
-    dist->prod_kappa[k] = prod_k;
-    dist->prod_weight[k] = pw;
+    mup_arr[k] = mup;
+    prod_k_arr[k] = prod_k;
+    pw_arr[k] = pw;
     sum_prod_w += pw;
   }
 
   if (sum_prod_w > 1.0e-12f) {
-    const float inv_prod = 1.0f / sum_prod_w;
-    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-      dist->prod_weight[k] *= inv_prod;
-    }
+    guiding_pack_product_lobes(
+        mup_arr, prod_k_arr, pw_arr, sum_prod_w, dist->prod_mu_oct, dist->prod_kw);
   }
   else {
     /* Degenerate backside-only radiance: fall back cleanly to cosine/uniform weights. */
-    const float inv_n = 1.0f / (float)GUIDING_VMF_NUM_LOBES;
+    const uint32_t mu_b_oct = guiding_oct_encode(mu_b);
+    const uint32_t base_w = 65535u / (uint32_t)GUIDING_VMF_NUM_LOBES;
+    const uint32_t rem_w = 65535u - base_w * (uint32_t)GUIDING_VMF_NUM_LOBES;
     for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-      dist->prod_mu[k] = mu_b;
-      dist->prod_kappa[k] = kappa_b;
-      dist->prod_weight[k] = inv_n;
+      dist->prod_mu_oct[k] = mu_b_oct;
+      dist->prod_kw[k] = guiding_pack_kw(base_w + ((k == 0) ? rem_w : 0u), kappa_b);
     }
   }
 
@@ -767,13 +831,19 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
 #endif
 }
 
-ccl_device_forceinline float guiding_surface_dist_pdf(const ccl_private GuidingSurfaceDist *dist,
-                                                      const float3 wo)
+#ifdef __KERNEL_GPU__
+ccl_device_noinline
+#else
+ccl_device_forceinline
+#endif
+    float guiding_surface_dist_pdf(const ccl_private GuidingSurfaceDist *dist, const float3 wo)
 {
   float pdf = 0.0f;
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-    if (dist->prod_weight[k] > 0.0f) {
-      pdf += dist->prod_weight[k] * guiding_vmf_pdf(dist->prod_mu[k], dist->prod_kappa[k], wo);
+    const uint32_t kw = dist->prod_kw[k];
+    if ((kw & 0xFFFFu) != 0u) {
+      pdf += guiding_unpack_weight(kw) *
+             guiding_vmf_pdf(guiding_oct_decode(dist->prod_mu_oct[k]), guiding_unpack_kappa(kw), wo);
     }
   }
   return pdf;
@@ -793,7 +863,7 @@ ccl_device_noinline float guiding_surface_dist_rad_pdf(
     float3 mu = guiding_oct_decode(lobe.mu_oct);
     float kappa = clamp(lobe.kappa, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
     if (lobe.inv_mean_dist > 1.0e-5f) {
-      const float3 d_vec = mu + dist->cell_offset * lobe.inv_mean_dist;
+      const float3 d_vec = mu + make_float3(dist->cell_offset) * lobe.inv_mean_dist;
       const float d_len = len(d_vec);
       if (d_len > 0.15f) {
         mu = d_vec / d_len;
@@ -811,21 +881,28 @@ ccl_device_noinline float guiding_surface_dist_rad_pdf(
 #endif
 }
 
-ccl_device_forceinline float guiding_surface_dist_sample(
-    const ccl_private GuidingSurfaceDist *dist, const float3 u, ccl_private float3 *wo)
+#ifdef __KERNEL_GPU__
+ccl_device_noinline
+#else
+ccl_device_forceinline
+#endif
+    float guiding_surface_dist_sample(const ccl_private GuidingSurfaceDist *dist,
+                                      const float3 u,
+                                      ccl_private float3 *wo)
 {
   /* Pick lobe k using u.z, then sample lobe direction with (u.x, u.y). */
   int chosen = GUIDING_VMF_NUM_LOBES - 1;
   float cdf = 0.0f;
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-    cdf += dist->prod_weight[k];
+    cdf += guiding_unpack_weight(dist->prod_kw[k]);
     if (u.z < cdf) {
       chosen = k;
       break;
     }
   }
-  *wo = guiding_vmf_sample(
-      dist->prod_mu[chosen], dist->prod_kappa[chosen], make_float2(u.x, u.y));
+  *wo = guiding_vmf_sample(guiding_oct_decode(dist->prod_mu_oct[chosen]),
+                           guiding_unpack_kappa(dist->prod_kw[chosen]),
+                           make_float2(u.x, u.y));
   return guiding_surface_dist_pdf(dist, *wo);
 }
 
@@ -882,6 +959,47 @@ ccl_device_forceinline bool calculate_ris_target(
  * Online Training Splats (E-Step into GuidingWriteStats & GuidingCoarseStats)
  * -------------------------------------------------------------------------- */
 
+/* Progressive hot-cell thinning stride: keeps 100% of samples on sparse/warmup cells (< 256
+ * samples/wave) and thins hot cells by 4x/8x/16x with exact weight/count scaling (zero bias). */
+ccl_device_forceinline uint32_t guiding_thin_stride(const uint32_t count)
+{
+  if (count < 256u) {
+    return 1u;
+  }
+  if (count < 1024u) {
+    return 4u;
+  }
+  if (count < 4096u) {
+    return 8u;
+  }
+  return 16u;
+}
+
+ccl_device_forceinline bool guiding_thin_accept(const uint32_t stride,
+                                                const uint32_t h0,
+                                                const uint32_t h1)
+{
+  if (stride <= 1u) {
+    return true;
+  }
+  uint32_t h = h0 ^ (h1 * 0x9E3779B9u);
+  h ^= h >> 16u;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13u;
+  return (h & (stride - 1u)) == 0u;
+}
+
+ccl_device_forceinline void guiding_inc_queries_thinned(ccl_global GuidingWriteStats *wstats,
+                                                        const uint32_t fine_idx,
+                                                        const uint32_t seed)
+{
+  const uint32_t cur_q = atomic_load_uint32(&wstats->num_queries);
+  const uint32_t stride = guiding_thin_stride(cur_q);
+  if (guiding_thin_accept(stride, fine_idx ^ cur_q, seed)) {
+    atomic_fetch_and_add_uint32(&wstats->num_queries, stride);
+  }
+}
+
 ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
                                               const uint32_t cell_handle,
                                               const uint32_t wi_oct,
@@ -907,6 +1025,15 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
     /* Cell already converged to isotropic/uniform illumination and auto-gated off; skip atomics. */
     return;
   }
+
+  ccl_global GuidingWriteStats *wstats = &kernel_data_array(guiding_cells_write)[fine_idx];
+  const uint32_t cur_splats = atomic_load_uint32(&wstats->num_splats);
+  const uint32_t stride = guiding_thin_stride(cur_splats);
+  if (!guiding_thin_accept(stride, fine_idx ^ wi_oct, cur_splats ^ __float_as_uint(radiance_w_in)))
+  {
+    return;
+  }
+  const float thin_scale = (float)stride;
   const bool is_trained = (flags & GUIDING_CELL_FLAG_TRAINED) != 0u;
 
   /* Firefly-safe Huber cap on training weights ONLY (rendering PDF stays 100% unbiased!). */
@@ -917,7 +1044,7 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
   if (kernel_data.integrator.sample_clamp_indirect < 1.0e18f) {
     max_w = fminf(max_w, kernel_data.integrator.sample_clamp_indirect * 8.0f);
   }
-  const float w = fminf(radiance_w_in, max_w);
+  const float w_raw = fminf(radiance_w_in, max_w);
   const float3 dir = guiding_oct_decode(wi_oct);
   const float inv_d = (hit_dist < GUIDING_DIST_INF * 0.5f && hit_dist > 1.0e-4f) ?
                           fminf(1.0f / hit_dist, 1.0e3f) :
@@ -928,24 +1055,30 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
   const float3 cell_N = guiding_normal_oct6_decode(n_oct6);
   const float cos_n = ((flags & GUIDING_CELL_FLAG_VOLUME) != 0u) ? 0.25f :
                                                                    fmaxf(dot(dir, cell_N), 0.0f);
-  const float irr_sample = w * cos_n * M_1_PI_F;
+  const float irr_raw = w_raw * cos_n * M_1_PI_F;
+  const float w = w_raw * thin_scale;
+  const float irr_sample = irr_raw * thin_scale;
 
-  ccl_global GuidingWriteStats *wstats = &kernel_data_array(guiding_cells_write)[fine_idx];
   atomic_add_and_fetch_float(&wstats->sum_irradiance, irr_sample);
   if (is_indirect) {
     atomic_add_and_fetch_float(&wstats->sum_irradiance_indirect, irr_sample);
   }
   atomic_add_and_fetch_float(&wstats->sum_weight, w);
-  atomic_fetch_and_inc_uint32(&wstats->num_splats);
+  atomic_fetch_and_add_uint32(&wstats->num_splats, stride);
 
-  /* Update Tier-1 coarse cell sub-octant log-luminance for lookahead subdivision. */
-  const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(flags);
-  if (coarse_idx < kernel_data.integrator.guiding_coarse_capacity) {
-    const uint32_t oct = GUIDING_HANDLE_GET_OCTANT(cell_handle);
-    ccl_global GuidingCoarseStats *cstats = &kernel_data_array(guiding_coarse_write)[coarse_idx];
-    atomic_add_and_fetch_float(&cstats->octant_sum_lum[oct],
-                               logf(1.0f + irr_sample) * 1.44269504f);
-    atomic_fetch_and_inc_uint32(&cstats->octant_hit_count[oct]);
+  /* Update Tier-1 coarse cell sub-octant log-luminance for lookahead subdivision only while
+   * the cell is unsplit and its octant has not yet saturated this wave (saves 2 atomics/splat). */
+  if ((flags & GUIDING_CELL_FLAG_IS_FINE) == 0u) {
+    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(flags);
+    if (coarse_idx < kernel_data.integrator.guiding_coarse_capacity) {
+      const uint32_t oct = GUIDING_HANDLE_GET_OCTANT(cell_handle);
+      ccl_global GuidingCoarseStats *cstats = &kernel_data_array(guiding_coarse_write)[coarse_idx];
+      if (atomic_load_uint32(&cstats->octant_hit_count[oct]) < 64u) {
+        atomic_add_and_fetch_float(&cstats->octant_sum_lum[oct],
+                                   logf(1.0f + irr_raw) * 1.44269504f);
+        atomic_fetch_and_inc_uint32(&cstats->octant_hit_count[oct]);
+      }
+    }
   }
 
   /* E-Step: assign directional splat to vMF lobes. */
@@ -998,13 +1131,14 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
     if (psum > 1.0e-12f) {
       const float r0 = p0 / psum;
       const float r1 = 1.0f - r0;
-      const float w0 = w * r0;
+      const bool split_second = (r1 > 0.12f && best1 != best0);
+      const float w0 = split_second ? (w * r0) : w;
       atomic_add_and_fetch_float(&wstats->lobe_sum_w[best0], w0);
       atomic_add_and_fetch_float(&wstats->lobe_sum_x[best0], w0 * dir.x);
       atomic_add_and_fetch_float(&wstats->lobe_sum_y[best0], w0 * dir.y);
       atomic_add_and_fetch_float(&wstats->lobe_sum_z[best0], w0 * dir.z);
       atomic_add_and_fetch_float(&wstats->lobe_sum_inv_d[best0], w0 * inv_d);
-      if (r1 > 0.02f && best1 != best0) {
+      if (split_second) {
         const float w1 = w * r1;
         atomic_add_and_fetch_float(&wstats->lobe_sum_w[best1], w1);
         atomic_add_and_fetch_float(&wstats->lobe_sum_x[best1], w1 * dir.x);
@@ -1046,11 +1180,15 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
 
 /* Tier-1 Lookahead Illumination Subdivision update (Zheng et al. 2026). */
 ccl_device void integrator_guiding_update_coarse(KernelGlobals kg,
-                                                 const int coarse_idx,
+                                                 const int work_idx,
                                                  const float split_thresh)
 {
 #if defined(__KERNEL_GUIDING__)
-  if ((uint32_t)coarse_idx >= kernel_data.integrator.guiding_coarse_capacity) {
+  uint32_t coarse_idx = (uint32_t)work_idx;
+  if (kernel_data.integrator.guiding_use_active_list != 0) {
+    coarse_idx = kernel_data_array(guiding_active_coarse)[work_idx];
+  }
+  if (coarse_idx >= kernel_data.integrator.guiding_coarse_capacity) {
     return;
   }
   ccl_global GuidingCoarseCell *cell = &kernel_data_array(guiding_coarse_read)[coarse_idx];
@@ -1097,7 +1235,7 @@ ccl_device void integrator_guiding_update_coarse(KernelGlobals kg,
   cell->fine_subdiv_mask = (subdiv_bits & 0xFFu) | (total_hits << 8u);
 #else
   (void)kg;
-  (void)coarse_idx;
+  (void)work_idx;
   (void)split_thresh;
 #endif
 }
@@ -1115,6 +1253,9 @@ ccl_device_forceinline void guiding_em_record_summary(KernelGlobals kg,
   ccl_global uint *summary = kernel_data_array(guiding_em_summary);
   if (is_sss_cell) {
     atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_SSS_ACTIVE]);
+    if (converged) {
+      atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_SSS_CONVERGED]);
+    }
   }
   if (cell->light_tree_vis_mask != 0xFFFFFFFFu) {
     atomic_fetch_and_inc_uint32(&summary[GUIDING_EM_SUMMARY_VIS_OCCLUDED]);
@@ -1148,11 +1289,15 @@ ccl_device_forceinline void guiding_em_record_summary(KernelGlobals kg,
 
 /* Tier-2 Incremental MAP-EM M-Step + KL-Divergence Auto-Gating. */
 ccl_device void integrator_guiding_update_em(KernelGlobals kg,
-                                             const int fine_idx,
+                                             const int work_idx,
                                              const int completed_samples)
 {
 #if defined(__KERNEL_GUIDING__)
-  if ((uint32_t)fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+  uint32_t fine_idx = (uint32_t)work_idx;
+  if (kernel_data.integrator.guiding_use_active_list != 0) {
+    fine_idx = kernel_data_array(guiding_active_fine)[work_idx];
+  }
+  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
     return;
   }
   ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
@@ -1483,7 +1628,10 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   kl_est = fmaxf(kl_est, 0.0f);
 
   const float gate_kl = kernel_data.integrator.guiding_auto_gate_kl;
-  const float eff_gate_kl = is_vol_cell ? (gate_kl * 2.0f) : gate_kl;
+  /* Keep volume KL thresholds calibrated independently of surface gate_kl so moderate-KL
+   * interior fog (e.g. doorway shafts) stays fully guided while open-sky clouds gate off. */
+  const float vol_gate_kl = fminf(gate_kl * 2.0f, 0.30f);
+  const float eff_gate_kl = is_vol_cell ? vol_gate_kl : gate_kl;
   const float user_prob = clamp(
       is_vol_cell ? kernel_data.integrator.volume_guiding_probability :
                     kernel_data.integrator.surface_guiding_probability,
@@ -1491,28 +1639,32 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
       1.0f);
   uint32_t new_flags = (flags | GUIDING_CELL_FLAG_TRAINED) & ~GUIDING_CELL_FLAG_GATED_OFF;
 
-  /* Auto-gate flat/uniform cells after >= 4 samples so open exteriors pay ~0 guiding overhead.
+  /* Auto-gate flat/uniform cells starting at wave 1 (completed_samples >= 4) ONLY when the cell
+   * is already trained or has high cold-start directional coverage (>= 24 splats AND >= 50% of
+   * queries returned non-zero radiance). Open skies & studio HDRIs hit ~100% splat rate and gate
+   * off immediately at 4 spp (zero tax), while dark indirect-only rooms (low wave-1 hit rate)
+   * wait until wave 2 after multi-bounce bootstrapping and soft-EM sharpen their doorway lobes.
    * For non-SSS 3D volume cells, an open-sky hemisphere already has KL(hemisphere || S^2) = ln(2)
-   * (~0.693 nats), so gate volume directional guiding_alpha to 0 below 0.65 + 2*gate_kl while
-   * keeping GUIDING_CELL_FLAG_GATED_OFF at 2*gate_kl so Dwivedi SSS interior cells stay intact. */
-  if (eff_gate_kl > 0.0f && completed_samples >= 4 && cell->sample_count >= 12.0f &&
+   * (~0.693 nats), so soft-zero volume guiding_alpha below 0.65 + vol_gate_kl without setting
+   * permanent GATED_OFF (keeping Dwivedi SSS interior cells intact and splats alive). */
+  const bool kl_confident = was_trained || (wave_splats >= 24u && wave_splats * 2u >= wave_queries);
+  if (eff_gate_kl > 0.0f && completed_samples >= 4 && kl_confident && cell->sample_count >= 12.0f &&
       kl_est < eff_gate_kl)
   {
     new_flags |= GUIDING_CELL_FLAG_GATED_OFF;
     cell->guiding_alpha = 0.0f;
   }
   else if (is_vol_cell && !is_sss_cell && gate_kl > 0.0f && completed_samples >= 4 &&
-           cell->sample_count >= 12.0f && kl_est < (0.65f + gate_kl * 2.0f))
+           cell->sample_count >= 12.0f && kl_est < (0.65f + vol_gate_kl))
   {
     cell->guiding_alpha = 0.0f;
   }
   else {
-    /* Smoothly ramp alpha with directional concentration (higher KL => stronger guiding).
-     * Keep volume cells capped at user_prob * 1.15 (<= 0.65) so multi-bounce volume random walks
-     * preserve generous exact-phase coverage and never suffer 1/(1-alpha)^N weight explosion. */
-    const float kl_t = clamp((kl_est - 0.10f) / 1.40f, 0.0f, 1.0f);
+    /* Smoothly ramp alpha with directional concentration. Anchor the ramp at 0.15 nats so
+     * raising the surface auto-gate threshold never weakens guiding_alpha on active cells. */
+    const float kl_t = clamp((kl_est - 0.15f) / 1.25f, 0.0f, 1.0f);
     const float target_alpha = is_vol_cell ? (user_prob * (0.45f + 0.70f * kl_t)) :
-                                             (user_prob * (0.5f + 1.0f * kl_t));
+                                             (user_prob * (0.35f + 1.15f * kl_t));
     const float max_alpha = is_vol_cell ? 0.65f : GUIDING_ALPHA_MAX;
     cell->guiding_alpha = (user_prob > 0.0f) ? clamp(target_alpha, GUIDING_ALPHA_MIN, max_alpha) :
                                                0.0f;
@@ -1523,12 +1675,14 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   const float irr_delta = fabsf(cell->irradiance_est - prev_irr_est) /
                           fmaxf(cell->irradiance_est, 1.0e-4f);
   const float alpha_delta = fabsf(cell->guiding_alpha - prev_alpha);
-  const bool converged = was_trained && cell->sample_count >= 32.0f && irr_delta < 0.08f &&
-                         alpha_delta < 0.04f;
+  const bool converged = is_sss_cell ?
+                             (was_trained && cell->sample_count >= 16.0f && irr_delta < 0.12f) :
+                             (was_trained && cell->sample_count >= 32.0f && irr_delta < 0.08f &&
+                              alpha_delta < 0.04f);
   guiding_em_record_summary(kg, cell, is_sss_cell, converged);
 #else
   (void)kg;
-  (void)fine_idx;
+  (void)work_idx;
   (void)completed_samples;
 #endif
 }
@@ -1772,8 +1926,11 @@ ccl_device_forceinline void guiding_record_surface_segment(
       const ccl_global GuidingReadCell *cur_cell =
           &kernel_data_array(guiding_cells_read)[fine_idx];
       if ((cur_cell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
-        atomic_fetch_and_inc_uint32(
-            &kernel_data_array(guiding_cells_write)[fine_idx].num_queries);
+        const uint32_t q_seed = INTEGRATOR_STATE(state, path, rng_pixel) ^
+                                ((uint32_t)INTEGRATOR_STATE(state, path, sample) * 0x9E3779B9u +
+                                 (uint32_t)INTEGRATOR_STATE(state, path, bounce));
+        guiding_inc_queries_thinned(
+            &kernel_data_array(guiding_cells_write)[fine_idx], fine_idx, q_seed);
       }
 
       /* Multi-bounce indirect bootstrapping (zero double-counting of direct NEE):
@@ -1969,11 +2126,21 @@ ccl_device_forceinline void guiding_record_direct_light(
     if (cell_idx < kernel_data.integrator.guiding_fine_capacity && cluster_code != 0u) {
       guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code);
       if (INTEGRATOR_STATE(state, shadow_path, bounce) == 0) {
-        const float dir_lum = average(shadow_tp);
-        if (isfinite_safe(dir_lum) && dir_lum > 1.0e-8f) {
-          const float capped_dir = fminf(dir_lum, 1.0e4f);
-          atomic_add_and_fetch_float(
-              &kernel_data_array(guiding_cells_write)[cell_idx].sum_irradiance, capped_dir);
+        const ccl_global GuidingReadCell *dcell = &kernel_data_array(guiding_cells_read)[cell_idx];
+        if ((dcell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
+          const float dir_lum = average(shadow_tp);
+          if (isfinite_safe(dir_lum) && dir_lum > 1.0e-8f) {
+            ccl_global GuidingWriteStats *dwstats =
+                &kernel_data_array(guiding_cells_write)[cell_idx];
+            const uint32_t cur_q = atomic_load_uint32(&dwstats->num_queries);
+            const uint32_t stride = guiding_thin_stride(cur_q);
+            const uint32_t seed = INTEGRATOR_STATE(state, shadow_path, rng_pixel) ^
+                                  __float_as_uint(dir_lum);
+            if (guiding_thin_accept(stride, cell_idx ^ cur_q, seed)) {
+              const float capped_dir = fminf(dir_lum, 1.0e4f) * (float)stride;
+              atomic_add_and_fetch_float(&dwstats->sum_irradiance, capped_dir);
+            }
+          }
         }
       }
     }
@@ -2003,9 +2170,8 @@ ccl_device_forceinline void guiding_record_direct_light(
 #define GUIDING_VOL_SIMILARITY_RAMP_BOUNCES 16
 
 struct GuidingVolumeDist {
-  float3 prod_mu[GUIDING_VMF_NUM_LOBES];
-  float prod_kappa[GUIDING_VMF_NUM_LOBES];
-  float prod_weight[GUIDING_VMF_NUM_LOBES];
+  uint32_t prod_mu_oct[GUIDING_VMF_NUM_LOBES];
+  uint32_t prod_kw[GUIDING_VMF_NUM_LOBES];
   float alpha;
   bool valid;
 };
@@ -2102,6 +2268,9 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
   const float kappa_p_cap = (abs_g > 1.0e-3f) ? fminf(guiding_vmf_inv_A3(abs_g), 24.0f) : 0.0f;
 
   const float3 offset = cell_center - P;
+  float3 mup_arr[GUIDING_VMF_NUM_LOBES];
+  float prod_k_arr[GUIDING_VMF_NUM_LOBES];
+  float pw_arr[GUIDING_VMF_NUM_LOBES];
   float sum_prod_w = 0.0f;
 
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
@@ -2144,17 +2313,15 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
     }
 
     const float pw = w * conv_w;
-    dist->prod_mu[k] = mup;
-    dist->prod_kappa[k] = prod_k;
-    dist->prod_weight[k] = pw;
+    mup_arr[k] = mup;
+    prod_k_arr[k] = prod_k;
+    pw_arr[k] = pw;
     sum_prod_w += pw;
   }
 
   if (sum_prod_w > 1.0e-12f) {
-    const float inv_prod = 1.0f / sum_prod_w;
-    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-      dist->prod_weight[k] *= inv_prod;
-    }
+    guiding_pack_product_lobes(
+        mup_arr, prod_k_arr, pw_arr, sum_prod_w, dist->prod_mu_oct, dist->prod_kw);
   }
   else {
     return false;
@@ -2173,32 +2340,45 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
 #endif
 }
 
-ccl_device_forceinline float guiding_volume_dist_pdf(const ccl_private GuidingVolumeDist *dist,
-                                                     const float3 wo)
+#ifdef __KERNEL_GPU__
+ccl_device_noinline
+#else
+ccl_device_forceinline
+#endif
+    float guiding_volume_dist_pdf(const ccl_private GuidingVolumeDist *dist, const float3 wo)
 {
   float pdf = 0.0f;
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-    if (dist->prod_weight[k] > 0.0f) {
-      pdf += dist->prod_weight[k] * guiding_vmf_pdf(dist->prod_mu[k], dist->prod_kappa[k], wo);
+    const uint32_t kw = dist->prod_kw[k];
+    if ((kw & 0xFFFFu) != 0u) {
+      pdf += guiding_unpack_weight(kw) *
+             guiding_vmf_pdf(guiding_oct_decode(dist->prod_mu_oct[k]), guiding_unpack_kappa(kw), wo);
     }
   }
   return pdf;
 }
 
-ccl_device_forceinline float guiding_volume_dist_sample(
-    const ccl_private GuidingVolumeDist *dist, const float3 u, ccl_private float3 *wo)
+#ifdef __KERNEL_GPU__
+ccl_device_noinline
+#else
+ccl_device_forceinline
+#endif
+    float guiding_volume_dist_sample(const ccl_private GuidingVolumeDist *dist,
+                                     const float3 u,
+                                     ccl_private float3 *wo)
 {
   int chosen = GUIDING_VMF_NUM_LOBES - 1;
   float cdf = 0.0f;
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-    cdf += dist->prod_weight[k];
+    cdf += guiding_unpack_weight(dist->prod_kw[k]);
     if (u.z < cdf) {
       chosen = k;
       break;
     }
   }
-  *wo = guiding_vmf_sample(
-      dist->prod_mu[chosen], dist->prod_kappa[chosen], make_float2(u.x, u.y));
+  *wo = guiding_vmf_sample(guiding_oct_decode(dist->prod_mu_oct[chosen]),
+                           guiding_unpack_kappa(dist->prod_kw[chosen]),
+                           make_float2(u.x, u.y));
   return guiding_volume_dist_pdf(dist, *wo);
 }
 
@@ -2365,8 +2545,11 @@ ccl_device_forceinline void guiding_record_bssrdf_exit(
       const ccl_global GuidingReadCell *cur_cell =
           &kernel_data_array(guiding_cells_read)[fine_idx];
       if ((cur_cell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
-        atomic_fetch_and_inc_uint32(
-            &kernel_data_array(guiding_cells_write)[fine_idx].num_queries);
+        const uint32_t q_seed = INTEGRATOR_STATE(state, path, rng_pixel) ^
+                                ((uint32_t)INTEGRATOR_STATE(state, path, sample) * 0x9E3779B9u +
+                                 (uint32_t)INTEGRATOR_STATE(state, path, bounce));
+        guiding_inc_queries_thinned(
+            &kernel_data_array(guiding_cells_write)[fine_idx], fine_idx, q_seed);
       }
       if (kernel_data_array(guiding_cells_write)[fine_idx].sss_queries == 0u) {
         atomic_fetch_and_inc_uint32(
@@ -2421,8 +2604,11 @@ ccl_device_forceinline void guiding_record_volume_segment(
       const ccl_global GuidingReadCell *cur_cell =
           &kernel_data_array(guiding_cells_read)[fine_idx];
       if ((cur_cell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
-        atomic_fetch_and_inc_uint32(
-            &kernel_data_array(guiding_cells_write)[fine_idx].num_queries);
+        const uint32_t q_seed = INTEGRATOR_STATE(state, path, rng_pixel) ^
+                                ((uint32_t)INTEGRATOR_STATE(state, path, sample) * 0x9E3779B9u +
+                                 (uint32_t)INTEGRATOR_STATE(state, path, bounce));
+        guiding_inc_queries_thinned(
+            &kernel_data_array(guiding_cells_write)[fine_idx], fine_idx, q_seed);
       }
 
       /* Multi-bounce volume indirect bootstrapping: propagate trained mean spherical indirect

@@ -387,6 +387,19 @@ void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples, uint32_t
     return;
   }
 
+  int dispatch_coarse = num_coarse;
+  int dispatch_fine = num_fine;
+  if (device_scene_->data.integrator.guiding_use_active_list != 0 &&
+      device_scene_->guiding_active_counts.size() >= 2)
+  {
+    const uint *counts = device_scene_->guiding_active_counts.data();
+    dispatch_coarse = min((int)counts[0], num_coarse);
+    dispatch_fine = min((int)counts[1], num_fine);
+    if (dispatch_coarse <= 0 && dispatch_fine <= 0) {
+      return;
+    }
+  }
+
   const bool have_summary = (device_scene_->guiding_em_summary.size() >= GUIDING_EM_SUMMARY_SIZE);
   if (have_summary) {
     memset(device_scene_->guiding_em_summary.data(),
@@ -397,16 +410,20 @@ void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples, uint32_t
   const float split_thresh = 0.45f;
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
   local_arena.execute([&]() {
-    parallel_for(blocked_range<int>(0, num_coarse, 1024), [&](const blocked_range<int> &r) {
-      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
-      kernels_.integrator_guiding_update_coarse(
-          kernel_globals, r.begin(), r.end(), split_thresh);
-    });
-    parallel_for(blocked_range<int>(0, num_fine, 1024), [&](const blocked_range<int> &r) {
-      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
-      kernels_.integrator_guiding_update_em(
-          kernel_globals, r.begin(), r.end(), completed_samples);
-    });
+    if (dispatch_coarse > 0) {
+      parallel_for(blocked_range<int>(0, dispatch_coarse, 256), [&](const blocked_range<int> &r) {
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
+        kernels_.integrator_guiding_update_coarse(
+            kernel_globals, r.begin(), r.end(), split_thresh);
+      });
+    }
+    if (dispatch_fine > 0) {
+      parallel_for(blocked_range<int>(0, dispatch_fine, 256), [&](const blocked_range<int> &r) {
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
+        kernels_.integrator_guiding_update_em(
+            kernel_globals, r.begin(), r.end(), completed_samples);
+      });
+    }
   });
 
   if (out_summary && have_summary) {

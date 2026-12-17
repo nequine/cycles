@@ -767,11 +767,15 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   float bsdf_avg_roughness_squared = 0.0f;
 
 #if defined(__KERNEL_GUIDING__)
+  const float rand_bsdf_guiding =
+      (guiding_dist != nullptr && guiding_dist->valid) ?
+          path_state_rng_1D(kg, rng_state, PRNG_SURFACE_BSDF_GUIDING) :
+          1.0f;
   label = surface_shader_bsdf_unified_sample_closure(kg,
-                                                     state,
                                                      sd,
                                                      sc,
                                                      rand_bsdf,
+                                                     rand_bsdf_guiding,
                                                      guiding_dist,
                                                      &bsdf_eval,
                                                      &bsdf_wo,
@@ -1121,7 +1125,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
         kernel_data.integrator.use_guiding)
     {
-      surface_shader_prepare_guiding(kg, state, &sd, &rng_state, &guiding_dist);
+      surface_shader_prepare_guiding(kg, state, &sd, &guiding_dist);
       guiding_write_debug_passes(kg, state, &sd, render_buffer);
     }
     const ccl_private GuidingSurfaceDist *guiding_dist_ptr = guiding_dist.valid ? &guiding_dist :
@@ -1175,10 +1179,6 @@ ccl_device int integrate_surface(KernelGlobals kg,
 
     const uint32_t parent_rng_pixel = rng_state.rng_pixel;
     const int parent_bounce = INTEGRATOR_STATE(state, path, bounce);
-    const float parent_guiding_rand =
-        (guiding_dist_ptr != nullptr) ?
-            float(INTEGRATOR_STATE(state, guiding, sample_surface_guiding_rand)) :
-            0.5f;
     if (actual_splits > 1) {
       const float inv_splits = 1.0f / (float)actual_splits;
       INTEGRATOR_STATE_WRITE(state, path, throughput) *= inv_splits;
@@ -1215,18 +1215,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #  ifdef __MNEE__
         INTEGRATOR_STATE_WRITE(target_state, path, mnee) &= ~PATH_MNEE_SAMPLED;
 #  endif
-        if (guiding_dist_ptr != nullptr) {
-          INTEGRATOR_STATE_WRITE(target_state, guiding, sample_surface_guiding_rand) =
-              path_state_rng_1D(kg, &branch_rng, PRNG_SURFACE_BSDF_GUIDING);
-        }
       }
 #  ifndef __KERNEL_GPU__
       else if (actual_splits > 1) {
         adrrs_restore_cpu_state(kg, state, &adrrs_pre_bounce);
-        if (guiding_dist_ptr != nullptr) {
-          INTEGRATOR_STATE_WRITE(state, guiding, sample_surface_guiding_rand) =
-              parent_guiding_rand;
-        }
       }
 #  endif
 
@@ -1285,7 +1277,6 @@ ccl_device int integrate_surface(KernelGlobals kg,
         continue_path_label = branch_label;
       }
     }
-    (void)parent_guiding_rand;
 #else
     continue_path_label = integrate_surface_bsdf_bssrdf_bounce(
         kg, state, &sd, &rng_state, guiding_dist_ptr);

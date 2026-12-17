@@ -118,7 +118,7 @@ NODE_DEFINE(Integrator)
               guiding_directional_sampling_type_enum,
               GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS);
   SOCKET_FLOAT(guiding_roughness_threshold, "Guiding Roughness Threshold", 0.05f);
-  SOCKET_FLOAT(guiding_auto_gate_kl, "Guiding Auto-Gate KL Threshold", 0.15f);
+  SOCKET_FLOAT(guiding_auto_gate_kl, "Guiding Auto-Gate KL Threshold", 0.42f);
   SOCKET_BOOLEAN(use_guiding_adrrs, "Guiding ADRRS", true);
 
   SOCKET_BOOLEAN(caustics_reflective, "Reflective Caustics", true);
@@ -435,11 +435,15 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     kintegrator->guiding_cam_pos_tan = make_float4(cam_pos.x, cam_pos.y, cam_pos.z, lod_tan);
     kintegrator->guiding_coarse_capacity = coarse_cap;
     kintegrator->guiding_fine_capacity = fine_cap;
+    kintegrator->guiding_use_active_list = 1;
 
     const bool need_alloc = (dscene->guiding_coarse_read.size() != coarse_cap) ||
                             (dscene->guiding_cells_read.size() != fine_cap) ||
                             (dscene->guiding_vis_stats.size() != fine_cap) ||
                             (dscene->guiding_em_summary.size() != GUIDING_EM_SUMMARY_SIZE) ||
+                            (dscene->guiding_active_coarse.size() != coarse_cap) ||
+                            (dscene->guiding_active_fine.size() != fine_cap) ||
+                            (dscene->guiding_active_counts.size() != 2) ||
                             (dscene->guiding_coarse_read.device_pointer == 0);
     if (need_alloc) {
       memset(dscene->guiding_coarse_read.alloc(coarse_cap),
@@ -460,6 +464,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       memset(dscene->guiding_em_summary.alloc(GUIDING_EM_SUMMARY_SIZE),
              0,
              (size_t)GUIDING_EM_SUMMARY_SIZE * sizeof(uint));
+      memset(dscene->guiding_active_coarse.alloc(coarse_cap), 0, (size_t)coarse_cap * sizeof(uint));
+      memset(dscene->guiding_active_fine.alloc(fine_cap), 0, (size_t)fine_cap * sizeof(uint));
+      memset(dscene->guiding_active_counts.alloc(2), 0, 2 * sizeof(uint));
       /* copy_to_device() binds MEM_GLOBAL pointers into KernelGlobals/KernelParams on all backends. */
       dscene->guiding_coarse_read.copy_to_device();
       dscene->guiding_coarse_write.copy_to_device();
@@ -467,12 +474,18 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       dscene->guiding_cells_write.copy_to_device();
       dscene->guiding_vis_stats.copy_to_device();
       dscene->guiding_em_summary.copy_to_device();
+      dscene->guiding_active_coarse.copy_to_device();
+      dscene->guiding_active_fine.copy_to_device();
+      dscene->guiding_active_counts.copy_to_device();
       dscene->guiding_coarse_read.clear_modified();
       dscene->guiding_coarse_write.clear_modified();
       dscene->guiding_cells_read.clear_modified();
       dscene->guiding_cells_write.clear_modified();
       dscene->guiding_vis_stats.clear_modified();
       dscene->guiding_em_summary.clear_modified();
+      dscene->guiding_active_coarse.clear_modified();
+      dscene->guiding_active_fine.clear_modified();
+      dscene->guiding_active_counts.clear_modified();
     }
     else if (reanchor) {
       dscene->guiding_coarse_read.zero_to_device();
@@ -481,6 +494,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       dscene->guiding_cells_write.zero_to_device();
       dscene->guiding_vis_stats.zero_to_device();
       dscene->guiding_em_summary.zero_to_device();
+      dscene->guiding_active_counts.zero_to_device();
     }
   }
   else {
@@ -488,6 +502,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     kintegrator->guiding_cam_pos_tan = zero_float4();
     kintegrator->guiding_coarse_capacity = 0u;
     kintegrator->guiding_fine_capacity = 0u;
+    kintegrator->guiding_use_active_list = 0;
     guiding_grid_anchored_ = false;
     dscene->guiding_coarse_read.free();
     dscene->guiding_coarse_write.free();
@@ -495,6 +510,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     dscene->guiding_cells_write.free();
     dscene->guiding_vis_stats.free();
     dscene->guiding_em_summary.free();
+    dscene->guiding_active_coarse.free();
+    dscene->guiding_active_fine.free();
+    dscene->guiding_active_counts.free();
   }
 
   kintegrator->sample_clamp_direct = (sample_clamp_direct == 0.0f) ? FLT_MAX :
@@ -606,6 +624,9 @@ void Integrator::device_free(Device * /*unused*/, DeviceScene *dscene, bool forc
   dscene->guiding_cells_write.free_if_need_realloc(force_free);
   dscene->guiding_vis_stats.free_if_need_realloc(force_free);
   dscene->guiding_em_summary.free_if_need_realloc(force_free);
+  dscene->guiding_active_coarse.free_if_need_realloc(force_free);
+  dscene->guiding_active_fine.free_if_need_realloc(force_free);
+  dscene->guiding_active_counts.free_if_need_realloc(force_free);
 }
 
 bool Integrator::is_modified() const

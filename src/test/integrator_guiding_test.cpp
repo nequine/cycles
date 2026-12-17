@@ -1169,21 +1169,26 @@ static void run_test_volume_guiding_vmf_phase_and_similarity()
     TEST_EXPECT_TRUE(vdist.valid);
     float sum_w = 0.0f;
     for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-      sum_w += vdist.prod_weight[k];
-      TEST_EXPECT_TRUE(isfinite_safe(vdist.prod_kappa[k]) && vdist.prod_kappa[k] >= GUIDING_KAPPA_MIN);
-      TEST_EXPECT_NEAR(len(vdist.prod_mu[k]), 1.0f, 1.0e-4f);
+      const float pw = guiding_unpack_weight(vdist.prod_kw[k]);
+      const float pk = guiding_unpack_kappa(vdist.prod_kw[k]);
+      const float3 pm = guiding_oct_decode(vdist.prod_mu_oct[k]);
+      sum_w += pw;
+      TEST_EXPECT_TRUE(isfinite_safe(pk) && (pw == 0.0f || pk >= GUIDING_KAPPA_MIN - 0.01f));
+      TEST_EXPECT_NEAR(len(pm), 1.0f, 1.0e-4f);
     }
     TEST_EXPECT_NEAR(sum_w, 1.0f, 1.0e-5f);
 
     if (g >= 0.85f) {
       /* Forward lobe (+Z) must dominate convolution weight over 90-deg off-axis lobe (+X),
        * while the off-axis lobe stays accurately centered on +X (not dragged off-target!). */
-      TEST_EXPECT_TRUE(vdist.prod_weight[0] > 0.90f);
-      TEST_EXPECT_TRUE(dot(vdist.prod_mu[1], make_float3(1.0f, 0.0f, 0.0f)) > 0.98f);
+      TEST_EXPECT_TRUE(guiding_unpack_weight(vdist.prod_kw[0]) > 0.90f);
+      TEST_EXPECT_TRUE(dot(guiding_oct_decode(vdist.prod_mu_oct[1]), make_float3(1.0f, 0.0f, 0.0f)) >
+                       0.98f);
     }
     if (g <= -0.6f) {
       /* Backward scattering: off-axis lobe at 90 deg has higher HG value than +Z forward lobe. */
-      TEST_EXPECT_TRUE(vdist.prod_weight[1] > vdist.prod_weight[0]);
+      TEST_EXPECT_TRUE(guiding_unpack_weight(vdist.prod_kw[1]) >
+                       guiding_unpack_weight(vdist.prod_kw[0]));
     }
 
     /* 40k-sample one-sample MIS unbiasedness check: E[p_HG(wo) / q_mix(wo)] == 1.000. */
@@ -1227,7 +1232,8 @@ static void run_test_volume_guiding_vmf_phase_and_similarity()
     TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg, P, D, 0.85f, 8, 0.30f, &d_guarded));
     TEST_EXPECT_TRUE(d_mid.alpha < d_shallow.alpha && d_deep.alpha < d_mid.alpha);
     /* Relaxed eff_g at b=36 gives higher weight to off-axis lobe 1 than at b=8. */
-    TEST_EXPECT_TRUE(d_deep.prod_weight[1] > d_shallow.prod_weight[1]);
+    TEST_EXPECT_TRUE(guiding_unpack_weight(d_deep.prod_kw[1]) >
+                     guiding_unpack_weight(d_shallow.prod_kw[1]));
 
     /* Clamped mode (sample_clamp_indirect=10.0) tightens weight guard to 0.65, stays monotonic
      * for moderate anisotropy (g=0.55), and cleanly gates off strongly forward-peaked clouds
@@ -1540,6 +1546,209 @@ static void run_test_p35_runtime_flags_summary_and_cloud_cutoff()
   TEST_EXPECT_TRUE(guiding_get_light_tree_vis_mask(kg, h_door) == 0xFFFFFFFFu);
 }
 
+/* --------------------------------------------------------------------------
+ * Tier-1 Overhead Elimination Tests:
+ *  - Compact GuidingSurfaceDist / GuidingVolumeDist footprint & exact weight sum
+ *  - Active-cell list compaction (zero duplicates, exact EM coverage)
+ *  - Progressive hot-cell splat thinning unbiased expectation
+ *  - Gated-off cell RR fallback + indirect-only ADRRS splitting + runtime split gate
+ * -------------------------------------------------------------------------- */
+static void run_test_tier1_overhead_elimination()
+{
+  /* 1. Compact stack distribution sizes (GPU register-spill prevention). */
+  TEST_EXPECT_TRUE(sizeof(GuidingSurfaceDist) <= 80);
+  TEST_EXPECT_TRUE(sizeof(GuidingVolumeDist) <= 64);
+
+  /* 2. Active-cell compaction & hot-cell splat thinning expectation. */
+  constexpr uint32_t kCoarseCap = 256u;
+  constexpr uint32_t kFineCap = 1024u;
+  std::vector<GuidingCoarseCell> cread(kCoarseCap);
+  std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+  std::vector<GuidingReadCell> fread(kFineCap);
+  std::vector<GuidingWriteStats> fwrite(kFineCap);
+  std::vector<GuidingVisStats> vstats(kFineCap);
+  std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+  std::vector<uint> active_coarse(kCoarseCap, 0u);
+  std::vector<uint> active_fine(kFineCap, 0u);
+  std::vector<uint> active_counts(2, 0u);
+  memset(cread.data(), 0, cread.size() * sizeof(GuidingCoarseCell));
+  memset(cwrite.data(), 0, cwrite.size() * sizeof(GuidingCoarseStats));
+  memset(fread.data(), 0, fread.size() * sizeof(GuidingReadCell));
+  memset(fwrite.data(), 0, fwrite.size() * sizeof(GuidingWriteStats));
+  memset(vstats.data(), 0, vstats.size() * sizeof(GuidingVisStats));
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.use_volume_guiding = 1;
+  base_kg.data.integrator.surface_guiding_probability = 0.5f;
+  base_kg.data.integrator.volume_guiding_probability = 0.5f;
+  base_kg.data.integrator.guiding_auto_gate_kl = 0.15f;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+  base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+  base_kg.data.integrator.guiding_use_active_list = 1;
+  base_kg.data.integrator.min_bounce = 1;
+  base_kg.data.integrator.max_bounce = 8;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_em_summary.data = summary.data();
+  base_kg.guiding_em_summary.width = (int)summary.size();
+  base_kg.guiding_active_coarse.data = active_coarse.data();
+  base_kg.guiding_active_coarse.width = (int)active_coarse.size();
+  base_kg.guiding_active_fine.data = active_fine.data();
+  base_kg.guiding_active_fine.width = (int)active_fine.size();
+  base_kg.guiding_active_counts.data = active_counts.data();
+  base_kg.guiding_active_counts.width = (int)active_counts.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 N_up = make_float3(0.0f, 1.0f, 0.0f);
+  const uint32_t h0 = guiding_resolve_cell(kg, make_float3(0.2f, 0.2f, 0.2f), N_up, false, true, nullptr);
+  const uint32_t h1 = guiding_resolve_cell(kg, make_float3(2.2f, 0.2f, 0.2f), N_up, false, true, nullptr);
+  /* Repeated lookups of existing cells must NOT duplicate active-list entries. */
+  TEST_EXPECT_TRUE(guiding_resolve_cell(kg, make_float3(0.2f, 0.2f, 0.2f), N_up, false, true, nullptr) == h0);
+  TEST_EXPECT_TRUE(active_counts[0] == 2u);
+  TEST_EXPECT_TRUE(active_counts[1] == 2u);
+
+  /* Splat 2000 samples into h0 (triggers 4x & 8x hot-cell thinning) with varying directions &
+   * weights so hash thinning averages cleanly; verify exact unbiased mean irradiance. */
+  const uint32_t idx0 = GUIDING_HANDLE_GET_INDEX(h0);
+  const uint32_t idx1 = GUIDING_HANDLE_GET_INDEX(h1);
+  double exact_irr_sum = 0.0;
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+  const float3 cell0_N = guiding_normal_oct6_decode(guiding_key_get_oct6(fread[idx0].key_hi));
+  for (int i = 0; i < 2000; ++i) {
+    const float phi = M_2PI_F * u01(rng);
+    const float cos_t = 0.5f + 0.5f * u01(rng);
+    const float sin_t = sqrtf(fmaxf(0.0f, 1.0f - cos_t * cos_t));
+    const float3 d = safe_normalize(make_float3(sin_t * cosf(phi), cos_t, sin_t * sinf(phi)));
+    const uint32_t wi_oct = guiding_oct_encode(d);
+    const float rad = 4.0f + 2.0f * u01(rng);
+    const float3 d_dec = guiding_oct_decode(wi_oct);
+    exact_irr_sum += (double)rad * (double)fmaxf(dot(d_dec, cell0_N), 0.0f) * (double)M_1_PI_F;
+    guiding_splat_radiance(kg, h0, wi_oct, 2.0f, rad, true);
+  }
+  const float mean_exact = (float)(exact_irr_sum / 2000.0);
+  const float mean_thinned = fwrite[idx0].sum_irradiance / fmaxf((float)fwrite[idx0].num_splats, 1.0f);
+  TEST_EXPECT_TRUE(fwrite[idx0].num_splats >= 1600u && fwrite[idx0].num_splats <= 2400u);
+  TEST_EXPECT_TRUE(fabsf(mean_thinned - mean_exact) / fmaxf(mean_exact, 1.0e-4f) < 0.05f);
+
+  /* Active-list EM dispatch updates only active_counts[0] coarse and active_counts[1] fine cells. */
+  for (uint32_t i = 0; i < active_counts[0]; ++i) {
+    integrator_guiding_update_coarse(kg, (int)i, 0.45f);
+  }
+  for (uint32_t i = 0; i < active_counts[1]; ++i) {
+    integrator_guiding_update_em(kg, (int)i, 8);
+  }
+  TEST_EXPECT_TRUE((fread[idx0].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SURF_TRAINED] == 1u);
+
+  /* 3. ADRRS & Auto-Gate Invariants:
+   *    (a) Wave-1 (completed_samples=4) sparse dark-room splats (10/40 queries) must NOT
+   *        prematurely set GATED_OFF, while Wave-2 (was_trained) uniform splats MUST gate off.
+   *    (b) Scene-level auto-gate (GUIDING_RUNTIME_ADRRS cleared) disables ADRRS completely.
+   *    (c) Stage-2 splitting must NOT fire on high direct-only irradiance (low indirect_irradiance_est),
+   *        MUST fire on high indirect_irradiance_est even on directionally broad (GATED_OFF) bright
+   *        rooms when GUIDING_RUNTIME_ADRRS_SPLIT is set, and MUST NOT fire when that bit is clear. */
+  const uint32_t h_unif = guiding_resolve_cell(
+      kg, make_float3(8.5f, 0.2f, -3.1f), make_float3(0.0f, 1.0f, 0.0f), false, true, nullptr);
+  TEST_EXPECT_TRUE(h_unif != GUIDING_CELL_INVALID);
+  const uint32_t idx_unif = GUIDING_HANDLE_GET_INDEX(h_unif);
+  for (int i = 0; i < 10; ++i) {
+    const float u1 = (float)(i + 0.5f) / 10.0f;
+    const float phi = M_2PI_F * fmodf((float)i * 0.6180339887f, 1.0f);
+    const float r = sqrtf(fmaxf(0.0f, 1.0f - u1 * u1));
+    const float3 dir_u = make_float3(r * cosf(phi), u1, r * sinf(phi));
+    guiding_splat_radiance(kg, h_unif, guiding_oct_encode(dir_u), 10.0f, 1.0f, true);
+  }
+  fwrite[idx_unif].num_queries = 40u;
+  integrator_guiding_update_em(kg, (int)(active_counts[1] - 1u), 4);
+  TEST_EXPECT_TRUE((fread[idx_unif].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+  TEST_EXPECT_TRUE((fread[idx_unif].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+  for (int i = 0; i < 40; ++i) {
+    const float u1 = (float)(i + 0.5f) / 40.0f;
+    const float phi = M_2PI_F * fmodf((float)(i + 17) * 0.6180339887f, 1.0f);
+    const float r = sqrtf(fmaxf(0.0f, 1.0f - u1 * u1));
+    const float3 dir_u = make_float3(r * cosf(phi), u1, r * sinf(phi));
+    guiding_splat_radiance(kg, h_unif, guiding_oct_encode(dir_u), 10.0f, 1.0f, true);
+  }
+  fwrite[idx_unif].num_queries = 40u;
+  integrator_guiding_update_em(kg, (int)(active_counts[1] - 1u), 8);
+  TEST_EXPECT_TRUE((fread[idx_unif].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
+
+  ShaderData sd{};
+  sd.num_closure = 1;
+  sd.runtime_flag = SR_BSDF | SR_BSDF_HAS_EVAL;
+  sd.closure[0].type = CLOSURE_BSDF_DIFFUSE_ID;
+  sd.closure[0].weight = make_spectrum(0.8f);
+  sd.closure[0].sample_weight = 0.8f;
+
+  IntegratorStateCPU st{};
+  RNGState rng_st{13u, 0u, 5};
+  st.path.throughput = make_spectrum(1.0f);
+  st.path.unguided_throughput = 1.0f;
+  st.path.bounce = 0;
+  st.path.flag = 0u;
+  st.guiding.current_cell_idx = h1;
+  st.guiding.adrrs_ref_energy = 0.0f;
+
+  /* (b) Scene-level auto-gate (GUIDING_RUNTIME_ADRRS cleared): bounce 0 must NOT lock ref_E. */
+  fread[idx1].flags = GUIDING_CELL_FLAG_TRAINED | GUIDING_CELL_FLAG_GATED_OFF;
+  fread[idx1].irradiance_est = 10.0f;
+  fread[idx1].indirect_irradiance_est = 6.0f;
+  fread[idx1].sample_count = 32.0f;
+  kg_val.data.integrator.guiding_runtime_flags =
+      GUIDING_RUNTIME_ALL & ~(GUIDING_RUNTIME_ADRRS | GUIDING_RUNTIME_ADRRS_SPLIT);
+  (void)adrrs_evaluate_surface_continuation(kg, &st, &sd, &rng_st);
+  TEST_EXPECT_NEAR(st.guiding.adrrs_ref_energy, 0.0f, 1.0e-7f);
+
+  /* (c) Active scene (GUIDING_RUNTIME_ALL): huge direct irradiance (50.0) but modest indirect
+   *     irradiance (0.5) vs ref_E=1.0 -> NEE already evaluated direct -> MUST NOT split! */
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  fread[idx1].flags = GUIDING_CELL_FLAG_TRAINED;
+  fread[idx1].irradiance_est = 50.0f;
+  fread[idx1].indirect_irradiance_est = 0.5f;
+  fread[idx1].sample_count = 32.0f;
+  st.path.bounce = 1;
+  st.guiding.adrrs_ref_energy = 1.0f;
+  {
+    const ADRRSDecision dec = adrrs_evaluate_surface_continuation(kg, &st, &sd, &rng_st);
+    TEST_EXPECT_TRUE(dec.num_splits == 1);
+  }
+
+  /* (d) Bright directionally broad (GATED_OFF) vestibule wall with high indirect_irradiance_est
+   *     (6.0) vs dark-room ref_E=1.0 -> MUST split (>= 2) when GUIDING_RUNTIME_ADRRS_SPLIT is
+   *     set, and MUST NOT split when that runtime bit is clear! */
+  fread[idx1].flags = GUIDING_CELL_FLAG_TRAINED | GUIDING_CELL_FLAG_GATED_OFF;
+  fread[idx1].indirect_irradiance_est = 6.0f;
+  {
+    const ADRRSDecision dec_on = adrrs_evaluate_surface_continuation(kg, &st, &sd, &rng_st);
+    TEST_EXPECT_TRUE(dec_on.num_splits >= 2 && dec_on.num_splits <= ADRRS_MAX_SPLIT_FACTOR);
+
+    kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL & ~GUIDING_RUNTIME_ADRRS_SPLIT;
+    const ADRRSDecision dec_off = adrrs_evaluate_surface_continuation(kg, &st, &sd, &rng_st);
+    TEST_EXPECT_TRUE(dec_off.num_splits == 1);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -1600,6 +1809,11 @@ TEST(IntegratorGuidingStandalone, P35RuntimeFlagsSummaryAndCloudCutoff)
 {
   run_test_p35_runtime_flags_summary_and_cloud_cutoff();
 }
+
+TEST(IntegratorGuidingStandalone, Tier1OverheadElimination)
+{
+  run_test_tier1_overhead_elimination();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -1619,6 +1833,7 @@ int main()
   ccl::run_test_volume_guiding_vmf_phase_and_similarity();
   ccl::run_test_dwivedi_sss_illumination_steering_unbiasedness();
   ccl::run_test_p35_runtime_flags_summary_and_cloud_cutoff();
+  ccl::run_test_tier1_overhead_elimination();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

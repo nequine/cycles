@@ -263,6 +263,8 @@ KERNEL_STRUCT_MEMBER(integrator, int, guiding_coarse_capacity)
 KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
 KERNEL_STRUCT_MEMBER(integrator, int, guiding_fine_capacity)
 KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+KERNEL_STRUCT_MEMBER(integrator, int, guiding_use_active_list)
+KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
 KERNEL_STRUCT_MEMBER(integrator, float, guiding_auto_gate_kl)
 KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
 KERNEL_STRUCT_MEMBER(integrator, int, guiding_training_samples)

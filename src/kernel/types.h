@@ -1872,10 +1872,11 @@ enum GuidingRuntimeFlags : uint32_t {
   GUIDING_RUNTIME_VIS = (1u << 2),
   GUIDING_RUNTIME_ADRRS = (1u << 3),
   GUIDING_RUNTIME_SSS = (1u << 4),
-  GUIDING_RUNTIME_ALL = 0x1Fu,
+  GUIDING_RUNTIME_ADRRS_SPLIT = (1u << 5),
+  GUIDING_RUNTIME_ALL = 0x3Fu,
 };
 
-/* Compact 8-uint device summary populated during integrator_guiding_update_em (P3.5). */
+/* Compact 9-uint device summary populated during integrator_guiding_update_em (P3.5+). */
 enum GuidingEMSummaryIndex : uint32_t {
   GUIDING_EM_SUMMARY_SURF_TRAINED = 0u,
   GUIDING_EM_SUMMARY_SURF_GATED_OFF = 1u,
@@ -1885,7 +1886,8 @@ enum GuidingEMSummaryIndex : uint32_t {
   GUIDING_EM_SUMMARY_SURF_CONVERGED = 5u,
   GUIDING_EM_SUMMARY_VOL_CONVERGED = 6u,
   GUIDING_EM_SUMMARY_SSS_ACTIVE = 7u,
-  GUIDING_EM_SUMMARY_SIZE = 8u,
+  GUIDING_EM_SUMMARY_SSS_CONVERGED = 8u,
+  GUIDING_EM_SUMMARY_SIZE = 9u,
 };
 
 struct KernelLightTreeEmitter {

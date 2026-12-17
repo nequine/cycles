@@ -105,6 +105,9 @@ KERNEL_DATA_ARRAY_WRITABLE(GuidingReadCell, guiding_cells_read)
 KERNEL_DATA_ARRAY_WRITABLE(GuidingWriteStats, guiding_cells_write)
 KERNEL_DATA_ARRAY_WRITABLE(GuidingVisStats, guiding_vis_stats)
 KERNEL_DATA_ARRAY_WRITABLE(uint, guiding_em_summary)
+KERNEL_DATA_ARRAY_WRITABLE(uint, guiding_active_coarse)
+KERNEL_DATA_ARRAY_WRITABLE(uint, guiding_active_fine)
+KERNEL_DATA_ARRAY_WRITABLE(uint, guiding_active_counts)
 
 /* image textures */
 KERNEL_DATA_ARRAY(KernelImageTexture, image_textures)

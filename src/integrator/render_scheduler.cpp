@@ -1057,9 +1057,10 @@ int RenderScheduler::clamp_samples_to_guiding_barrier(const int scheduled_sample
   {
     return scheduled_samples;
   }
-  /* In interactive viewport mode (cycles:interactive), defer the first EM barrier past waves 1-2
-   * so initial preview frames publish immediately without EM kernel synchronization stalls. */
-  int next_barrier = (default_start_resolution_divider_ > 0) ? 4 : 1;
+  /* Start EM barriers at 4 spp (waves: 4, 4, 8, 16, 32 -> barriers at 4, 8, 16, 32, 64) for both
+   * interactive and offline renders: avoids starving GPU wavefronts on 1-2 spp waves and gives
+   * wave 1 4x more splats per cell before the first EM update. */
+  int next_barrier = 4;
   while (next_barrier <= state_.num_rendered_samples && next_barrier < guiding_training_samples_) {
     next_barrier <<= 1;
   }

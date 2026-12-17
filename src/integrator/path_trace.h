@@ -314,6 +314,7 @@ class PathTrace {
   int guiding_update_count_ = 0;
   uint32_t guiding_scene_disabled_mask_ = 0u;
   bool guiding_training_stopped_early_ = false;
+  bool guiding_has_split_candidates_ = false;
   std::atomic<bool> is_navigating_{false};
 
 #if defined(WITH_PATH_GUIDING)

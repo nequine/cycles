@@ -28,9 +28,8 @@ CCL_NAMESPACE_BEGIN
 #if defined(__KERNEL_GUIDING__)
 
 ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
-                                                      IntegratorState state,
+                                                      ConstIntegratorState state,
                                                       ccl_private ShaderData *sd,
-                                                      const ccl_private RNGState *rng_state,
                                                       ccl_private GuidingSurfaceDist *guiding_dist)
 {
   guiding_dist->valid = false;
@@ -42,22 +41,16 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
         (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_SURFACE) != 0 &&
         (sd->runtime_flag & SR_BSDF_HAS_EVAL)))
   {
-    INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
-    INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = 0.0f;
     return;
   }
 
   const uint32_t handle = INTEGRATOR_STATE(state, guiding, current_cell_idx);
   if (handle == GUIDING_CELL_INVALID) {
-    INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
-    INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = 0.0f;
     return;
   }
 
   const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
   if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
-    INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
-    INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = 0.0f;
     return;
   }
 
@@ -66,8 +59,6 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
   if ((flags & GUIDING_CELL_FLAG_TRAINED) == 0u || (flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u ||
       cell->guiding_alpha <= 1.0e-4f)
   {
-    INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
-    INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = 0.0f;
     return;
   }
 
@@ -78,19 +69,8 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
   guiding_surface_bsdf_lobe(kg, sd, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
 
   const float3 cell_center = guiding_cell_center_from_handle(kg, sd->P, handle, flags);
-  if (!guiding_surface_dist_init(
-          kg, handle, sd->P, cell_center, mu_b, kappa_b, non_sing_prob, guidable_prob, guiding_dist))
-  {
-    INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = false;
-    INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = 0.0f;
-    return;
-  }
-
-  const float rand_bsdf_guiding = path_state_rng_1D(kg, rng_state, PRNG_SURFACE_BSDF_GUIDING);
-  INTEGRATOR_STATE_WRITE(state, guiding, use_surface_guiding) = true;
-  INTEGRATOR_STATE_WRITE(state, guiding, surface_guiding_sampling_prob) = guiding_dist->alpha;
-  INTEGRATOR_STATE_WRITE(state, guiding, bssrdf_sampling_prob) = 1.0f - guiding_dist->non_sing_prob;
-  INTEGRATOR_STATE_WRITE(state, guiding, sample_surface_guiding_rand) = rand_bsdf_guiding;
+  guiding_surface_dist_init(
+      kg, handle, sd->P, cell_center, mu_b, kappa_b, non_sing_prob, guidable_prob, guiding_dist);
 }
 #endif
 
@@ -531,10 +511,10 @@ ccl_device_noinline int surface_shader_bsdf_sample_closure(KernelGlobals kg,
  *    across unguided, Product MIS, and Streaming Defensive RIS so Metal AGX compilation stays fast. */
 ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
     KernelGlobals kg,
-    IntegratorState state,
     ccl_private ShaderData *sd,
     const ccl_private ShaderClosure *sc,
     const float3 rand_bsdf,
+    const float rand_bsdf_guiding,
     const ccl_private GuidingSurfaceDist *guiding_dist,
     ccl_private BsdfEval *bsdf_eval,
     ccl_private float3 *wo,
@@ -563,10 +543,7 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
 
   const float alpha = active_guiding ? guiding_dist->alpha : 0.0f;
   const float non_sing_prob = active_guiding ? guiding_dist->non_sing_prob : 0.0f;
-  const float rand_g_sel = active_guiding ?
-                               float(INTEGRATOR_STATE(
-                                   state, guiding, sample_surface_guiding_rand)) :
-                               1.0f;
+  const float rand_g_sel = active_guiding ? rand_bsdf_guiding : 1.0f;
   const bool use_ris = active_guiding &&
                        (kernel_data.integrator.guiding_directional_sampling_type ==
                         GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS);

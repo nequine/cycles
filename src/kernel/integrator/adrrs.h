@@ -312,8 +312,8 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
   const uint32_t handle = INTEGRATOR_STATE(state, guiding, current_cell_idx);
 
   bool cell_trained = false;
-  bool cell_gated_off = false;
   float cell_irr = 0.0f;
+  float cell_irr_ind = 0.0f;
   float cell_samples = 0.0f;
   if (handle != GUIDING_CELL_INVALID) {
     const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
@@ -321,16 +321,16 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
       const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
       if ((cell->flags & GUIDING_CELL_FLAG_TRAINED) != 0u) {
         cell_trained = true;
-        cell_gated_off = (cell->flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u;
         cell_irr = fmaxf(cell->irradiance_est, 0.0f);
+        cell_irr_ind = fmaxf(cell->indirect_irradiance_est, 0.0f);
         cell_samples = cell->sample_count;
       }
     }
   }
 
   /* Defer locking reference energy past sharp specular/glass primary hits until the first
-   * confident rough/diffuse hit along the path (so camera rays through windows/mirrors anchor
-   * ref_E to the actual diffuse scene behind them). */
+   * confident rough/diffuse hit along the path. Globally flat scenes disable GUIDING_RUNTIME_ADRRS
+   * at the scene level once >85% of surface cells auto-gate off. */
   if (ref_E <= 0.0f) {
     if (cell_trained && cell_samples >= ADRRS_MIN_REF_SAMPLES && has_non_delta_bsdf &&
         surf.albedo > 1.0e-4f && surf.rough_weight_frac >= 0.5f)
@@ -369,8 +369,14 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
     return out;
   }
 
-  const float C_est = avg_tp * fmaxf(surf.albedo, 0.10f) * cell_irr;
+  const float eff_albedo = fmaxf(surf.albedo, 0.10f);
+  /* Pre-NEE RR terminates both direct and indirect at this vertex -> use total irradiance. */
+  const float C_est = avg_tp * eff_albedo * cell_irr;
   const float ratio = C_est / ref_E;
+  /* Stage 2 post-NEE splitting only splits the indirect continuation (NEE already evaluated
+   * direct light once at Stage 1) -> evaluate split gain against indirect irradiance only. */
+  const float C_ind = avg_tp * eff_albedo * cell_irr_ind;
+  const float split_ratio = C_ind / ref_E;
 
   const bool has_indirect_clamp = (kernel_data.integrator.sample_clamp_indirect < FLT_MAX);
   const float min_surv = adrrs_min_survival_floor(p_tp, has_indirect_clamp);
@@ -378,19 +384,21 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
                           clamp(sqrtf(fmaxf(ratio / ADRRS_WW_CENTER, 0.0f)), min_surv, 1.0f) :
                           1.0f;
 
-  /* Only split on predominantly rough cells with active directional contrast (never in
-   * uniform/KL-gated cells or pure chrome/glass) at bounces 1..2. */
+  /* Only split on predominantly rough cells when runtime splitting is enabled and the post-NEE
+   * indirect continuation genuinely exceeds WW_HIGH. */
   const bool allow_split =
-      !cell_gated_off && !kernel_data.integrator.has_shadow_catcher &&
+      ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0) &&
+      !kernel_data.integrator.has_shadow_catcher &&
       !(sd->runtime_flag & (SR_BSSRDF | SR_RAY_PORTAL | SR_TRANSPARENT)) &&
       !(path_flag & (PATH_RAY_TERMINATE_AFTER_TRANSPARENT | PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) &&
       (surf.rough_weight_frac >= 0.5f) && (bounce <= 2) &&
       (bounce + 1 < kernel_data.integrator.max_bounce) &&
       (cell_samples >= ADRRS_MIN_SPLIT_SAMPLES);
 
-  if (allow_split && ratio > ADRRS_WW_HIGH) {
+  const float split_thresh = (bounce == 1) ? ADRRS_WW_HIGH : (ADRRS_WW_HIGH * 1.5f);
+  if (allow_split && split_ratio > split_thresh) {
     const int depth_cap = (bounce == 1) ? ADRRS_MAX_SPLIT_FACTOR : 2;
-    const int desired = (int)floorf(ratio / ADRRS_WW_CENTER + 0.5f);
+    const int desired = (int)floorf(split_ratio / ADRRS_WW_CENTER + 0.5f);
     out.num_splits = clamp(desired, 2, depth_cap);
     out.rr_inv_weight = 1.0f;
     return out;

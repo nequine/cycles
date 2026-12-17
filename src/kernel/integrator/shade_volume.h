@@ -3667,20 +3667,24 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
   return true;
 }
 
-ccl_device_inline VolumeIntegrateEvent
-volume_integrate_event(KernelGlobals kg,
-                       IntegratorState state,
-                       const ccl_private Ray *ccl_restrict ray,
-                       ccl_private ShaderData *sd,
-                       const ccl_private RNGState *rng_state,
-                       ccl_private LightSample &ls,
-                       ccl_private VolumeIntegrateResult &result)
+#  ifdef __KERNEL_GPU__
+ccl_device_noinline
+#  else
+ccl_device_inline
+#  endif
+    VolumeIntegrateEvent volume_integrate_event(KernelGlobals kg,
+                                                IntegratorState state,
+                                                const ccl_private Ray *ccl_restrict ray,
+                                                ccl_private ShaderData *sd,
+                                                const ccl_private RNGState *rng_state,
+                                                ccl_private LightSample &ls,
+                                                ccl_private VolumeIntegrateResult &result)
 {
 #  if defined(__KERNEL_GUIDING__)
   const Spectrum initial_throughput = INTEGRATOR_STATE(state, path, throughput);
-  GuidingVolumeDist direct_vol_dist;
-  direct_vol_dist.valid = false;
-  direct_vol_dist.alpha = 0.0f;
+  GuidingVolumeDist vol_dist;
+  vol_dist.valid = false;
+  vol_dist.alpha = 0.0f;
 #  endif
 
   /* Perform path termination. The intersect_closest will have already marked this path
@@ -3700,8 +3704,7 @@ volume_integrate_event(KernelGlobals kg,
     const float3 direct_P = ray->P + result.direct_t * ray->D;
 
 #  if defined(__KERNEL_GUIDING__)
-    volume_shader_prepare_guiding(
-        kg, state, direct_P, ray->D, &result.direct_phases, &direct_vol_dist);
+    volume_shader_prepare_guiding(kg, state, direct_P, ray->D, &result.direct_phases, &vol_dist);
     const Spectrum unlit_throughput = initial_throughput / continuation_probability;
 #  endif
 
@@ -3713,7 +3716,7 @@ volume_integrate_event(KernelGlobals kg,
                                   direct_P,
                                   &result.direct_phases,
 #  if defined(__KERNEL_GUIDING__)
-                                  direct_vol_dist.valid ? &direct_vol_dist : nullptr,
+                                  vol_dist.valid ? &vol_dist : nullptr,
                                   unlit_throughput,
                                   result.direct_t,
 #  endif
@@ -3740,16 +3743,11 @@ volume_integrate_event(KernelGlobals kg,
 #  if defined(__KERNEL_GUIDING__)
     guiding_record_volume_segment(kg, state, sd->P, sd->wi, result.indirect_t, segment_weight);
 
-    GuidingVolumeDist indirect_vol_dist;
-    const ccl_private GuidingVolumeDist *vol_dist_ptr = nullptr;
-    if (result.direct_scatter && result.direct_t == result.indirect_t) {
-      vol_dist_ptr = direct_vol_dist.valid ? &direct_vol_dist : nullptr;
-    }
-    else {
+    if (!(result.direct_scatter && result.direct_t == result.indirect_t)) {
       volume_shader_prepare_guiding(
-          kg, state, sd->P, ray->D, &result.indirect_phases, &indirect_vol_dist);
-      vol_dist_ptr = indirect_vol_dist.valid ? &indirect_vol_dist : nullptr;
+          kg, state, sd->P, ray->D, &result.indirect_phases, &vol_dist);
     }
+    const ccl_private GuidingVolumeDist *vol_dist_ptr = vol_dist.valid ? &vol_dist : nullptr;
     const float rand_phase_guiding =
         (vol_dist_ptr != nullptr) ?
             path_state_rng_1D(kg, rng_state, PRNG_VOLUME_PHASE_GUIDING_DISTANCE) :
