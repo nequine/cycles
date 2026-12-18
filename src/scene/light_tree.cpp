@@ -449,13 +449,14 @@ LightTreeNode *LightTree::build(Scene *scene, DeviceScene *dscene)
    * Mesh subtrees keep vis_mask = 0 and vis_cluster_code = 0 so top-level masks never alias
    * onto per-triangle mesh subtrees. */
   const bool has_distant = (num_distant_lights > 0);
+  const bool has_local = (num_local_lights > num_emissive_triangles);
   LightTreeNode *local_root = root_->get_inner().children[left].get();
   LightTreeNode *distant_root = root_->get_inner().children[right].get();
   if (distant_root && has_distant) {
     distant_root->vis_cluster_code = 63u;
     distant_root->vis_mask = 0x80000000u;
   }
-  if (local_root) {
+  if (local_root && has_local) {
     auto assign_local_vis = [&](auto &&self,
                                 LightTreeNode *node,
                                 const uint32_t depth,

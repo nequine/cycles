@@ -99,7 +99,6 @@ CCL_NAMESPACE_BEGIN
 #define GUIDING_VIS_MIN_MISSES 10u
 #define GUIDING_VIS_MAX_ATTEMPTS 15u
 #define GUIDING_VIS_CELL_INDEX_MASK 0x00FFFFFFu
-#define GUIDING_VIS_RESCUE_ZERO_PASS_BIT (1u << 24u)
 #define GUIDING_VIS_ATTEMPT_RECORDED_BIT (1u << 25u)
 
 /* Fixed-point log2(1 + L) packing for GuidingCoarseCell::octant_lum_fp16[8].
@@ -422,7 +421,8 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
                                               const uint32_t kl,
                                               const uint32_t kh,
                                               const uint32_t init_flags,
-                                              const bool allow_insert)
+                                              const bool allow_insert,
+                                              const uint32_t parent_fb_idx = GUIDING_CELL_INVALID)
 {
 #if defined(__KERNEL_GUIDING__)
   const uint32_t cap = kernel_data.integrator.guiding_fine_capacity;
@@ -459,7 +459,56 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
           &cell->key_lo, GUIDING_KEY_EMPTY, GUIDING_KEY_LOCKED);
       if (prev == GUIDING_KEY_EMPTY) {
         cell->flags = init_flags;
-        cell->light_tree_vis_mask = 0xFFFFFFFFu;
+        uint32_t init_vis_mask = 0xFFFFFFFFu;
+        /* Inherit barrier-immutable parent visibility at split creation (under exclusive
+         * GUIDING_KEY_LOCKED before release-publish), eliminating cross-cell EM races while
+         * preserving parent occlusion on Wave 1 of a newly split fine child. */
+        if (parent_fb_idx != GUIDING_CELL_INVALID && parent_fb_idx < cap &&
+            parent_fb_idx != idx && kernel_data.integrator.use_light_tree)
+        {
+          const uint32_t pmask = table[parent_fb_idx].light_tree_vis_mask;
+          if (pmask != 0xFFFFFFFFu) {
+            init_vis_mask = pmask;
+            ccl_global GuidingVisStats *cvstats = &kernel_data_array(guiding_vis_stats)[idx];
+#  ifndef __KERNEL_GPU__
+            if (kg->guiding_vis_read.data != nullptr)
+#  endif
+            {
+              const GuidingVisRead pvis = kernel_data_array(guiding_vis_read)[parent_fb_idx];
+              kernel_data_array(guiding_vis_read)[idx] = pvis;
+              for (uint32_t w = 0u; w < 8u; ++w) {
+                const uint32_t rw = w >> 1u;
+                const uint32_t nib4 = (pvis.words[rw] >> ((w & 1u) * 16u)) & 0xFFFFu;
+                uint32_t seed_w = 0u;
+                for (uint32_t lane = 0u; lane < 4u; ++lane) {
+                  if (((nib4 >> (lane * 4u)) & 0xFu) == 0u) {
+                    seed_w |= (GUIDING_VIS_MIN_MISSES << (lane * 8u));
+                  }
+                }
+                if (seed_w != 0u) {
+                  atomic_store_uint32(&cvstats->cluster_bytes[w], seed_w);
+                }
+              }
+            }
+#  ifndef __KERNEL_GPU__
+            else {
+              for (uint32_t w = 0u; w < 8u; ++w) {
+                const uint32_t nib = (~pmask >> (w * 4u)) & 0xFu;
+                if (nib != 0u) {
+                  uint32_t seed_w = 0u;
+                  for (uint32_t lane = 0u; lane < 4u; ++lane) {
+                    if ((nib & (1u << lane)) != 0u) {
+                      seed_w |= (GUIDING_VIS_MIN_MISSES << (lane * 8u));
+                    }
+                  }
+                  atomic_store_uint32(&cvstats->cluster_bytes[w], seed_w);
+                }
+              }
+            }
+#  endif
+          }
+        }
+        cell->light_tree_vis_mask = init_vis_mask;
         cell->irradiance_est = 0.0f;
         cell->sample_count = 0.0f;
         cell->guiding_alpha = 0.0f;
@@ -544,7 +593,10 @@ ccl_device_noinline uint32_t guiding_resolve_cell(KernelGlobals kg,
     uint32_t f_lo, f_hi;
     guiding_pack_key(fx, fy, fz, lod, n_oct6, is_volume, true, &f_lo, &f_hi);
     const uint32_t init_flags = GUIDING_FLAGS_PACK(is_volume, true, lod, coarse_idx);
-    const uint32_t fine_idx = guiding_probe_fine(kg, f_lo, f_hi, init_flags, allow_insert);
+    const uint32_t fb_plus1 = atomic_load_uint32(&coarse->fine_fallback_plus1);
+    const uint32_t parent_fb_idx = (fb_plus1 != 0u) ? (fb_plus1 - 1u) : GUIDING_CELL_INVALID;
+    const uint32_t fine_idx = guiding_probe_fine(
+        kg, f_lo, f_hi, init_flags, allow_insert, parent_fb_idx);
     if (fine_idx != GUIDING_CELL_INVALID) {
       if (out_center) {
         *out_center = grid_min + make_float3((float)fx + 0.5f, (float)fy + 0.5f, (float)fz + 0.5f) *
@@ -1495,25 +1547,6 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
    * partially occluded light clusters smoothly in [GUIDING_LIGHT_VIS_FLOOR, 1.0]. */
   if (kernel_data.integrator.use_light_tree) {
     ccl_global GuidingVisStats *vstats = &kernel_data_array(guiding_vis_stats)[fine_idx];
-    /* If this is a newly subdivided fine child, consult the read-only GuidingVisStats of its
-     * parent coarse fallback cell so splits inherit proven coarse-cell occlusion smoothly until
-     * the fine child gathers >= GUIDING_VIS_MIN_SAMPLES of its own trials. */
-    const ccl_global GuidingVisStats *pstats = nullptr;
-    const uint32_t vis_flags = cell->flags;
-    if ((vis_flags & GUIDING_CELL_FLAG_IS_FINE) != 0u) {
-      const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(vis_flags);
-      if (coarse_idx < kernel_data.integrator.guiding_coarse_capacity) {
-        const uint32_t fb_plus1 =
-            kernel_data_array(guiding_coarse_read)[coarse_idx].fine_fallback_plus1;
-        if (fb_plus1 != 0u) {
-          const uint32_t fb_idx = fb_plus1 - 1u;
-          if (fb_idx < kernel_data.integrator.guiding_fine_capacity && fb_idx != (uint32_t)fine_idx)
-          {
-            pstats = &kernel_data_array(guiding_vis_stats)[fb_idx];
-          }
-        }
-      }
-    }
     uint32_t new_vis_mask = 0xFFFFFFFFu;
     GuidingVisRead vis_q = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
 
@@ -1522,16 +1555,17 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
      * Normalizing proven-visible weights by max_vis_w preserves the exact Cauchy-Schwarz
      * sqrt(p_i)/sqrt(p_j) allocation between partially- and fully-visible clusters while
      * maintaining the full 20:1 pruning contrast against proven-occluded (0/10+) clusters
-     * even when a visible light shares a light-tree leaf with occluded neighbors. */
+     * even when a visible light shares a light-tree leaf with occluded neighbors.
+     * Strictly per-cell (no cross-cell reads/writes): parent occlusion is inherited from
+     * barrier-immutable GuidingVisRead at fine-child creation inside guiding_probe_fine(). */
     float raw_w[32];
     uint8_t raw_state[32]; /* 0 = untested (q=15), 1 = proven occluded (q=0), 2 = pas>0, 3 = 0-pass soft */
     float max_vis_w = 0.0f;
     bool any_stats = false;
     for (uint32_t w = 0u; w < 8u; ++w) {
       const uint32_t word = atomic_load_uint32(&vstats->cluster_bytes[w]);
-      const uint32_t pword = pstats ? atomic_load_uint32(&pstats->cluster_bytes[w]) : 0u;
       const uint32_t base = w * 4u;
-      if ((word | pword) == 0u) {
+      if (word == 0u) {
         for (uint32_t lane = 0u; lane < 4u; ++lane) {
           raw_w[base + lane] = 1.0f;
           raw_state[base + lane] = 0u;
@@ -1543,23 +1577,22 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
       bool any_aged = false;
       for (uint32_t lane = 0u; lane < 4u; ++lane) {
         const uint32_t b = (word >> (lane * 8u)) & 0xFFu;
-        const uint32_t pb = (pword >> (lane * 8u)) & 0xFFu;
-        const uint32_t raw_att = b & 0x0Fu;
-        const uint32_t raw_pas = (b >> 4u) & 0x0Fu;
-        uint32_t eff_att = raw_att;
-        uint32_t eff_pas = raw_pas;
-        const uint32_t patt = pb & 0x0Fu;
-        const uint32_t ppas = (pb >> 4u) & 0x0Fu;
+        const uint32_t eff_att = b & 0x0Fu;
+        const uint32_t eff_pas = (b >> 4u) & 0x0Fu;
         /* Wave aging: halve saturated bytes (att >= 12) after reading so visibility converges
-         * smoothly across waves instead of locking permanently at the first 15 rays. */
-        if (raw_att >= 12u) {
-          const uint32_t aged_b = (((raw_pas + 1u) >> 1u) << 4u) | ((raw_att + 1u) >> 1u);
+         * smoothly across waves instead of locking permanently at the first 15 rays. For
+         * zero-pass proven-occluded lanes (eff_pas == 0), clamp aged_att to at least
+         * GUIDING_VIS_MIN_MISSES (10) so 0-hit exploration waves preserve full 20:1 pruning
+         * (q == 0) while still reopening 5 fresh trial slots per wave. */
+        if (eff_att >= 12u) {
+          uint32_t aged_att = (eff_att + 1u) >> 1u;
+          const uint32_t aged_pas = (eff_pas + 1u) >> 1u;
+          if (aged_pas == 0u && aged_att < GUIDING_VIS_MIN_MISSES) {
+            aged_att = GUIDING_VIS_MIN_MISSES;
+          }
+          const uint32_t aged_b = (aged_pas << 4u) | aged_att;
           aged_word = (aged_word & ~(0xFFu << (lane * 8u))) | (aged_b << (lane * 8u));
           any_aged = true;
-        }
-        if (eff_pas == 0u && eff_att < GUIDING_VIS_MIN_MISSES && patt >= GUIDING_VIS_MIN_SAMPLES) {
-          eff_att += patt;
-          eff_pas += ppas;
         }
         if (eff_att < GUIDING_VIS_MIN_SAMPLES) {
           raw_w[base + lane] = 1.0f;
@@ -2112,9 +2145,10 @@ ccl_device_forceinline GuidingVisRead guiding_get_light_tree_vis_nibbles(
 
 /* Record an NEE shadow-ray visibility attempt into GuidingVisStats via branchless SWAR
  * carry-free 4-bit saturating CAS (bits 0..3 saturate cleanly at 15 with zero carry into bit 4).
- * Returns bitmask of GUIDING_VIS_ATTEMPT_RECORDED_BIT (at least one lane incremented att) and/or
- * GUIDING_VIS_RESCUE_ZERO_PASS_BIT (a saturated 0/15 lane can still be rescued once if a rare
- * exploration ray passes, preventing permanent false pruning on mixed visible+occluded clusters). */
+ * Returns GUIDING_VIS_ATTEMPT_RECORDED_BIT iff at least one target lane incremented att.
+ * Never inspects in-flight pas counters during SHADE_SURFACE (wave aging at each EM barrier
+ * guarantees >= 5 fresh trial slots per wave), ensuring bit-identical pas counts between
+ * batched GPU split-kernel execution and interleaved CPU megakernel execution across all waves. */
 ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobals kg,
                                                                     const uint32_t cell_idx,
                                                                     const uint32_t cluster_code)
@@ -2126,12 +2160,6 @@ ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobal
     return 0u;
   }
   ccl_global GuidingVisStats *vstats = &kernel_data_array(guiding_vis_stats)[cell_idx];
-  /* Barrier-immutable prior-wave visibility mask: RESCUE_ZERO_PASS_BIT is ONLY issued for
-   * clusters whose bit was cleared (0) in a completed prior EM wave, guaranteeing identical
-   * pas counts between GPU split-kernel batching and CPU megakernel interleaving. */
-  const uint32_t vis_mask_read =
-      kernel_data_array(guiding_cells_read)[cell_idx].light_tree_vis_mask;
-  const uint32_t cleared_slice = slice_mask & (~vis_mask_read);
   uint32_t flags_out = 0u;
 
   uint32_t rem = slice_mask;
@@ -2143,11 +2171,6 @@ ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobal
                                ((nib & 2u) ? 0x00000100u : 0u) |
                                ((nib & 4u) ? 0x00010000u : 0u) |
                                ((nib & 8u) ? 0x01000000u : 0u);
-      const uint32_t cleared_nib = (cleared_slice >> (w * 4u)) & 0xFu;
-      const uint32_t cleared_lsb = ((cleared_nib & 1u) ? 0x00000001u : 0u) |
-                                   ((cleared_nib & 2u) ? 0x00000100u : 0u) |
-                                   ((cleared_nib & 4u) ? 0x00010000u : 0u) |
-                                   ((cleared_nib & 8u) ? 0x01000000u : 0u);
       ccl_global uint32_t *word_ptr = &vstats->cluster_bytes[w];
       uint32_t cur = atomic_load_uint32(word_ptr);
       for (int tries = 0; tries < 16; ++tries) {
@@ -2155,15 +2178,6 @@ ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobal
         const uint32_t full_att = cur & (cur >> 1u) & (cur >> 2u) & (cur >> 3u) & 0x01010101u;
         const uint32_t add_mask = ((~full_att) & 0x01010101u) & nib_lsb;
         if (add_mask == 0u) {
-          /* Only issue RESCUE_ZERO_PASS_BIT when the cluster was already pruned in a completed
-           * prior wave (cleared_lsb != 0) and remains saturated with pas == 0. */
-          if (cleared_lsb != 0u) {
-            const uint32_t has_pas = ((cur >> 4u) | (cur >> 5u) | (cur >> 6u) | (cur >> 7u)) &
-                                     0x01010101u;
-            if (((~has_pas) & full_att & cleared_lsb) != 0u) {
-              flags_out |= GUIDING_VIS_RESCUE_ZERO_PASS_BIT;
-            }
-          }
           break;
         }
 #  ifdef __KERNEL_METAL__
@@ -2198,12 +2212,10 @@ ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobal
 #endif
 }
 
-/* Increment 4-bit pass counters (bits 4..7) in GuidingVisStats for clusters in slice_mask.
- * When rescue_only is true (saturated 0/15 false-pruning rescue), only transitions pas 0 -> 1. */
+/* Increment 4-bit pass counters (bits 4..7) in GuidingVisStats for clusters in slice_mask. */
 ccl_device_noinline void guiding_record_light_tree_pass_cell(KernelGlobals kg,
                                                              const uint32_t cell_idx,
-                                                             const uint32_t cluster_code,
-                                                             const bool rescue_only = false)
+                                                             const uint32_t cluster_code)
 {
 #if defined(__KERNEL_GUIDING__)
   const bool has_distant = (kernel_data.integrator.num_distant_lights > 0);
@@ -2223,9 +2235,7 @@ ccl_device_noinline void guiding_record_light_tree_pass_cell(KernelGlobals kg,
             const uint32_t byte_v = (cur >> (lane * 8u)) & 0xFFu;
             const uint32_t att = byte_v & 0x0Fu;
             const uint32_t pas = (byte_v >> 4u) & 0x0Fu;
-            if (rescue_only ? (pas == 0u && att > 0u) :
-                              (pas < att && pas < GUIDING_VIS_MAX_ATTEMPTS))
-            {
+            if (pas < att && pas < GUIDING_VIS_MAX_ATTEMPTS) {
               add_mask |= (0x10u << (lane * 8u));
             }
           }
@@ -2258,8 +2268,40 @@ ccl_device_noinline void guiding_record_light_tree_pass_cell(KernelGlobals kg,
   (void)kg;
   (void)cell_idx;
   (void)cluster_code;
-  (void)rescue_only;
 #endif
+}
+
+/* True iff cluster_code spans the entire active light tree (so visibility reweighting is a
+ * mathematical no-op across all 32 clusters and global CAS loops can be skipped cleanly).
+ * Handles emissive mesh lights accurately:
+ *  - cluster_code == 1u spans all 32 local clusters -> single cluster iff no distant lights
+ *    and no background MIS.
+ *  - cluster_code == 63u is the distant-light cluster ONLY when num_distant_lights > 0 (when
+ *    num_distant_lights == 0, code 63 is local leaf d=5, p=31 and MUST NOT be bypassed!);
+ *    it is a single cluster iff the local+mesh subtree is empty (root vis_mask == 0x80000000u). */
+ccl_device_forceinline bool guiding_is_single_vis_cluster(
+    ccl_attr_maybe_unused KernelGlobals kg, const uint32_t cluster_code)
+{
+#if defined(__KERNEL_GUIDING__)
+  if (cluster_code == 1u) {
+    return (kernel_data.integrator.num_distant_lights == 0 && !kernel_data.background.use_mis);
+  }
+  if (cluster_code == 63u && kernel_data.integrator.num_distant_lights > 0 &&
+      !kernel_data.background.use_mis)
+  {
+#  ifndef __KERNEL_GPU__
+    if (kg->light_tree_nodes.data != nullptr && kg->light_tree_nodes.width > 0) {
+      return kernel_data_array(light_tree_nodes)[0].vis_mask == 0x80000000u;
+    }
+    return false;
+#  else
+    return kernel_data_array(light_tree_nodes)[0].vis_mask == 0x80000000u;
+#  endif
+  }
+#else
+  (void)cluster_code;
+#endif
+  return false;
 }
 
 ccl_device_forceinline void guiding_record_light_tree_attempt(
@@ -2293,14 +2335,10 @@ ccl_device_forceinline void guiding_record_light_tree_attempt(
   }
 
   uint32_t rec_flags = 0u;
-  /* Skip visibility CAS atomics on single-light scenes (num_lights <= 1 && !background.use_mis
-   * with root/distant cluster_code 1 or 63), and defer non-constant light shaders until
-   * SHADE_LIGHT_NEE confirms non-zero light emission. Always pack cell_idx + cluster_code so
-   * bounce-0 direct irradiance still accumulates for ADRRS. */
-  const bool single_emitter = (kernel_data.integrator.num_lights <= 1 &&
-                               !kernel_data.background.use_mis &&
-                               (cluster_code == 1u || cluster_code == 63u));
-  if (record_attempt_now && !single_emitter) {
+  /* Skip visibility CAS atomics when cluster_code spans the sole active visibility cluster,
+   * and defer non-constant light shaders until SHADE_LIGHT_NEE confirms non-zero light emission.
+   * Always pack cell_idx + cluster_code so bounce-0 direct irradiance accumulates for ADRRS. */
+  if (record_attempt_now && !guiding_is_single_vis_cluster(kg, cluster_code)) {
     rec_flags = guiding_record_light_tree_attempt_cell(kg, cell_idx, cluster_code);
   }
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) =
@@ -2321,9 +2359,7 @@ ccl_device_forceinline void guiding_record_light_tree_attempt_deferred(
     return;
   }
   const uint32_t nee_packed = INTEGRATOR_STATE(shadow_state, shadow_guiding, nee_cell_and_cluster);
-  if (nee_packed == 0u ||
-      (nee_packed & (GUIDING_VIS_ATTEMPT_RECORDED_BIT | GUIDING_VIS_RESCUE_ZERO_PASS_BIT)) != 0u)
-  {
+  if (nee_packed == 0u || (nee_packed & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
     return;
   }
   const uint32_t cluster_code = (nee_packed >> 26u) & 0x3Fu;
@@ -2331,9 +2367,7 @@ ccl_device_forceinline void guiding_record_light_tree_attempt_deferred(
   if (cluster_code == 0u || cell_idx >= kernel_data.integrator.guiding_fine_capacity) {
     return;
   }
-  if (kernel_data.integrator.num_lights <= 1 && !kernel_data.background.use_mis &&
-      (cluster_code == 1u || cluster_code == 63u))
-  {
+  if (guiding_is_single_vis_cluster(kg, cluster_code)) {
     return;
   }
   const uint32_t rec_flags = guiding_record_light_tree_attempt_cell(kg, cell_idx, cluster_code);
@@ -2622,10 +2656,7 @@ ccl_device_forceinline void guiding_record_direct_light(
     const uint32_t cluster_code = (nee_packed >> 26u) & 0x3Fu;
     if (cell_idx < kernel_data.integrator.guiding_fine_capacity && cluster_code != 0u) {
       if ((nee_packed & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
-        guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code, false);
-      }
-      else if ((nee_packed & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u) {
-        guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code, true);
+        guiding_record_light_tree_pass_cell(kg, cell_idx, cluster_code);
       }
       if (INTEGRATOR_STATE(state, shadow_path, bounce) == 0) {
         const ccl_global GuidingReadCell *dcell = &kernel_data_array(guiding_cells_read)[cell_idx];
