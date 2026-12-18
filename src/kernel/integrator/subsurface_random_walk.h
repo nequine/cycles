@@ -215,6 +215,7 @@ enum SubsurfaceWalkStatus {
 #  define SUBSURFACE_WALK_BOUNCE_MASK 0xffffu
 #  define SUBSURFACE_WALK_HAS_OPPOSITE (1u << 16u)
 #  define SUBSURFACE_STACK_EMPTY 0xffffffffu
+#  define SUBSURFACE_STACK_SHADER_NONE 0xffffffffu
 #  define SUBSURFACE_STACK_OBJ_MASK 0x00ffffffu
 
 ccl_device_forceinline uint32_t subsurface_stack_pack(const int obj, const int16_t prio)
@@ -233,38 +234,58 @@ ccl_device_forceinline uint32_t subsurface_stack_prio(const uint32_t entry)
   return entry >> 24u;
 }
 
-/* Register-only 4-entry priority stack (zero dynamic array indexing -> zero GPU stack spill). */
+/* Register-only 4-entry priority stack (zero dynamic array indexing -> zero GPU stack spill).
+ * Tracks both (prio, object) and the entered face shader index so multi-material nested SSS
+ * meshes load the exact entered material's KernelSubsurfaceProxy across medium transitions. */
 struct SubsurfacePriorityStack4 {
   uint32_t s0;
   uint32_t s1;
   uint32_t s2;
   uint32_t s3;
+  uint32_t sh0;
+  uint32_t sh1;
+  uint32_t sh2;
+  uint32_t sh3;
 };
 
-ccl_device_forceinline int subsurface_stack4_active_object(const SubsurfacePriorityStack4 st)
+ccl_device_forceinline int subsurface_stack4_active(const SubsurfacePriorityStack4 st,
+                                                    ccl_private int &out_shader)
 {
   uint32_t best = st.s0;
+  uint32_t best_sh = st.sh0;
   if (st.s1 != SUBSURFACE_STACK_EMPTY &&
       subsurface_stack_prio(st.s1) >= subsurface_stack_prio(best))
   {
     best = st.s1;
+    best_sh = st.sh1;
   }
   if (st.s2 != SUBSURFACE_STACK_EMPTY &&
       subsurface_stack_prio(st.s2) >= subsurface_stack_prio(best))
   {
     best = st.s2;
+    best_sh = st.sh2;
   }
   if (st.s3 != SUBSURFACE_STACK_EMPTY &&
       subsurface_stack_prio(st.s3) >= subsurface_stack_prio(best))
   {
     best = st.s3;
+    best_sh = st.sh3;
   }
+  out_shader = (best_sh == SUBSURFACE_STACK_SHADER_NONE) ? -1 : int(best_sh);
   return subsurface_stack_obj(best);
 }
 
-ccl_device_forceinline void subsurface_stack4_push(ccl_private SubsurfacePriorityStack4 &st,
-                                                   const int obj,
-                                                   const int16_t prio)
+ccl_device_forceinline int subsurface_stack4_active_object(const SubsurfacePriorityStack4 st)
+{
+  int dummy_shader = -1;
+  return subsurface_stack4_active(st, dummy_shader);
+}
+
+ccl_device_forceinline void subsurface_stack4_push(
+    ccl_private SubsurfacePriorityStack4 &st,
+    const int obj,
+    const int16_t prio,
+    const uint32_t shader = SUBSURFACE_STACK_SHADER_NONE)
 {
   if ((st.s0 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s0) == obj) ||
       (st.s1 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s1) == obj) ||
@@ -276,12 +297,15 @@ ccl_device_forceinline void subsurface_stack4_push(ccl_private SubsurfacePriorit
   const uint32_t entry = subsurface_stack_pack(obj, prio);
   if (st.s1 == SUBSURFACE_STACK_EMPTY) {
     st.s1 = entry;
+    st.sh1 = shader;
   }
   else if (st.s2 == SUBSURFACE_STACK_EMPTY) {
     st.s2 = entry;
+    st.sh2 = shader;
   }
   else if (st.s3 == SUBSURFACE_STACK_EMPTY) {
     st.s3 = entry;
+    st.sh3 = shader;
   }
   else {
     /* Replace lowest-priority slot among s1..s3 if incoming medium has higher/equal priority.
@@ -304,12 +328,15 @@ ccl_device_forceinline void subsurface_stack4_push(ccl_private SubsurfacePriorit
     if (pn >= pmin) {
       if (min_slot == 1) {
         st.s1 = entry;
+        st.sh1 = shader;
       }
       else if (min_slot == 2) {
         st.s2 = entry;
+        st.sh2 = shader;
       }
       else {
         st.s3 = entry;
+        st.sh3 = shader;
       }
     }
   }
@@ -324,24 +351,50 @@ ccl_device_forceinline int subsurface_stack4_pop(ccl_private SubsurfacePriorityS
     st.s1 = st.s2;
     st.s2 = st.s3;
     st.s3 = SUBSURFACE_STACK_EMPTY;
+    st.sh0 = st.sh1;
+    st.sh1 = st.sh2;
+    st.sh2 = st.sh3;
+    st.sh3 = SUBSURFACE_STACK_SHADER_NONE;
     return (st.s0 == SUBSURFACE_STACK_EMPTY) ? 2 : 1;
   }
   if (st.s1 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s1) == obj) {
     st.s1 = st.s2;
     st.s2 = st.s3;
     st.s3 = SUBSURFACE_STACK_EMPTY;
+    st.sh1 = st.sh2;
+    st.sh2 = st.sh3;
+    st.sh3 = SUBSURFACE_STACK_SHADER_NONE;
     return 1;
   }
   if (st.s2 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s2) == obj) {
     st.s2 = st.s3;
     st.s3 = SUBSURFACE_STACK_EMPTY;
+    st.sh2 = st.sh3;
+    st.sh3 = SUBSURFACE_STACK_SHADER_NONE;
     return 1;
   }
   if (st.s3 != SUBSURFACE_STACK_EMPTY && subsurface_stack_obj(st.s3) == obj) {
     st.s3 = SUBSURFACE_STACK_EMPTY;
+    st.sh3 = SUBSURFACE_STACK_SHADER_NONE;
     return 1;
   }
   return 0;
+}
+
+ccl_device_forceinline KernelSubsurfaceProxy subsurface_fetch_prim_proxy(
+    KernelGlobals kg, const int hit_obj, const int hit_prim, ccl_private int *out_shader)
+{
+  if (hit_prim != PRIM_NONE) {
+    const int sh = int(kernel_data_fetch(tri_shader, hit_prim) & SHADER_MASK);
+    if (out_shader) {
+      *out_shader = sh;
+    }
+    return kernel_data_fetch(shader_sss_proxy, sh);
+  }
+  if (out_shader) {
+    *out_shader = -1;
+  }
+  return kernel_data_fetch(object_sss_proxy, hit_obj);
 }
 
 ccl_device_inline float3 subsurface_hit_world_normal(KernelGlobals kg,
@@ -374,6 +427,7 @@ ccl_device_inline float3 subsurface_hit_world_normal(KernelGlobals kg,
 ccl_device_inline void subsurface_load_medium(KernelGlobals kg,
                                               IntegratorState state,
                                               const int active_object,
+                                              const int active_shader,
                                               const int entry_object,
                                               ccl_private Spectrum &sigma_t_out,
                                               ccl_private Spectrum &alpha_out,
@@ -403,7 +457,9 @@ ccl_device_inline void subsurface_load_medium(KernelGlobals kg,
     anisotropy_out = anisotropy;
   }
   else {
-    const KernelSubsurfaceProxy proxy = kernel_data_fetch(object_sss_proxy, active_object);
+    const KernelSubsurfaceProxy proxy = (active_shader >= 0) ?
+                                            kernel_data_fetch(shader_sss_proxy, active_shader) :
+                                            kernel_data_fetch(object_sss_proxy, active_object);
     sigma_t_out = max(packed_half3_to_float3(proxy.sigma_t), make_float3(1e-4f, 1e-4f, 1e-4f));
     const float q0 = float(proxy.c0) * (1.0f / 255.0f);
     const float q1 = float(proxy.c1) * (1.0f / 255.0f);
@@ -546,15 +602,21 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
                                    0u;
   SubsurfacePriorityStack4 priority_stack;
   int active_object = object;
+  int active_shader = -1;
   if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
 #  ifdef __KERNEL_GPU__
     if (start_bounce > 0) {
       const uint4 saved_stack = INTEGRATOR_STATE(state, subsurface, walk_stack);
+      const uint4 saved_shaders = INTEGRATOR_STATE(state, subsurface, walk_stack_shaders);
       priority_stack.s0 = saved_stack.x;
       priority_stack.s1 = saved_stack.y;
       priority_stack.s2 = saved_stack.z;
       priority_stack.s3 = saved_stack.w;
-      active_object = subsurface_stack4_active_object(priority_stack);
+      priority_stack.sh0 = saved_shaders.x;
+      priority_stack.sh1 = saved_shaders.y;
+      priority_stack.sh2 = saved_shaders.z;
+      priority_stack.sh3 = saved_shaders.w;
+      active_object = subsurface_stack4_active(priority_stack, active_shader);
     }
     else
 #  endif
@@ -564,6 +626,10 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       priority_stack.s1 = SUBSURFACE_STACK_EMPTY;
       priority_stack.s2 = SUBSURFACE_STACK_EMPTY;
       priority_stack.s3 = SUBSURFACE_STACK_EMPTY;
+      priority_stack.sh0 = SUBSURFACE_STACK_SHADER_NONE;
+      priority_stack.sh1 = SUBSURFACE_STACK_SHADER_NONE;
+      priority_stack.sh2 = SUBSURFACE_STACK_SHADER_NONE;
+      priority_stack.sh3 = SUBSURFACE_STACK_SHADER_NONE;
     }
   }
   else {
@@ -571,6 +637,10 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
     priority_stack.s1 = SUBSURFACE_STACK_EMPTY;
     priority_stack.s2 = SUBSURFACE_STACK_EMPTY;
     priority_stack.s3 = SUBSURFACE_STACK_EMPTY;
+    priority_stack.sh0 = SUBSURFACE_STACK_SHADER_NONE;
+    priority_stack.sh1 = SUBSURFACE_STACK_SHADER_NONE;
+    priority_stack.sh2 = SUBSURFACE_STACK_SHADER_NONE;
+    priority_stack.sh3 = SUBSURFACE_STACK_SHADER_NONE;
   }
   bool skip_scatter_dir = (start_bounce == 0);
 
@@ -618,6 +688,7 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
     subsurface_load_medium(kg,
                            state,
                            active_object,
+                           active_shader,
                            object,
                            sigma_t_org,
                            alpha,
@@ -779,10 +850,11 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       if (hit) {
         if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
           const int probe_obj = ss_isect.hits[0].object;
-          const KernelSubsurfaceProxy probe_proxy = kernel_data_fetch(object_sss_proxy, probe_obj);
+          const int probe_prim = ss_isect.hits[0].prim;
+          const KernelSubsurfaceProxy probe_proxy = subsurface_fetch_prim_proxy(
+              kg, probe_obj, probe_prim, nullptr);
           if ((probe_proxy.flags & SUBSURFACE_PROXY_TRANSLUCENT) != 0 && probe_obj == object) {
-            const float3 probe_Ng = subsurface_hit_world_normal(
-                kg, probe_obj, ss_isect.hits[0].prim, time);
+            const float3 probe_Ng = subsurface_hit_world_normal(kg, probe_obj, probe_prim, time);
             if (dot(probe_Ng, ray.D) > 0.0f) {
               have_opposite_interface = true;
               opposite_distance = dot(ray.P + ray.tmax * ray.D - P, -N);
@@ -829,7 +901,9 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
         const int hit_obj = ss_isect.hits[0].object;
         const int hit_prim = ss_isect.hits[0].prim;
-        const KernelSubsurfaceProxy hit_proxy = kernel_data_fetch(object_sss_proxy, hit_obj);
+        int hit_shader = -1;
+        const KernelSubsurfaceProxy hit_proxy = subsurface_fetch_prim_proxy(
+            kg, hit_obj, hit_prim, &hit_shader);
         const float3 Ng_world = subsurface_hit_world_normal(kg, hit_obj, hit_prim, time);
         const bool entering = (dot(Ng_world, ray.D) < 0.0f);
 
@@ -860,7 +934,12 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
         else {
           bool check_medium_change = false;
           if (entering) {
-            subsurface_stack4_push(priority_stack, hit_obj, hit_proxy.priority);
+            const int16_t hit_priority = kernel_data_fetch(object_sss_proxy, hit_obj).priority;
+            subsurface_stack4_push(priority_stack,
+                                   hit_obj,
+                                   hit_priority,
+                                   (hit_shader >= 0) ? uint32_t(hit_shader) :
+                                                       SUBSURFACE_STACK_SHADER_NONE);
             ray.P = ray_offset(ray.P, -Ng_world);
             ray.self.object = hit_obj;
             ray.self.prim = hit_prim;
@@ -883,13 +962,16 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
           }
 
           if (check_medium_change) {
-            const int new_active = subsurface_stack4_active_object(priority_stack);
-            if (new_active != active_object) {
+            int new_shader = -1;
+            const int new_active = subsurface_stack4_active(priority_stack, new_shader);
+            if (new_active != active_object || new_shader != active_shader) {
               active_object = new_active;
+              active_shader = new_shader;
               Spectrum tmp_t_star, tmp_s_star;
               subsurface_load_medium(kg,
                                      state,
                                      active_object,
+                                     active_shader,
                                      object,
                                      sigma_t_org,
                                      alpha,
@@ -965,6 +1047,8 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
     if (kernel_data.bvh.have_sss_groups && group_index > 0u) {
       INTEGRATOR_STATE_WRITE(state, subsurface, walk_stack) = make_uint4(
           priority_stack.s0, priority_stack.s1, priority_stack.s2, priority_stack.s3);
+      INTEGRATOR_STATE_WRITE(state, subsurface, walk_stack_shaders) = make_uint4(
+          priority_stack.sh0, priority_stack.sh1, priority_stack.sh2, priority_stack.sh3);
     }
     return SUBSURFACE_WALK_CONTINUE;
   }

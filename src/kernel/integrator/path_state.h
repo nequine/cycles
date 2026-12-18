@@ -77,6 +77,7 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = -1.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, adrrs_ref_energy) = 0.0f;
   }
 #endif

@@ -1151,7 +1151,9 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
                                               const uint32_t wi_oct,
                                               const float hit_dist,
                                               const float radiance_w_in,
-                                              const bool is_indirect)
+                                              const bool is_indirect,
+                                              const float sample_pb = -1.0f,
+                                              const float sample_pg = -1.0f)
 {
 #if defined(__KERNEL_GUIDING__)
   if (!kernel_data.integrator.train_guiding || cell_handle == GUIDING_CELL_INVALID) {
@@ -1252,12 +1254,16 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
   }
   else {
     /* Soft EM responsibilities across top-2 lobes (keeps atomic pressure low while splitting modes).
-     * Simultaneously accumulate p_rad and exact analytical product normalizer Z_prod in the same
-     * 6-lobe pass for online 1D Newton variance-optimal alpha estimation on both surface and 3D
-     * volume cells. */
+     * When exact per-path (sample_pb, sample_pg) are provided (all guided surface/volume bounces),
+     * track_var_alpha uses the exact glossy/transmissive/parallax-shifted proposal densities directly
+     * and skips the 6-lobe product-integral fallback; when sample_pb >= 0 && sample_pg < 0 (unguided
+     * bounce, Huang hair bypass, or SSS exit), track_var_alpha is skipped cleanly. */
     const bool is_vol_cell = (flags & GUIDING_CELL_FLAG_VOLUME) != 0u;
-    const bool track_var_alpha = (rcell->guiding_alpha > 0.05f) && (irr_raw > 1.0e-7f) &&
-                                 (is_vol_cell || cos_n > 1.0e-4f);
+    const bool has_exact_pdfs = (sample_pb > 0.0f && sample_pg >= 0.0f);
+    const bool explicit_unguided = (sample_pb >= 0.0f && sample_pg < 0.0f);
+    const bool track_var_alpha = !explicit_unguided && (rcell->guiding_alpha > 0.05f) &&
+                                 (irr_raw > 1.0e-7f) && (is_vol_cell || cos_n > 1.0e-4f);
+    const bool need_cell_pdf_fallback = track_var_alpha && !has_exact_pdfs;
     int best0 = 0;
     int best1 = 1;
     float p0 = -1.0f;
@@ -1268,7 +1274,7 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
       const GuidingVMFLobe lobe = rcell->lobes[k];
       const float3 lmu = guiding_oct_decode(lobe.mu_oct);
       const float pk = lobe.weight * guiding_vmf_pdf(lmu, lobe.kappa, dir);
-      if (track_var_alpha && lobe.weight > 0.0f) {
+      if (need_cell_pdf_fallback && lobe.weight > 0.0f) {
         p_rad_sum += pk;
         if (!is_vol_cell) {
           const float kp = len(lmu * lobe.kappa + cell_N * 2.1885f);
@@ -1287,12 +1293,16 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
       }
     }
 
-    if (track_var_alpha && (is_vol_cell || z_prod_sum > 1.0e-8f)) {
+    if (track_var_alpha && (has_exact_pdfs || is_vol_cell || z_prod_sum > 1.0e-8f)) {
       const float alpha0 = rcell->guiding_alpha;
-      const float p_b = is_vol_cell ? M_1_4PI_F : (cos_n * M_1_PI_F);
-      const float p_g = is_vol_cell ?
-                            p_rad_sum :
-                            ((p_rad_sum * guiding_vmf_pdf(cell_N, 2.1885f, dir)) / z_prod_sum);
+      const float p_b = has_exact_pdfs ? sample_pb :
+                                         (is_vol_cell ? M_1_4PI_F : (cos_n * M_1_PI_F));
+      const float p_g = has_exact_pdfs ?
+                            sample_pg :
+                            (is_vol_cell ?
+                                 p_rad_sum :
+                                 ((p_rad_sum * guiding_vmf_pdf(cell_N, 2.1885f, dir)) /
+                                  z_prod_sum));
       const float q_a0 = (1.0f - alpha0) * p_b + alpha0 * p_g;
       if (q_a0 > 1.0e-5f) {
         const float r_var = (p_b - p_g) / q_a0;
@@ -2513,12 +2523,16 @@ ccl_device_forceinline void guiding_record_surface_segment(
           if (albedo_est > 1.0e-4f) {
             const float dist = INTEGRATOR_STATE(state, guiding, prev_hit_dist) + sd->ray_length;
             const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
+            const float prev_pb = INTEGRATOR_STATE(state, guiding, prev_unguided_pdf);
+            const float prev_pg = INTEGRATOR_STATE(state, guiding, prev_guided_pdf);
             guiding_splat_radiance(kg,
                                    prev_h,
                                    prev_wi,
                                    dist,
                                    albedo_est * cur_cell->indirect_irradiance_est * prev_scale,
-                                   true);
+                                   true,
+                                   prev_pb,
+                                   prev_pg);
           }
         }
       }
@@ -2548,6 +2562,7 @@ ccl_device_forceinline void guiding_record_surface_bounce(
       INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
       INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
       INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = -1.0f;
     }
     return;
   }
@@ -2649,7 +2664,9 @@ ccl_device_forceinline void guiding_record_surface_emission(
     const float hit_t = INTEGRATOR_STATE(state, isect, t);
     const float dist = INTEGRATOR_STATE(state, guiding, prev_hit_dist) + hit_t;
     const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
-    guiding_splat_radiance(kg, prev_h, prev_wi, dist, lum * prev_scale, false);
+    const float prev_pb = INTEGRATOR_STATE(state, guiding, prev_unguided_pdf);
+    const float prev_pg = INTEGRATOR_STATE(state, guiding, prev_guided_pdf);
+    guiding_splat_radiance(kg, prev_h, prev_wi, dist, lum * prev_scale, false, prev_pb, prev_pg);
   }
 #endif
 }
@@ -2686,8 +2703,11 @@ ccl_device_forceinline void guiding_record_background(
   const float lum = average(L) * eff_mis;
   if (lum > 1.0e-8f) {
     const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
+    const float prev_pb = INTEGRATOR_STATE(state, guiding, prev_unguided_pdf);
+    const float prev_pg = INTEGRATOR_STATE(state, guiding, prev_guided_pdf);
     /* Infinite background/sun: pass GUIDING_DIST_INF so inv_mean_dist == 0 (no parallax shift). */
-    guiding_splat_radiance(kg, prev_h, prev_wi, GUIDING_DIST_INF, lum * prev_scale, false);
+    guiding_splat_radiance(
+        kg, prev_h, prev_wi, GUIDING_DIST_INF, lum * prev_scale, false, prev_pb, prev_pg);
   }
 #endif
 }
@@ -2754,8 +2774,11 @@ ccl_device_forceinline void guiding_record_direct_light(
   if (lum > 1.0e-8f) {
     const uint32_t parent_wi = INTEGRATOR_STATE(state, shadow_guiding, parent_wi_oct);
     const float parent_dist = INTEGRATOR_STATE(state, shadow_guiding, parent_hit_dist);
+    const float parent_pb = INTEGRATOR_STATE(state, shadow_guiding, parent_unguided_pdf);
+    const float parent_pg = INTEGRATOR_STATE(state, shadow_guiding, parent_guided_pdf);
     /* Direct NEE reflected off the next surface is indirect illumination arriving at parent_h! */
-    guiding_splat_radiance(kg, parent_h, parent_wi, parent_dist, lum, true);
+    guiding_splat_radiance(
+        kg, parent_h, parent_wi, parent_dist, lum, true, parent_pb, parent_pg);
   }
 #endif
 }
@@ -3108,6 +3131,7 @@ ccl_device_forceinline void guiding_record_bssrdf_bounce(
     INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = -1.0f;
   }
 #endif
 }
@@ -3141,6 +3165,7 @@ ccl_device_forceinline
     INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = -1.0f;
     return;
   }
 
@@ -3176,9 +3201,14 @@ ccl_device_forceinline
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = isfinite_safe(local_trans) ?
                                                                       fminf(local_trans, 4.0f) :
                                                                       0.0f;
+    /* SSS exit splats train 3D Dwivedi drift only, never surface/volume Newton alpha. */
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = -1.0f;
   }
   else {
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = -1.0f;
   }
 #endif
 }
@@ -3238,12 +3268,16 @@ ccl_device_forceinline void guiding_record_volume_segment(
         if (scatter_w > 1.0e-4f) {
           const float dist = INTEGRATOR_STATE(state, guiding, prev_hit_dist) + hit_t;
           const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
+          const float prev_pb = INTEGRATOR_STATE(state, guiding, prev_unguided_pdf);
+          const float prev_pg = INTEGRATOR_STATE(state, guiding, prev_guided_pdf);
           guiding_splat_radiance(kg,
                                  prev_h,
                                  prev_wi,
                                  dist,
                                  scatter_w * cur_cell->indirect_irradiance_est * prev_scale,
-                                 true);
+                                 true,
+                                 prev_pb,
+                                 prev_pg);
         }
       }
     }
@@ -3270,6 +3304,7 @@ ccl_device_forceinline void guiding_record_volume_bounce(
     INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = -1.0f;
     return;
   }
 
@@ -3350,7 +3385,9 @@ ccl_device_forceinline void guiding_record_volume_emission(
   if (lum > 1.0e-8f) {
     const float dist = INTEGRATOR_STATE(state, guiding, prev_hit_dist) + fmaxf(emit_dist, 1.0e-3f);
     const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
-    guiding_splat_radiance(kg, prev_h, prev_wi, dist, lum * prev_scale, false);
+    const float prev_pb = INTEGRATOR_STATE(state, guiding, prev_unguided_pdf);
+    const float prev_pg = INTEGRATOR_STATE(state, guiding, prev_guided_pdf);
+    guiding_splat_radiance(kg, prev_h, prev_wi, dist, lum * prev_scale, false, prev_pb, prev_pg);
   }
 #endif
 }

@@ -3783,6 +3783,10 @@ ccl_device_forceinline void integrate_volume_direct_light(
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
         state, path, split_clamp_scale);
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = INTEGRATOR_STATE(
+        state, guiding, prev_unguided_pdf);
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = INTEGRATOR_STATE(
+        state, guiding, prev_guided_pdf);
   }
 #  endif
 
@@ -3811,6 +3815,7 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
   /* Phase closure, sample direction. */
   float phase_pdf = 0.0f;
   float unguided_phase_pdf = 0.0f;
+  float guided_phase_pdf = -1.0f;
   BsdfEval phase_eval ccl_optional_struct_init;
   float3 phase_wo ccl_optional_struct_init;
   float sampled_roughness = 1.0f;
@@ -3830,7 +3835,8 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
                                               &phase_wo,
                                               &phase_pdf,
                                               &unguided_phase_pdf,
-                                              &sampled_roughness);
+                                              &sampled_roughness,
+                                              &guided_phase_pdf);
 
     if (phase_pdf == 0.0f || bsdf_eval_is_zero(&phase_eval)) {
       return false;
@@ -3904,6 +3910,7 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
       kernel_data.integrator.use_guiding)
   {
     INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = unguided_phase_pdf;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = guided_phase_pdf;
   }
 #  endif
 

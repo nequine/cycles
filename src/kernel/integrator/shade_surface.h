@@ -320,6 +320,10 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
         state, path, split_clamp_scale);
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = INTEGRATOR_STATE(
+        state, guiding, prev_unguided_pdf);
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = INTEGRATOR_STATE(
+        state, guiding, prev_guided_pdf);
   }
 #endif
 
@@ -439,8 +443,8 @@ ccl_device_inline void integrate_surface_regularize_closures(KernelGlobals kg,
   }
 
   /* 2. Stochastic DoF Circle-of-Confusion angular spread for non-monotonic bounce >= 1 paths.
-   * Bounded to gentle angular mollification (<= 0.05 rad at sample 0, decaying as (i+1)^-gamma)
-   * so out-of-focus specular caustics stay crisp while suppressing sub-pixel glint fireflies. */
+   * Bounded to gentle stationary angular mollification (<= 0.05 rad) so out-of-focus specular
+   * caustics stay crisp while suppressing sub-pixel glint fireflies. */
   float tau_dof = 0.0f;
   if (non_mono > 0.0f && kernel_data.cam.aperturesize > 0.0f &&
       kernel_data.cam.type == CAMERA_PERSPECTIVE)
@@ -473,14 +477,11 @@ ccl_device_inline void integrate_surface_regularize_closures(KernelGlobals kg,
   }
 #endif
 
+  /* Pure stationary roughness mollification (independent of sample index): guarantees zero
+   * adaptive-sampling stopping contours and preserves Owen-Sobol dyadic stratification while
+   * keeping energy preservation (E_old / E_new) and Jendersie-Grosch monotonicity gating. */
   const float strength = 1.0f / kernel_data.integrator.filter_glossy;
-  float reg_alpha_sq = sqr(strength) * (sqr(tau_in) + sqr(tau_curv) + sqr(tau_motion));
-
-  /* Asymptotically consistent progressive decay: tau^2 ~ (sample + 1)^(-2*gamma) -> 0. */
-  const uint32_t sample = INTEGRATOR_STATE(state, path, sample);
-  if (sample > 0) {
-    reg_alpha_sq *= powf(float(sample + 1), kernel_data.integrator.path_regularization_decay_exp);
-  }
+  const float reg_alpha_sq = sqr(strength) * (sqr(tau_in) + sqr(tau_curv) + sqr(tau_motion));
 
   if (reg_alpha_sq <= 1e-10f) {
     return;
@@ -799,6 +800,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   /* BSDF closure, sample direction. */
   float bsdf_pdf = 0.0f;
   float unguided_bsdf_pdf = 0.0f;
+  float guided_bsdf_pdf = -1.0f;
   BsdfEval bsdf_eval ccl_optional_struct_init;
   float3 bsdf_wo ccl_optional_struct_init;
   int label;
@@ -834,7 +836,8 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
                                                      bsdf_avg_roughness_squared,
                                                      split_i,
                                                      num_splits,
-                                                     split_seed);
+                                                     split_seed,
+                                                     &guided_bsdf_pdf);
 
   if (bsdf_pdf == 0.0f || bsdf_eval_is_zero(&bsdf_eval)) {
     return LABEL_NONE;
@@ -919,6 +922,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
         kernel_data.integrator.use_guiding)
     {
       INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = unguided_bsdf_pdf;
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = guided_bsdf_pdf;
     }
 #endif
 

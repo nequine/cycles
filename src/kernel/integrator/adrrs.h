@@ -652,6 +652,7 @@ ccl_device_inline void adrrs_snapshot_cpu_state(KernelGlobals kg,
   dst->guiding_prev_hit_dist = state->guiding.prev_hit_dist;
   dst->guiding_prev_trans_over_pdf = state->guiding.prev_trans_over_pdf;
   dst->guiding_prev_unguided_pdf = state->guiding.prev_unguided_pdf;
+  dst->guiding_prev_guided_pdf = state->guiding.prev_guided_pdf;
   dst->guiding_adrrs_ref_energy = state->guiding.adrrs_ref_energy;
 
   dst->shadow_link_last_isect_prim = state->shadow_link.last_isect_prim;
@@ -727,6 +728,7 @@ ccl_device_inline void adrrs_restore_cpu_state(KernelGlobals kg,
   state->guiding.prev_hit_dist = src->guiding_prev_hit_dist;
   state->guiding.prev_trans_over_pdf = src->guiding_prev_trans_over_pdf;
   state->guiding.prev_unguided_pdf = src->guiding_prev_unguided_pdf;
+  state->guiding.prev_guided_pdf = src->guiding_prev_guided_pdf;
   state->guiding.adrrs_ref_energy = src->guiding_adrrs_ref_energy;
 
   state->shadow_link.last_isect_prim = src->shadow_link_last_isect_prim;

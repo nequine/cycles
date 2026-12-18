@@ -28,6 +28,7 @@ KERNEL_DATA_ARRAY(DecomposedTransform, object_motion)
 KERNEL_DATA_ARRAY(uint, object_flag)
 KERNEL_DATA_ARRAY(uint, object_prim_offset)
 KERNEL_DATA_ARRAY(KernelSubsurfaceProxy, object_sss_proxy)
+KERNEL_DATA_ARRAY(KernelSubsurfaceProxy, shader_sss_proxy)
 KERNEL_DATA_ARRAY(int, sss_group_geom_offset)
 KERNEL_DATA_ARRAY(int, sss_group_geom_object)
 /* Atelier packed instances (docs/cycles-instancing.md). */

@@ -134,4 +134,7 @@ KERNEL_STRUCT_MEMBER(shadow_guiding, uint32_t, nee_cell_and_cluster, KERNEL_FEAT
 KERNEL_STRUCT_MEMBER(shadow_guiding, float, bounce0_inv_albedo, KERNEL_FEATURE_PATH_GUIDING)
 /* Cumulative ADRRS split factor (prod 1/K_b) inherited from main path for split-invariant clamping. */
 KERNEL_STRUCT_MEMBER(shadow_guiding, float, split_clamp_scale, KERNEL_FEATURE_PATH_GUIDING)
+/* Exact parent bounce unguided BSDF/phase PDF and parallax-shifted guided PDF for Newton alpha. */
+KERNEL_STRUCT_MEMBER(shadow_guiding, float, parent_unguided_pdf, KERNEL_FEATURE_PATH_GUIDING)
+KERNEL_STRUCT_MEMBER(shadow_guiding, float, parent_guided_pdf, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_END(shadow_guiding)

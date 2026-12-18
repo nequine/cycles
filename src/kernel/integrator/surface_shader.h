@@ -546,13 +546,17 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
     ccl_private float &r_avg_roughness_squared,
     const int split_i = 0,
     const int num_splits = 1,
-    const uint32_t split_seed = 0u)
+    const uint32_t split_seed = 0u,
+    ccl_private float *guided_bsdf_pdf = nullptr)
 {
   kernel_assert(CLOSURE_IS_BSDF(sc->type));
   r_avg_roughness_squared = 0.0f;
   *bsdf_pdf = 0.0f;
   *mis_pdf = 0.0f;
   *unguided_bsdf_pdf = 0.0f;
+  if (guided_bsdf_pdf) {
+    *guided_bsdf_pdf = -1.0f;
+  }
 
   const bool active_guiding = (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
                               kernel_data.integrator.use_guiding &&
@@ -580,6 +584,7 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
   float ris_sum_w = 0.0f;
   float ris_sel_target = 0.0f;
   float ris_sel_q_mix = 0.0f;
+  float ris_sel_g_pdf = -1.0f;
 
   /* --- Single BSDF sample call site --- */
   if (do_bsdf_sample) {
@@ -604,6 +609,9 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
         *unguided_bsdf_pdf = c0_pdf;
         *bsdf_pdf = q_mix;
         *mis_pdf = q_mix;
+        if (guided_bsdf_pdf) {
+          *guided_bsdf_pdf = g_pdf;
+        }
         r_avg_roughness_squared = c0_rough2;
         return c0_label;
       }
@@ -619,6 +627,7 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
           ris_sum_w = w0;
           ris_sel_target = p_hat;
           ris_sel_q_mix = q_mix;
+          ris_sel_g_pdf = g_pdf;
           *unguided_bsdf_pdf = c0_pdf;
           r_avg_roughness_squared = c0_rough2;
           label = c0_label;
@@ -659,6 +668,9 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
           *unguided_bsdf_pdf = c1_bsdf_pdf;
           *bsdf_pdf = q_mix;
           *mis_pdf = q_mix;
+          if (guided_bsdf_pdf) {
+            *guided_bsdf_pdf = g_pdf;
+          }
           r_avg_roughness_squared = c1_rough2;
           label = bsdf_label(kg, &sd->closure[c1_idx], c1_wo);
           bsdf_roughness_eta(&sd->closure[c1_idx], c1_wo, sampled_roughness, eta);
@@ -683,6 +695,7 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
             r_avg_roughness_squared = c1_rough2;
             ris_sel_target = p_hat;
             ris_sel_q_mix = q_mix;
+            ris_sel_g_pdf = g_pdf;
             label = bsdf_label(kg, &sd->closure[c1_idx], c1_wo);
             bsdf_roughness_eta(&sd->closure[c1_idx], c1_wo, sampled_roughness, eta);
           }
@@ -696,6 +709,9 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
       *bsdf_pdf = 0.0f;
       *mis_pdf = 0.0f;
       *unguided_bsdf_pdf = 0.0f;
+      if (guided_bsdf_pdf) {
+        *guided_bsdf_pdf = -1.0f;
+      }
       return LABEL_NONE;
     }
     *bsdf_pdf = ris_sel_target / ris_sum_w;
@@ -704,7 +720,13 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
       *bsdf_pdf = 0.0f;
       *mis_pdf = 0.0f;
       *unguided_bsdf_pdf = 0.0f;
+      if (guided_bsdf_pdf) {
+        *guided_bsdf_pdf = -1.0f;
+      }
       return LABEL_NONE;
+    }
+    if (guided_bsdf_pdf) {
+      *guided_bsdf_pdf = ris_sel_g_pdf;
     }
   }
   return label;

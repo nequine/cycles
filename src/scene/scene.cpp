@@ -209,6 +209,13 @@ void Scene::device_update(Device *device_, Progress &progress)
       integrator->tag_modified();
     }
 
+    /* If any shader changed while nested SSS groups are active, re-bake shader_sss_proxy and
+     * object_sss_proxy during object_manager->device_update(). */
+    if (shader_manager->need_update() && dscene.data.bvh.have_sss_groups) {
+      object_manager->tag_update(this, ccl::ObjectManager::OBJECT_MODIFIED);
+      dscene.shader_sss_proxy.tag_realloc();
+    }
+
     /* Compile shaders and get information about features they used. */
     progress.set_status("Updating Shaders");
     osl_manager->device_update_pre(device, this);

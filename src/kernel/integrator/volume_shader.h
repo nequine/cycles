@@ -268,7 +268,8 @@ ccl_device int volume_shader_phase_guided_sample(
     ccl_private float3 *wo,
     ccl_private float *phase_pdf,
     ccl_private float *unguided_phase_pdf,
-    ccl_private float *sampled_roughness)
+    ccl_private float *sampled_roughness,
+    ccl_private float *guided_phase_pdf = nullptr)
 {
   const bool use_volume_guiding = (vol_dist != nullptr && vol_dist->valid);
   const float guiding_sampling_prob = use_volume_guiding ? vol_dist->alpha : 0.0f;
@@ -283,6 +284,9 @@ ccl_device int volume_shader_phase_guided_sample(
   int label = LABEL_NONE;
   *unguided_phase_pdf = 0.0f;
   *phase_pdf = 0.0f;
+  if (guided_phase_pdf) {
+    *guided_phase_pdf = -1.0f;
+  }
   bsdf_eval_init(phase_eval, zero_spectrum());
 
   if (sample_guiding) {
@@ -305,6 +309,9 @@ ccl_device int volume_shader_phase_guided_sample(
           sd, phases, *wo, nullptr, phase_eval, zero_spectrum(), 0.0f, 0.0f);
       *phase_pdf = (guiding_sampling_prob * guide_pdf) +
                    ((1.0f - guiding_sampling_prob) * (*unguided_phase_pdf));
+      if (guided_phase_pdf) {
+        *guided_phase_pdf = guide_pdf;
+      }
       label = LABEL_VOLUME_SCATTER;
     }
   }
@@ -321,6 +328,9 @@ ccl_device int volume_shader_phase_guided_sample(
         const float guide_pdf = guiding_volume_dist_pdf(vol_dist, *wo);
         *phase_pdf = ((1.0f - guiding_sampling_prob) * (*unguided_phase_pdf)) +
                      (guiding_sampling_prob * guide_pdf);
+        if (guided_phase_pdf) {
+          *guided_phase_pdf = guide_pdf;
+        }
       }
 
       kernel_assert(reduce_min(bsdf_eval_sum(phase_eval)) >= 0.0f);

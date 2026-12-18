@@ -133,11 +133,13 @@ KERNEL_STRUCT_MEMBER_PACKED(subsurface, packed_float3, walk_D, KERNEL_FEATURE_SU
 KERNEL_STRUCT_MEMBER_PACKED(subsurface, float, opposite_distance, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_MEMBER_PACKED(subsurface, uint32_t, walk_state, KERNEL_FEATURE_SUBSURFACE)
 /* Separate SoA members (keep packed_subsurface at an exact 64B cache line):
- * - walk_stack persists the 4-entry priority stack across P2.3 GPU step-capped passes for nested
- *   multi-object SSS groups (never touched when kernel_data.bvh.have_sss_groups == 0);
+ * - walk_stack & walk_stack_shaders persist the 4-entry priority stack and entered per-face
+ *   shader indices across P2.3 GPU step-capped passes for nested multi-object / multi-material
+ *   SSS groups (never touched when kernel_data.bvh.have_sss_groups == 0);
  * - entry_tp_avg records average(|throughput|) at walk entry so guiding_record_bssrdf_exit
  *   computes exact bounded local walk transmittance across CPU and GPU passes. */
 KERNEL_STRUCT_MEMBER(subsurface, uint4, walk_stack, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_MEMBER(subsurface, uint4, walk_stack_shaders, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_MEMBER(subsurface, float, entry_tp_avg, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_END(subsurface)
 
@@ -159,13 +161,14 @@ KERNEL_STRUCT_MEMBER(guiding,
                      path_segment,
                      KERNEL_FEATURE_PATH_GUIDING)
 #endif
-/* Cross-platform spatial-hash guiding state (28B, 0B when guiding is off). */
+/* Cross-platform spatial-hash guiding state (32B, 0B when guiding is off). */
 KERNEL_STRUCT_MEMBER(guiding, uint32_t, current_cell_idx, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, uint32_t, prev_cell_idx, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, uint32_t, prev_wi_oct, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, float, prev_hit_dist, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, float, prev_trans_over_pdf, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_MEMBER(guiding, float, prev_unguided_pdf, KERNEL_FEATURE_PATH_GUIDING)
+KERNEL_STRUCT_MEMBER(guiding, float, prev_guided_pdf, KERNEL_FEATURE_PATH_GUIDING)
 /* Barrier-frozen reference indirect energy locked at first non-delta trained cell hit (ADRRS). */
 KERNEL_STRUCT_MEMBER(guiding, float, adrrs_ref_energy, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_END(guiding)

@@ -994,6 +994,7 @@ void ObjectManager::device_update(Device *device,
     dscene->object_motion.tag_realloc();
     dscene->object_flag.tag_realloc();
     dscene->object_sss_proxy.tag_realloc();
+    dscene->shader_sss_proxy.tag_realloc();
     dscene->sss_group_geom_offset.tag_realloc();
     dscene->sss_group_geom_object.tag_realloc();
     dscene->volume_step_size.tag_realloc();
@@ -1083,6 +1084,59 @@ struct BakedSubsurfaceProxyInfo {
   float anisotropy = 0.0f;
 };
 
+static float eval_sss_proxy_float(const ShaderInput *in, const float fallback, int depth = 0)
+{
+  if (!in || !in->link || depth > 8) {
+    return fallback;
+  }
+  ShaderNode *src = in->link->parent;
+  if (!src) {
+    return fallback;
+  }
+  if (src->type == ValueNode::get_node_type()) {
+    return static_cast<ValueNode *>(src)->get_value();
+  }
+  if (src->type == ColorNode::get_node_type()) {
+    return average(static_cast<ColorNode *>(src)->get_value());
+  }
+  return fallback;
+}
+
+static float3 eval_sss_proxy_float3(const ShaderInput *in, const float3 fallback, int depth = 0)
+{
+  if (!in || !in->link || depth > 8) {
+    return fallback;
+  }
+  ShaderNode *src = in->link->parent;
+  if (!src) {
+    return fallback;
+  }
+  if (src->type == ColorNode::get_node_type()) {
+    return static_cast<ColorNode *>(src)->get_value();
+  }
+  if (src->type == ValueNode::get_node_type()) {
+    const float v = static_cast<ValueNode *>(src)->get_value();
+    return make_float3(v, v, v);
+  }
+  if (src->type == CombineXYZNode::get_node_type()) {
+    CombineXYZNode *c = static_cast<CombineXYZNode *>(src);
+    return make_float3(eval_sss_proxy_float(c->input("X"), c->get_x(), depth + 1),
+                       eval_sss_proxy_float(c->input("Y"), c->get_y(), depth + 1),
+                       eval_sss_proxy_float(c->input("Z"), c->get_z(), depth + 1));
+  }
+  if (src->type == MixColorNode::get_node_type()) {
+    MixColorNode *m = static_cast<MixColorNode *>(src);
+    if (m->get_blend_type() == NODE_MIX_BLEND) {
+      const float fac = clamp(
+          eval_sss_proxy_float(m->input("Factor"), m->get_fac(), depth + 1), 0.0f, 1.0f);
+      const float3 a = eval_sss_proxy_float3(m->input("A"), m->get_a(), depth + 1);
+      const float3 b = eval_sss_proxy_float3(m->input("B"), m->get_b(), depth + 1);
+      return mix(a, b, fac);
+    }
+  }
+  return fallback;
+}
+
 static bool extract_sss_proxy_from_node(ShaderNode *node,
                                         BakedSubsurfaceProxyInfo &info,
                                         int depth = 0)
@@ -1094,20 +1148,31 @@ static bool extract_sss_proxy_from_node(ShaderNode *node,
   if (node->type == PrincipledBsdfNode::get_node_type()) {
     PrincipledBsdfNode *p = static_cast<PrincipledBsdfNode *>(node);
     const ShaderInput *sss_w_in = p->input("Subsurface Weight");
-    const bool has_sss = (p->get_subsurface_weight() > 0.0f) || (sss_w_in && sss_w_in->link);
+    const float sss_w = eval_sss_proxy_float(sss_w_in, p->get_subsurface_weight());
+    const bool has_sss = (sss_w > 0.0f) ||
+                         (sss_w_in && sss_w_in->link &&
+                          sss_w_in->link->parent->type != ValueNode::get_node_type());
+    const float3 base_color = saturate(
+        eval_sss_proxy_float3(p->input("Base Color"), p->get_base_color()));
     if (has_sss) {
       info.is_translucent = true;
       info.is_opaque = false;
       info.van_de_hulst = (p->get_subsurface_method() == CLOSURE_BSSRDF_RANDOM_WALK_ID);
-      info.albedo = saturate(p->get_base_color());
-      info.radius = max(p->get_subsurface_radius() * p->get_subsurface_scale(),
-                        make_float3(1e-5f, 1e-5f, 1e-5f));
-      info.anisotropy = clamp(p->get_subsurface_anisotropy(), -0.99f, 0.99f);
+      info.albedo = base_color;
+      const float3 rad = eval_sss_proxy_float3(p->input("Subsurface Radius"),
+                                               p->get_subsurface_radius());
+      const float scale = eval_sss_proxy_float(p->input("Subsurface Scale"),
+                                               p->get_subsurface_scale());
+      info.radius = max(rad * scale, make_float3(1e-5f, 1e-5f, 1e-5f));
+      info.anisotropy = clamp(
+          eval_sss_proxy_float(p->input("Subsurface Anisotropy"), p->get_subsurface_anisotropy()),
+          -0.99f,
+          0.99f);
       return true;
     }
     info.is_translucent = false;
     info.is_opaque = true;
-    info.albedo = saturate(p->get_base_color());
+    info.albedo = base_color;
     return true;
   }
 
@@ -1116,9 +1181,14 @@ static bool extract_sss_proxy_from_node(ShaderNode *node,
     info.is_translucent = true;
     info.is_opaque = false;
     info.van_de_hulst = (s->get_method() == CLOSURE_BSSRDF_RANDOM_WALK_ID);
-    info.albedo = saturate(s->get_color());
-    info.radius = max(s->get_radius() * s->get_scale(), make_float3(1e-5f, 1e-5f, 1e-5f));
-    info.anisotropy = clamp(s->get_subsurface_anisotropy(), -0.99f, 0.99f);
+    info.albedo = saturate(eval_sss_proxy_float3(s->input("Color"), s->get_color()));
+    const float3 rad = eval_sss_proxy_float3(s->input("Radius"), s->get_radius());
+    const float scale = eval_sss_proxy_float(s->input("Scale"), s->get_scale());
+    info.radius = max(rad * scale, make_float3(1e-5f, 1e-5f, 1e-5f));
+    info.anisotropy = clamp(eval_sss_proxy_float(s->input("Anisotropy"),
+                                                 s->get_subsurface_anisotropy()),
+                            -0.99f,
+                            0.99f);
     return true;
   }
 
@@ -1135,7 +1205,7 @@ static bool extract_sss_proxy_from_node(ShaderNode *node,
     BsdfNode *b = static_cast<BsdfNode *>(node);
     info.is_translucent = false;
     info.is_opaque = true;
-    info.albedo = saturate(b->get_color());
+    info.albedo = saturate(eval_sss_proxy_float3(b->input("Color"), b->get_color()));
     return true;
   }
 
@@ -1264,30 +1334,23 @@ static void bake_sss_remap_vdh(
                         1.0f / fmaxf(radius.z, 1e-16f));
 }
 
-static KernelSubsurfaceProxy bake_object_subsurface_proxy(const Object *ob)
+static KernelSubsurfaceProxy make_default_subsurface_proxy()
 {
   KernelSubsurfaceProxy proxy{};
-  proxy.group_index = ob->sss_group_index;
-  proxy.priority = int16_t(clamp(ob->get_sss_priority(), -32768, 32767));
+  proxy.group_index = 0;
+  proxy.priority = 0;
   proxy.sigma_t = float3_to_packed_half3(make_float3(10.0f, 10.0f, 10.0f));
   proxy.c0 = 128;
   proxy.c1 = 128;
   proxy.c2 = 128;
   proxy.anisotropy = 0;
   proxy.flags = SUBSURFACE_PROXY_OPAQUE;
+  return proxy;
+}
 
-  Geometry *geom = ob->get_geometry();
-  if (ob->sss_group_index == 0 || !geom) {
-    return proxy;
-  }
-
-  Shader *shader = nullptr;
-  for (Node *node : geom->get_used_shaders()) {
-    if (node) {
-      shader = static_cast<Shader *>(node);
-      break;
-    }
-  }
+static KernelSubsurfaceProxy bake_shader_subsurface_proxy(const Shader *shader)
+{
+  KernelSubsurfaceProxy proxy = make_default_subsurface_proxy();
   if (!shader || !shader->graph || !shader->graph->output()) {
     return proxy;
   }
@@ -1326,6 +1389,46 @@ static KernelSubsurfaceProxy bake_object_subsurface_proxy(const Object *ob)
       proxy.c2 = uint8_t(clamp(int(std::lround(info.albedo.z * 255.0f)), 0, 255));
     }
   }
+  return proxy;
+}
+
+static KernelSubsurfaceProxy bake_object_subsurface_proxy(
+    const Object *ob,
+    const KernelSubsurfaceProxy *shader_proxies,
+    const size_t num_shader_proxies)
+{
+  KernelSubsurfaceProxy proxy = make_default_subsurface_proxy();
+  Geometry *geom = ob->get_geometry();
+  if (ob->sss_group_index != 0 && geom) {
+    /* Prefer the first translucent shader on multi-material meshes as the per-object fallback
+     * (per-triangle hits resolve the exact face shader directly via shader_sss_proxy). */
+    const KernelSubsurfaceProxy *first_valid = nullptr;
+    const KernelSubsurfaceProxy *first_translucent = nullptr;
+    for (Node *node : geom->get_used_shaders()) {
+      if (!node) {
+        continue;
+      }
+      const Shader *sh = static_cast<const Shader *>(node);
+      if (sh->id >= 0 && size_t(sh->id) < num_shader_proxies) {
+        const KernelSubsurfaceProxy *sp = &shader_proxies[sh->id];
+        if (!first_valid) {
+          first_valid = sp;
+        }
+        if ((sp->flags & SUBSURFACE_PROXY_TRANSLUCENT) != 0) {
+          first_translucent = sp;
+          break;
+        }
+      }
+    }
+    if (first_translucent) {
+      proxy = *first_translucent;
+    }
+    else if (first_valid) {
+      proxy = *first_valid;
+    }
+  }
+  proxy.group_index = ob->sss_group_index;
+  proxy.priority = int16_t(clamp(ob->get_sss_priority(), -32768, 32767));
   return proxy;
 }
 
@@ -1369,6 +1472,7 @@ void ObjectManager::device_update_subsurface_proxies(DeviceScene *dscene, Scene 
 
   if (num_groups == 0) {
     dscene->object_sss_proxy.free();
+    dscene->shader_sss_proxy.free();
     dscene->sss_group_geom_offset.free();
     dscene->sss_group_geom_object.free();
     return;
@@ -1406,9 +1510,30 @@ void ObjectManager::device_update_subsurface_proxies(DeviceScene *dscene, Scene 
   dscene->sss_group_geom_object.copy_to_device();
   dscene->sss_group_geom_object.clear_modified();
 
+  size_t num_shader_proxies = scene->shaders.size();
+  for (const Shader *sh : scene->shaders) {
+    if (sh && sh->id >= 0 && size_t(sh->id + 1) > num_shader_proxies) {
+      num_shader_proxies = size_t(sh->id + 1);
+    }
+  }
+  if (num_shader_proxies == 0) {
+    num_shader_proxies = 1;
+  }
+  KernelSubsurfaceProxy *shader_proxies = dscene->shader_sss_proxy.alloc(num_shader_proxies);
+  for (size_t i = 0; i < num_shader_proxies; ++i) {
+    shader_proxies[i] = make_default_subsurface_proxy();
+  }
+  for (const Shader *sh : scene->shaders) {
+    if (sh && sh->id >= 0 && size_t(sh->id) < num_shader_proxies) {
+      shader_proxies[sh->id] = bake_shader_subsurface_proxy(sh);
+    }
+  }
+  dscene->shader_sss_proxy.copy_to_device();
+  dscene->shader_sss_proxy.clear_modified();
+
   KernelSubsurfaceProxy *proxies = dscene->object_sss_proxy.alloc(scene->objects.size());
   for (Object *ob : scene->objects) {
-    proxies[ob->index] = bake_object_subsurface_proxy(ob);
+    proxies[ob->index] = bake_object_subsurface_proxy(ob, shader_proxies, num_shader_proxies);
   }
   dscene->object_sss_proxy.copy_to_device();
   dscene->object_sss_proxy.clear_modified();
@@ -1685,6 +1810,7 @@ void ObjectManager::device_free(Device * /*unused*/, DeviceScene *dscene, bool f
   dscene->object_flag.free_if_need_realloc(force_free);
   dscene->object_prim_offset.free_if_need_realloc(force_free);
   dscene->object_sss_proxy.free_if_need_realloc(force_free);
+  dscene->shader_sss_proxy.free_if_need_realloc(force_free);
   dscene->sss_group_geom_offset.free_if_need_realloc(force_free);
   dscene->sss_group_geom_object.free_if_need_realloc(force_free);
   dscene->instance_tfm.free_if_need_realloc(force_free);

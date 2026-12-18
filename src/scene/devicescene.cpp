@@ -31,6 +31,7 @@ DeviceScene::DeviceScene(Device *device)
       object_flag(device, "object_flag", MEM_GLOBAL),
       object_prim_offset(device, "object_prim_offset", MEM_GLOBAL),
       object_sss_proxy(device, "object_sss_proxy", MEM_GLOBAL),
+      shader_sss_proxy(device, "shader_sss_proxy", MEM_GLOBAL),
       sss_group_geom_offset(device, "sss_group_geom_offset", MEM_GLOBAL),
       sss_group_geom_object(device, "sss_group_geom_object", MEM_GLOBAL),
       instance_tfm(device, "instance_tfm", MEM_GLOBAL),

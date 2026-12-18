@@ -144,6 +144,8 @@ ccl_device_forceinline IntegratorShadowState integrator_shadow_path_init(
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = 1.0f;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = -1.0f;
   }
 #  endif
   return shadow_state;
@@ -318,6 +320,8 @@ integrator_shadow_path_init(ccl_attr_maybe_unused KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = 1.0f;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = -1.0f;
   }
 #  else
   (void)kg;

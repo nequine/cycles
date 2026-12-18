@@ -2783,6 +2783,10 @@ static void run_test_dwivedi_sss_illumination_steering_unbiasedness()
     st.s1 = SUBSURFACE_STACK_EMPTY;
     st.s2 = SUBSURFACE_STACK_EMPTY;
     st.s3 = SUBSURFACE_STACK_EMPTY;
+    st.sh0 = SUBSURFACE_STACK_SHADER_NONE;
+    st.sh1 = SUBSURFACE_STACK_SHADER_NONE;
+    st.sh2 = SUBSURFACE_STACK_SHADER_NONE;
+    st.sh3 = SUBSURFACE_STACK_SHADER_NONE;
 
     subsurface_stack4_push(st, 11, 1);
     subsurface_stack4_push(st, 12, 2);
@@ -5560,6 +5564,216 @@ static void run_test_view_scoped_em_summary_and_gated_touch()
   TEST_EXPECT_TRUE(fwrite[touched_sss].num_queries == 0u);
 }
 
+static void run_test_multishader_sss_proxy_and_exact_alpha_pdfs()
+{
+  /* 1. Multi-shader KernelSubsurfaceProxy lookup, priority stack shader tracking, and
+   *    subsurface_load_medium (M-06). */
+  {
+    KernelGlobalsCPU base_kg{};
+    std::vector<KernelSubsurfaceProxy> obj_proxies(2);
+    std::vector<KernelSubsurfaceProxy> sh_proxies(3);
+    std::vector<uint> tri_shaders = {0u, 1u, 2u};
+
+    /* Shader 0: translucent wax (object 0 & 1 default). */
+    sh_proxies[0] = KernelSubsurfaceProxy{};
+    sh_proxies[0].sigma_t = float3_to_packed_half3(make_float3(10.0f, 12.0f, 15.0f));
+    sh_proxies[0].c0 = 40;
+    sh_proxies[0].c1 = 50;
+    sh_proxies[0].c2 = 60;
+    sh_proxies[0].anisotropy = 0;
+    sh_proxies[0].flags = SUBSURFACE_PROXY_TRANSLUCENT;
+
+    /* Shader 1: opaque dark bone cap (albedo ~0.10). */
+    sh_proxies[1] = KernelSubsurfaceProxy{};
+    sh_proxies[1].c0 = 26;
+    sh_proxies[1].c1 = 26;
+    sh_proxies[1].c2 = 26;
+    sh_proxies[1].flags = SUBSURFACE_PROXY_OPAQUE;
+
+    /* Shader 2: translucent ruby (distinct sigma_t & positive anisotropy g ~ 0.5). */
+    sh_proxies[2] = KernelSubsurfaceProxy{};
+    sh_proxies[2].sigma_t = float3_to_packed_half3(make_float3(40.0f, 180.0f, 220.0f));
+    sh_proxies[2].c0 = 20;
+    sh_proxies[2].c1 = 180;
+    sh_proxies[2].c2 = 200;
+    sh_proxies[2].anisotropy = 64;
+    sh_proxies[2].flags = SUBSURFACE_PROXY_TRANSLUCENT | SUBSURFACE_PROXY_VAN_DE_HULST;
+
+    obj_proxies[0] = sh_proxies[0];
+    obj_proxies[0].group_index = 1;
+    obj_proxies[0].priority = 0;
+    obj_proxies[1] = sh_proxies[0];
+    obj_proxies[1].group_index = 1;
+    obj_proxies[1].priority = 5;
+
+    base_kg.object_sss_proxy.data = obj_proxies.data();
+    base_kg.object_sss_proxy.width = (int)obj_proxies.size();
+    base_kg.shader_sss_proxy.data = sh_proxies.data();
+    base_kg.shader_sss_proxy.width = (int)sh_proxies.size();
+    base_kg.tri_shader.data = tri_shaders.data();
+    base_kg.tri_shader.width = (int)tri_shaders.size();
+
+    Profiler prof;
+    ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+    KernelGlobals kg = &kg_val;
+
+    /* Per-triangle proxy fetch resolves exact face shader (opaque slot 1 & ruby slot 2) on a
+     * multi-material mesh whose object fallback is shader 0. */
+    int out_sh = -1;
+    const KernelSubsurfaceProxy p_opaque = subsurface_fetch_prim_proxy(kg, 1, 1, &out_sh);
+    TEST_EXPECT_TRUE(out_sh == 1);
+    TEST_EXPECT_TRUE((p_opaque.flags & SUBSURFACE_PROXY_OPAQUE) != 0);
+    TEST_EXPECT_TRUE(p_opaque.c0 == 26);
+
+    const KernelSubsurfaceProxy p_ruby = subsurface_fetch_prim_proxy(kg, 1, 2, &out_sh);
+    TEST_EXPECT_TRUE(out_sh == 2);
+    TEST_EXPECT_TRUE((p_ruby.flags & SUBSURFACE_PROXY_TRANSLUCENT) != 0);
+    TEST_EXPECT_TRUE(p_ruby.anisotropy == 64);
+
+    /* Stack tracks entered shader across push, active query, and pop. */
+    SubsurfacePriorityStack4 st;
+    st.s0 = subsurface_stack_pack(0, 0);
+    st.s1 = SUBSURFACE_STACK_EMPTY;
+    st.s2 = SUBSURFACE_STACK_EMPTY;
+    st.s3 = SUBSURFACE_STACK_EMPTY;
+    st.sh0 = SUBSURFACE_STACK_SHADER_NONE;
+    st.sh1 = SUBSURFACE_STACK_SHADER_NONE;
+    st.sh2 = SUBSURFACE_STACK_SHADER_NONE;
+    st.sh3 = SUBSURFACE_STACK_SHADER_NONE;
+
+    subsurface_stack4_push(st, 1, 5, 2u);
+    int active_sh = -1;
+    const int active_obj = subsurface_stack4_active(st, active_sh);
+    TEST_EXPECT_TRUE(active_obj == 1);
+    TEST_EXPECT_TRUE(active_sh == 2);
+
+    /* subsurface_load_medium uses shader_sss_proxy[2] (ruby) rather than object_sss_proxy[1]. */
+    IntegratorStateCPU dummy_state{};
+    Spectrum sigma_t, alpha, sigma_s, sigma_t_star, sigma_s_star;
+    float aniso = 0.0f, dlen = 0.0f, plog = 0.0f, gf = 0.0f;
+    subsurface_load_medium(kg,
+                           &dummy_state,
+                           active_obj,
+                           active_sh,
+                           0,
+                           sigma_t,
+                           alpha,
+                           sigma_s,
+                           aniso,
+                           sigma_t_star,
+                           sigma_s_star,
+                           dlen,
+                           plog,
+                           gf);
+    TEST_EXPECT_NEAR(sigma_t.x, 40.0f, 1.0f);
+    TEST_EXPECT_NEAR(sigma_t.y, 180.0f, 2.0f);
+    TEST_EXPECT_NEAR(aniso, 64.0f / 127.0f, 1.0e-3f);
+
+    TEST_EXPECT_TRUE(subsurface_stack4_pop(st, 1) == 1);
+    TEST_EXPECT_TRUE(subsurface_stack4_active(st, active_sh) == 0);
+    TEST_EXPECT_TRUE(active_sh == -1);
+  }
+
+  /* 2. Exact per-path parallax RIS PDFs in guiding_splat_radiance (H-02 #2) + explicit-unguided
+   *    bypass (Huang hair / SSS exit skips Newton alpha atomics). */
+  {
+    constexpr uint32_t kCoarseCap = 32u;
+    constexpr uint32_t kFineCap = 64u;
+    std::vector<GuidingCoarseCell> cread(kCoarseCap);
+    std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+    std::vector<GuidingReadCell> fread(kFineCap);
+    std::vector<GuidingWriteStats> fwrite(kFineCap);
+    std::vector<GuidingVisStats> vstats(kFineCap);
+    std::vector<GuidingVisRead> vread(kFineCap);
+    std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+
+    KernelGlobalsCPU base_kg{};
+    base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+    base_kg.data.integrator.use_guiding = 1;
+    base_kg.data.integrator.train_guiding = 1;
+    base_kg.data.integrator.use_surface_guiding = 1;
+    base_kg.data.integrator.surface_guiding_probability = 0.5f;
+    base_kg.data.integrator.guiding_directional_sampling_type = GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS;
+    base_kg.data.integrator.guiding_auto_gate_kl = GUIDING_DEFAULT_GATE_KL;
+    base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+    base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
+    base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+    base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+    base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+    base_kg.guiding_coarse_read.data = cread.data();
+    base_kg.guiding_coarse_read.width = (int)cread.size();
+    base_kg.guiding_coarse_write.data = cwrite.data();
+    base_kg.guiding_coarse_write.width = (int)cwrite.size();
+    base_kg.guiding_cells_read.data = fread.data();
+    base_kg.guiding_cells_read.width = (int)fread.size();
+    base_kg.guiding_cells_write.data = fwrite.data();
+    base_kg.guiding_cells_write.width = (int)fwrite.size();
+    base_kg.guiding_vis_stats.data = vstats.data();
+    base_kg.guiding_vis_stats.width = (int)vstats.size();
+    base_kg.guiding_vis_read.data = vread.data();
+    base_kg.guiding_vis_read.width = (int)vread.size();
+    base_kg.guiding_em_summary.data = summary.data();
+    base_kg.guiding_em_summary.width = (int)summary.size();
+
+    Profiler prof;
+    ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+    KernelGlobals kg = &kg_val;
+
+    const float3 N_up = make_float3(0.0f, 1.0f, 0.0f);
+    const float3 lobe_dir = safe_normalize(make_float3(0.6f, 0.8f, 0.0f));
+    const float3 off_dir = safe_normalize(make_float3(-0.6f, 0.8f, 0.0f));
+
+    /* Set up three trained cells with alpha = 0.5 and lobe concentrated on lobe_dir. */
+    const uint32_t h_ung = guiding_resolve_cell(
+        kg, make_float3(1.0f, 0.0f, 0.0f), N_up, false, true, nullptr);
+    const uint32_t h_tail = guiding_resolve_cell(
+        kg, make_float3(3.0f, 0.0f, 0.0f), N_up, false, true, nullptr);
+    const uint32_t h_peak = guiding_resolve_cell(
+        kg, make_float3(5.0f, 0.0f, 0.0f), N_up, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_ung != GUIDING_CELL_INVALID && h_tail != GUIDING_CELL_INVALID &&
+                     h_peak != GUIDING_CELL_INVALID);
+
+    const uint32_t ids[3] = {
+        GUIDING_HANDLE_GET_INDEX(h_ung),
+        GUIDING_HANDLE_GET_INDEX(h_tail),
+        GUIDING_HANDLE_GET_INDEX(h_peak),
+    };
+    for (uint32_t idx : ids) {
+      fread[idx].flags |= GUIDING_CELL_FLAG_TRAINED;
+      fread[idx].guiding_alpha = 0.5f;
+      fread[idx].irradiance_est = 1.0f;
+      fread[idx].indirect_irradiance_est = 1.0f;
+      fread[idx].lobes[0].mu_oct = guiding_oct_encode(lobe_dir);
+      fread[idx].lobes[0].kappa = 40.0f;
+      fread[idx].lobes[0].weight = 1.0f;
+    }
+
+    /* (a) Explicit unguided (sample_pb >= 0, sample_pg = -1): splat records into num_splats
+     *     but skips Newton alpha accumulators cleanly (zero wasted SSS / Huang-hair atomics). */
+    guiding_splat_radiance(kg, h_ung, guiding_oct_encode(lobe_dir), 3.0f, 4.0f, true, 0.5f, -1.0f);
+    TEST_EXPECT_TRUE(fwrite[ids[0]].num_splats == 1u);
+    TEST_EXPECT_NEAR(fwrite[ids[0]].sum_irradiance_sq, 0.0f, 1.0e-7f);
+    TEST_EXPECT_NEAR(fwrite[ids[0]].sum_irradiance_sq_guided, 0.0f, 1.0e-7f);
+
+    /* (b) Exact defensive glossy tail (sample_pb = 6.0, sample_pg = 0.0 even along lobe_dir):
+     *     r_var = (6 - 0) / (0.5 * 6) = +2.0 -> sum_irradiance_sq_guided / sum_irradiance_sq == +2.0. */
+    guiding_splat_radiance(kg, h_tail, guiding_oct_encode(lobe_dir), 3.0f, 4.0f, true, 6.0f, 0.0f);
+    TEST_EXPECT_TRUE(fwrite[ids[1]].sum_irradiance_sq > 0.0f);
+    TEST_EXPECT_NEAR(
+        fwrite[ids[1]].sum_irradiance_sq_guided / fwrite[ids[1]].sum_irradiance_sq, 2.0f, 1.0e-5f);
+
+    /* (c) Exact parallax-shifted guided peak (sample_pb = 0.25, sample_pg = 12.0 even along
+     *     off_dir where cell-center un-parallaxed lobe pdf ~ 0):
+     *     q_a0 = 0.5 * 0.25 + 0.5 * 12.0 = 6.125, r_var = (0.25 - 12.0) / 6.125 = -1.918367. */
+    guiding_splat_radiance(kg, h_peak, guiding_oct_encode(off_dir), 3.0f, 4.0f, true, 0.25f, 12.0f);
+    TEST_EXPECT_TRUE(fwrite[ids[2]].sum_irradiance_sq > 0.0f);
+    TEST_EXPECT_NEAR(fwrite[ids[2]].sum_irradiance_sq_guided / fwrite[ids[2]].sum_irradiance_sq,
+                     (0.25f - 12.0f) / (0.5f * 0.25f + 0.5f * 12.0f),
+                     1.0e-5f);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -5670,6 +5884,11 @@ TEST(IntegratorGuidingStandalone, ViewScopedEMSummaryAndGatedTouch)
 {
   run_test_view_scoped_em_summary_and_gated_touch();
 }
+
+TEST(IntegratorGuidingStandalone, MultiShaderSSSProxyAndExactAlphaPDFs)
+{
+  run_test_multishader_sss_proxy_and_exact_alpha_pdfs();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -5699,6 +5918,7 @@ int main()
   ccl::run_test_vis_split_kernel_determinism_aging_and_hair_reg();
   ccl::run_test_pass2_lobe_warmstart_race_free();
   ccl::run_test_view_scoped_em_summary_and_gated_touch();
+  ccl::run_test_multishader_sss_proxy_and_exact_alpha_pdfs();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;
