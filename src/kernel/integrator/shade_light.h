@@ -265,6 +265,7 @@ ccl_device void integrator_shade_light_nee(KernelGlobals kg,
     integrator_shadow_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
   }
   else {
+    guiding_record_light_tree_attempt_deferred(kg, state);
     integrator_shadow_path_next(state,
                                 DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE,
                                 DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);

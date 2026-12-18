@@ -382,7 +382,7 @@ ccl_device_inline void integrate_surface_regularize_closures(KernelGlobals kg,
   bool has_regularizable_closure = false;
   for (int i = 0; i < sd->num_closure; i++) {
     const ccl_private ShaderClosure *sc = &sd->closure[i];
-    if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+    if (CLOSURE_IS_BSDF_MICROFACET(sc->type) || sc->type == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID) {
       const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
       const float a_sq = bsdf->alpha_x * bsdf->alpha_y;
       if (a_sq < min_alpha_sq) {
@@ -390,15 +390,24 @@ ccl_device_inline void integrate_surface_regularize_closures(KernelGlobals kg,
       }
       has_regularizable_closure = true;
     }
-    else if (sc->type == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID
 #ifdef __PRINCIPLED_HAIR__
-             || sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID || sc->type == CLOSURE_BSDF_HAIR_HUANG_ID
-#endif
-    )
-    {
-      min_alpha_sq = 0.0f;
+    else if (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
+      const ccl_private ChiangHairBSDF *bsdf = (const ccl_private ChiangHairBSDF *)sc;
+      const float a_sq = fminf(bsdf->v, bsdf->m0_roughness);
+      if (a_sq < min_alpha_sq) {
+        min_alpha_sq = a_sq;
+      }
       has_regularizable_closure = true;
     }
+    else if (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID) {
+      const ccl_private HuangHairBSDF *bsdf = (const ccl_private HuangHairBSDF *)sc;
+      const float a_sq = sqr(bsdf->roughness);
+      if (a_sq < min_alpha_sq) {
+        min_alpha_sq = a_sq;
+      }
+      has_regularizable_closure = true;
+    }
+#endif
   }
 
   if (!has_regularizable_closure || min_alpha_sq >= 0.25f) {
@@ -695,7 +704,8 @@ ccl_device
       is_constant_light_shader);
 
   if (mnee_vertex_count == 0) {
-    guiding_record_light_tree_attempt(kg, state, shadow_state, ls.vis_cluster_code);
+    guiding_record_light_tree_attempt(
+        kg, state, shadow_state, ls.vis_cluster_code, is_constant_light_shader);
 #if defined(__KERNEL_GUIDING__)
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
         kernel_data.integrator.use_guiding && kernel_data.integrator.train_guiding &&

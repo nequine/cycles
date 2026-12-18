@@ -103,12 +103,12 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
           kernel_read_pass_float3(buffer + kernel_data.film.pass_denoising_albedo) / sample,
           zero_float3());
       /* Scalar albedo scale protects saturated materials from per-channel blowups on
-       * cross-channel specular reflections, while sqrt demodulation balances dark matte
-       * illumination quality (for OIDN & tone-mapping) against deep pitch-black shadows. */
+       * cross-channel specular reflections, while full 1/albedo_scale demodulation matches
+       * OIDN's 1/rho re-modulation on dark matte surfaces. */
       const float albedo_luma = linear_rgb_to_gray(kg, albedo);
       const float albedo_scale = clamp(
           fmaxf(albedo_luma, 0.5f * reduce_max(albedo)), 0.02f, 1.0f);
-      const float inv_denom = 1.0f / sqrtf(albedo_scale);
+      const float inv_denom = 1.0f / albedo_scale;
       const float demod_error = 5.0f *
                                 len(film_adaptive_rgb_to_oklab(I_rgb * inv_denom) -
                                     film_adaptive_rgb_to_oklab(A_rgb * inv_denom));

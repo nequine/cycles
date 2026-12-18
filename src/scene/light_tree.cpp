@@ -460,10 +460,11 @@ LightTreeNode *LightTree::build(Scene *scene, DeviceScene *dscene)
                                 LightTreeNode *node,
                                 const uint32_t depth,
                                 const uint32_t prefix) -> void {
-      const uint32_t d = (depth < 5u) ? depth : 5u;
+      uint32_t d = (depth < 5u) ? depth : 5u;
       uint32_t p = prefix & ((1u << d) - 1u);
-      if (d == 5u && has_distant && p == 31u) {
-        p = 30u;
+      if (has_distant && d == 5u && (p >> 1u) == 15u) {
+        d = 4u;
+        p = 15u;
       }
       node->vis_cluster_code = (uint8_t)((1u << d) | p);
       const uint32_t span = 1u << (5u - d);
@@ -471,9 +472,10 @@ LightTreeNode *LightTree::build(Scene *scene, DeviceScene *dscene)
       const uint32_t raw_mask = (span >= 32u) ? 0xFFFFFFFFu : (((1u << span) - 1u) << base);
       node->vis_mask = has_distant ? (raw_mask & 0x7FFFFFFFu) : raw_mask;
       if (node->is_inner()) {
-        const uint32_t next_d = (depth < 5u) ? (depth + 1u) : 5u;
-        const uint32_t left_p = (depth < 5u) ? (prefix << 1u) : p;
-        const uint32_t right_p = (depth < 5u) ? ((prefix << 1u) | 1u) : p;
+        const bool cap_here = (d >= 5u) || (has_distant && d == 4u && p == 15u);
+        const uint32_t next_d = cap_here ? d : (d + 1u);
+        const uint32_t left_p = cap_here ? p : (p << 1u);
+        const uint32_t right_p = cap_here ? p : ((p << 1u) | 1u);
         if (node->get_inner().children[left]) {
           self(self, node->get_inner().children[left].get(), next_d, left_p);
         }

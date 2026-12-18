@@ -453,14 +453,18 @@ ccl_device int bsdf_hair_chiang_sample(KernelGlobals kg,
   return LABEL_GLOSSY | ((p == 0) ? LABEL_REFLECT : LABEL_TRANSMIT);
 }
 
-/* Implements Filter Glossy by capping the effective roughness. */
+/* Implements Filter Glossy by capping the effective roughness in Chiang variance/scale units. */
 ccl_device void bsdf_hair_chiang_blur(ccl_private ShaderClosure *sc, const float roughness)
 {
   ccl_private ChiangHairBSDF *bsdf = (ccl_private ChiangHairBSDF *)sc;
 
-  bsdf->v = fmaxf(roughness, bsdf->v);
-  bsdf->s = fmaxf(roughness, bsdf->s);
-  bsdf->m0_roughness = fmaxf(roughness, bsdf->m0_roughness);
+  const float r = clamp(roughness, 0.0f, 1.0f);
+  const float v_blur = sqr(0.726f * r + 0.812f * sqr(r) + 3.700f * pow20(r));
+  const float s_blur = (0.265f * r + 1.194f * sqr(r) + 5.372f * pow22(r)) * M_SQRT_PI_8_F;
+
+  bsdf->v = fmaxf(v_blur, bsdf->v);
+  bsdf->s = fmaxf(s_blur, bsdf->s);
+  bsdf->m0_roughness = fmaxf(v_blur, bsdf->m0_roughness);
 }
 
 /* Hair Albedo. */

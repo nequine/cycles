@@ -52,6 +52,7 @@
 #include "kernel/integrator/surface_shader.h"
 #include "kernel/integrator/volume_shader.h"
 #include "kernel/film/light_passes.h"
+#include "kernel/film/adaptive_sampling.h"
 #include "kernel/film/volume_guiding_denoise.h"
 #include "kernel/light/tree.h"
 
@@ -427,6 +428,7 @@ static void run_test_light_tree_vis_cas_and_cluster_codes()
   base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.train_guiding = 1;
   base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.num_lights = 4;
   base_kg.data.integrator.num_distant_lights = 1;
   base_kg.data.integrator.guiding_grid_min_cell = make_float4(-10.0f, -10.0f, -10.0f, 1.0f);
   base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -471,13 +473,11 @@ static void run_test_light_tree_vis_cas_and_cluster_codes()
   TEST_EXPECT_TRUE(((c2_byte >> 4u) & 0x0Fu) >= 12u &&
                    ((c2_byte >> 4u) & 0x0Fu) <= GUIDING_VIS_MAX_ATTEMPTS); /* c=2: pas<=att */
   TEST_EXPECT_TRUE(((vstats[cidx].cluster_bytes[7] >> 24u) & 0xFFu) == GUIDING_VIS_MAX_ATTEMPTS);
-  /* Once saturated:
-   *  - 0/15 occluded cluster (c=0) stops recording attempts (ATTEMPT_RECORDED_BIT==0) while
-   *    returning RESCUE_ZERO_PASS_BIT so a rare passing exploration ray can rescue false pruning.
-   *  - Saturated passed cluster (c=2) returns 0u (zero atomics in both attempt and pass). */
+  /* Once saturated during Wave 1 (before EM clears light_tree_vis_mask):
+   *  - Both c=0 (0/15) and c=2 (15/15) must return 0u (no in-flight RESCUE_ZERO_PASS_BIT,
+   *    guaranteeing GPU split-kernel determinism with CPU megakernel). */
   const uint32_t c0_sat = guiding_record_light_tree_attempt_cell(&kg, cidx, 32u | 0u);
-  TEST_EXPECT_TRUE((c0_sat & GUIDING_VIS_ATTEMPT_RECORDED_BIT) == 0u);
-  TEST_EXPECT_TRUE((c0_sat & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u);
+  TEST_EXPECT_TRUE(c0_sat == 0u);
   TEST_EXPECT_TRUE(guiding_record_light_tree_attempt_cell(&kg, cidx, 32u | 2u) == 0u);
 
   /* 4. EM M-step updates light_tree_vis_mask + GuidingVisRead even with 0 vMF splats. */
@@ -3367,6 +3367,15 @@ static void run_test_tier2_precision_and_coherence()
   const GuidingVisRead vq2 = guiding_get_light_tree_vis_nibbles(kg, h_vis2, vm2);
   TEST_EXPECT_NEAR(light_tree_eval_vis_nibbles(vq2, 1u << 0u), GUIDING_LIGHT_VIS_FLOOR, 1.0e-5f);
   TEST_EXPECT_NEAR(light_tree_eval_vis_nibbles(vq2, 1u << 1u), 1.0f, 1.0e-5f);
+  /* Wave aging halved saturated 0/15 -> 0/8 after EM; after 7 more misses re-saturate to 0/15
+   * while bit 0 is cleared in barrier-immutable light_tree_vis_mask, RESCUE_ZERO_PASS_BIT fires
+   * and transitions 0/15 -> 1/15 once when a passing ray arrives. */
+  TEST_EXPECT_TRUE((vstats[idx_vis2].cluster_bytes[0] & 0xFFu) == 0x08u);
+  for (int i = 0; i < 7; ++i) {
+    const uint32_t aflags = guiding_record_light_tree_attempt_cell(kg, idx_vis2, 32u);
+    TEST_EXPECT_TRUE((aflags & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u);
+  }
+  TEST_EXPECT_TRUE((vstats[idx_vis2].cluster_bytes[0] & 0xFFu) == 0x0Fu);
   const uint32_t rflags = guiding_record_light_tree_attempt_cell(kg, idx_vis2, 32u);
   TEST_EXPECT_TRUE((rflags & GUIDING_VIS_ATTEMPT_RECORDED_BIT) == 0u);
   TEST_EXPECT_TRUE((rflags & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u);
@@ -4685,6 +4694,289 @@ static void run_test_volume_chromatic_phase_draine_and_vspg_denoise()
   }
 }
 
+/* Task 8: Light-Tree visibility split-kernel determinism (H-05), wave aging,
+ * 1-light atomic bypass, full-albedo adaptive demodulation (M-03), and
+ * Chiang hair variance conversion in bsdf_hair_chiang_blur (M-05b). */
+static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
+{
+  KernelGlobalsCPU base_kg;
+  Profiler prof;
+  std::vector<GuidingCoarseCell> cread(64);
+  std::vector<GuidingCoarseStats> cwrite(64);
+  std::vector<GuidingReadCell> fread(64);
+  std::vector<GuidingWriteStats> fwrite(64);
+  std::vector<GuidingVisStats> vstats(64);
+  std::vector<GuidingVisRead> vread(64);
+  memset(cread.data(), 0, cread.size() * sizeof(GuidingCoarseCell));
+  memset(cwrite.data(), 0, cwrite.size() * sizeof(GuidingCoarseStats));
+  memset(fread.data(), 0, fread.size() * sizeof(GuidingReadCell));
+  memset(fwrite.data(), 0, fwrite.size() * sizeof(GuidingWriteStats));
+  memset(vstats.data(), 0, vstats.size() * sizeof(GuidingVisStats));
+  for (auto &vr : vread) {
+    vr.words[0] = vr.words[1] = vr.words[2] = vr.words[3] = 0xFFFFFFFFu;
+  }
+
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_vis_read.data = vread.data();
+  base_kg.guiding_vis_read.width = (int)vread.size();
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.num_lights = 4;
+  base_kg.data.integrator.num_distant_lights = 0;
+  base_kg.data.background.use_mis = 0;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-10.0f, -10.0f, -10.0f, 1.0f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = (int)cread.size();
+  base_kg.data.integrator.guiding_fine_capacity = (int)fread.size();
+
+  ThreadKernelGlobalsCPU kg_inst(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_inst;
+
+  /* 1. Split-kernel visibility determinism: 100 batched SHADE_SURFACE rays before SHADE_SHADOW
+   *    (3 of first 15 pass, 20 of rays 16..99 pass) must match interleaved CPU megakernel
+   *    identically (att == 15, pas == 3) — NOT pas == 4 from premature Wave-1 RESCUE bit. */
+  const uint32_t h_cpu = guiding_resolve_cell(
+      kg, make_float3(0.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
+  const uint32_t h_gpu = guiding_resolve_cell(
+      kg, make_float3(2.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
+  TEST_EXPECT_TRUE(h_cpu != GUIDING_CELL_INVALID && h_gpu != GUIDING_CELL_INVALID);
+  const uint32_t idx_cpu = GUIDING_HANDLE_GET_INDEX(h_cpu);
+  const uint32_t idx_gpu = GUIDING_HANDLE_GET_INDEX(h_gpu);
+
+  bool ray_passes[100];
+  for (int i = 0; i < 100; ++i) {
+    ray_passes[i] = (i == 2 || i == 7 || i == 13) || (i >= 16 && i < 36);
+  }
+
+  /* Interleaved CPU megakernel execution. */
+  for (int i = 0; i < 100; ++i) {
+    const uint32_t fl = guiding_record_light_tree_attempt_cell(kg, idx_cpu, 32u);
+    if (ray_passes[i]) {
+      if ((fl & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, idx_cpu, 32u, false);
+      }
+      else if ((fl & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, idx_cpu, 32u, true);
+      }
+    }
+  }
+
+  /* Batched GPU split-kernel execution (all SHADE_SURFACE before any SHADE_SHADOW, and
+   * reverse-order SHADE_SHADOW execution so rays 16..99 arrive before rays 0..14). */
+  uint32_t gpu_flags[100];
+  for (int i = 0; i < 100; ++i) {
+    gpu_flags[i] = guiding_record_light_tree_attempt_cell(kg, idx_gpu, 32u);
+  }
+  for (int i = 99; i >= 0; --i) {
+    if (ray_passes[i]) {
+      if ((gpu_flags[i] & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, idx_gpu, 32u, false);
+      }
+      else if ((gpu_flags[i] & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, idx_gpu, 32u, true);
+      }
+    }
+  }
+
+  const uint32_t cpu_byte = vstats[idx_cpu].cluster_bytes[0] & 0xFFu;
+  const uint32_t gpu_byte = vstats[idx_gpu].cluster_bytes[0] & 0xFFu;
+  const uint32_t cpu_att = cpu_byte & 0x0Fu;
+  const uint32_t cpu_pas = (cpu_byte >> 4u) & 0x0Fu;
+  const uint32_t gpu_att = gpu_byte & 0x0Fu;
+  const uint32_t gpu_pas = (gpu_byte >> 4u) & 0x0Fu;
+  TEST_EXPECT_TRUE(cpu_att == 15u && cpu_pas == 3u);
+  TEST_EXPECT_TRUE(gpu_att == 15u && gpu_pas == 3u);
+  TEST_EXPECT_TRUE(gpu_byte == cpu_byte);
+
+  /* 2. Wave aging: Wave 1 observes 0/15 false occlusion on cluster 0 (while cluster 1 is 15/15);
+   *    Waves 2..6 observe 8/8 passes on cluster 0 -> nibble must age and converge from q=0 to q>=12. */
+  const uint32_t h_age = guiding_resolve_cell(
+      kg, make_float3(4.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
+  TEST_EXPECT_TRUE(h_age != GUIDING_CELL_INVALID);
+  const uint32_t idx_age = GUIDING_HANDLE_GET_INDEX(h_age);
+
+  /* Wave 1: 0/15 on cluster 0, 15/15 on cluster 1. */
+  for (int i = 0; i < 15; ++i) {
+    (void)guiding_record_light_tree_attempt_cell(kg, idx_age, 32u | 0u);
+    const uint32_t f1 = guiding_record_light_tree_attempt_cell(kg, idx_age, 32u | 1u);
+    if ((f1 & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+      guiding_record_light_tree_pass_cell(kg, idx_age, 32u | 1u, false);
+    }
+  }
+  integrator_guiding_update_em(kg, (int)idx_age, 4);
+  const uint32_t mask_w1 = fread[idx_age].light_tree_vis_mask;
+  TEST_EXPECT_TRUE((mask_w1 & 1u) == 0u);
+  const GuidingVisRead vr_w1 = guiding_get_light_tree_vis_nibbles(kg, h_age, mask_w1);
+  TEST_EXPECT_TRUE((vr_w1.words[0] & 0xFu) == 0u);
+
+  /* Waves 2..6: 8/8 passes on both cluster 0 and cluster 1 each wave. */
+  for (int wave = 2; wave <= 6; ++wave) {
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t f0 = guiding_record_light_tree_attempt_cell(kg, idx_age, 32u | 0u);
+      if ((f0 & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, idx_age, 32u | 0u, false);
+      }
+      else if ((f0 & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, idx_age, 32u | 0u, true);
+      }
+      const uint32_t f1 = guiding_record_light_tree_attempt_cell(kg, idx_age, 32u | 1u);
+      if ((f1 & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+        guiding_record_light_tree_pass_cell(kg, idx_age, 32u | 1u, false);
+      }
+    }
+    integrator_guiding_update_em(kg, (int)idx_age, wave * 4);
+  }
+  const uint32_t mask_w6 = fread[idx_age].light_tree_vis_mask;
+  const GuidingVisRead vr_w6 = guiding_get_light_tree_vis_nibbles(kg, h_age, mask_w6);
+  const uint32_t q_w6 = vr_w6.words[0] & 0xFu;
+  TEST_EXPECT_TRUE(q_w6 >= 12u);
+
+  /* 3. 1-light atomic bypass: num_lights <= 1 && !background.use_mis must record 0 atomics
+   *    into vstats while still packing cell_idx into nee_cell_and_cluster for bounce-0 ADRRS. */
+  const uint32_t h_one = guiding_resolve_cell(
+      kg, make_float3(6.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
+  TEST_EXPECT_TRUE(h_one != GUIDING_CELL_INVALID);
+  const uint32_t idx_one = GUIDING_HANDLE_GET_INDEX(h_one);
+  kg_inst.data.integrator.num_lights = 1;
+  kg_inst.data.background.use_mis = 0;
+  IntegratorStateCPU st_one{};
+  st_one.guiding.current_cell_idx = h_one;
+  guiding_record_light_tree_attempt(kg, &st_one, &st_one.shadow, 1u);
+  TEST_EXPECT_TRUE(vstats[idx_one].cluster_bytes[0] == 0u);
+  TEST_EXPECT_TRUE((st_one.shadow.shadow_guiding.nee_cell_and_cluster &
+                    (GUIDING_VIS_ATTEMPT_RECORDED_BIT | GUIDING_VIS_RESCUE_ZERO_PASS_BIT)) == 0u);
+  TEST_EXPECT_TRUE((st_one.shadow.shadow_guiding.nee_cell_and_cluster &
+                    GUIDING_VIS_CELL_INDEX_MASK) == idx_one);
+  kg_inst.data.integrator.num_lights = 4;
+
+  /* 3b. Deferred non-constant light shader attempt: record_attempt_now=false must leave vstats
+   *     untouched (if gobo/IES emits 0, shadow ray terminates with 0 false misses), and
+   *     guiding_record_light_tree_attempt_deferred records exactly 1 attempt idempotently. */
+  const uint32_t h_def = guiding_resolve_cell(
+      kg, make_float3(8.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
+  TEST_EXPECT_TRUE(h_def != GUIDING_CELL_INVALID);
+  const uint32_t idx_def = GUIDING_HANDLE_GET_INDEX(h_def);
+  IntegratorStateCPU st_def{};
+  st_def.guiding.current_cell_idx = h_def;
+  guiding_record_light_tree_attempt(kg, &st_def, &st_def.shadow, 32u, false);
+  TEST_EXPECT_TRUE((vstats[idx_def].cluster_bytes[0] & 0xFFu) == 0u);
+  guiding_record_light_tree_attempt_deferred(kg, &st_def.shadow);
+  TEST_EXPECT_TRUE((vstats[idx_def].cluster_bytes[0] & 0xFFu) == 1u);
+  TEST_EXPECT_TRUE((st_def.shadow.shadow_guiding.nee_cell_and_cluster &
+                    GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u);
+  /* Calling deferred again must be a no-op (no double-counting). */
+  guiding_record_light_tree_attempt_deferred(kg, &st_def.shadow);
+  TEST_EXPECT_TRUE((vstats[idx_def].cluster_bytes[0] & 0xFFu) == 1u);
+
+  /* 3c. Review Focus #5: 2,000 batched GPU SHADE_SURFACE rays hitting an unseen cluster before
+   *     SHADE_SHADOW runs must yield identical vstats byte and post-EM nibble as CPU megakernel. */
+  const uint32_t h_2k_cpu = guiding_resolve_cell(
+      kg, make_float3(-2.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
+  const uint32_t h_2k_gpu = guiding_resolve_cell(
+      kg, make_float3(-4.5f, 0.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
+  TEST_EXPECT_TRUE(h_2k_cpu != GUIDING_CELL_INVALID && h_2k_gpu != GUIDING_CELL_INVALID);
+  const uint32_t idx_2k_cpu = GUIDING_HANDLE_GET_INDEX(h_2k_cpu);
+  const uint32_t idx_2k_gpu = GUIDING_HANDLE_GET_INDEX(h_2k_gpu);
+  /* Pin cluster 1 at 15/15 on both cells so cluster 0 nibble is non-trivial. */
+  vstats[idx_2k_cpu].cluster_bytes[0] = (0xFFu << 8u);
+  vstats[idx_2k_gpu].cluster_bytes[0] = (0xFFu << 8u);
+  std::vector<uint32_t> flags_2k(2000u, 0u);
+  for (int i = 0; i < 2000; ++i) {
+    const bool pass = ((i % 5) == 0);
+    const uint32_t fl_c = guiding_record_light_tree_attempt_cell(kg, idx_2k_cpu, 32u);
+    if (pass && (fl_c & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+      guiding_record_light_tree_pass_cell(kg, idx_2k_cpu, 32u, false);
+    }
+    else if (pass && (fl_c & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u) {
+      guiding_record_light_tree_pass_cell(kg, idx_2k_cpu, 32u, true);
+    }
+    flags_2k[i] = guiding_record_light_tree_attempt_cell(kg, idx_2k_gpu, 32u);
+  }
+  for (int i = 1999; i >= 0; --i) {
+    const bool pass = ((i % 5) == 0);
+    if (pass && (flags_2k[i] & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+      guiding_record_light_tree_pass_cell(kg, idx_2k_gpu, 32u, false);
+    }
+    else if (pass && (flags_2k[i] & GUIDING_VIS_RESCUE_ZERO_PASS_BIT) != 0u) {
+      guiding_record_light_tree_pass_cell(kg, idx_2k_gpu, 32u, true);
+    }
+  }
+  TEST_EXPECT_TRUE((vstats[idx_2k_gpu].cluster_bytes[0] & 0xFFu) ==
+                   (vstats[idx_2k_cpu].cluster_bytes[0] & 0xFFu));
+  integrator_guiding_update_em(kg, (int)idx_2k_cpu, 4);
+  integrator_guiding_update_em(kg, (int)idx_2k_gpu, 4);
+  const GuidingVisRead vr_2k_cpu = guiding_get_light_tree_vis_nibbles(
+      kg, h_2k_cpu, fread[idx_2k_cpu].light_tree_vis_mask);
+  const GuidingVisRead vr_2k_gpu = guiding_get_light_tree_vis_nibbles(
+      kg, h_2k_gpu, fread[idx_2k_gpu].light_tree_vis_mask);
+  TEST_EXPECT_TRUE((vr_2k_gpu.words[0] & 0xFu) == (vr_2k_cpu.words[0] & 0xFu));
+
+  /* 3d. Rightmost local subtree cap when has_distant == true: code 31 -> bit 30 (0x40000000u). */
+  TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(31u, true) == 0x40000000u);
+
+  /* 4. Chiang hair blur: linear roughness=0.25 must map to Chiang squared variance (~0.054),
+   *    not raw linear 0.25. */
+  ChiangHairBSDF hair{};
+  hair.type = CLOSURE_BSDF_HAIR_CHIANG_ID;
+  hair.v = 0.001f;
+  hair.s = 0.001f;
+  hair.m0_roughness = 0.001f;
+  bsdf_hair_chiang_blur((ShaderClosure *)&hair, 0.25f);
+  const float r_test = 0.25f;
+  const float expected_v = sqr(0.726f * r_test + 0.812f * sqr(r_test) + 3.700f * pow20(r_test));
+  const float expected_s =
+      (0.265f * r_test + 1.194f * sqr(r_test) + 5.372f * pow22(r_test)) * M_SQRT_PI_8_F;
+  TEST_EXPECT_NEAR(hair.v, expected_v, 1.0e-4f);
+  TEST_EXPECT_NEAR(hair.m0_roughness, expected_v, 1.0e-4f);
+  TEST_EXPECT_NEAR(hair.s, expected_s, 1.0e-4f);
+
+  /* 5. Full-albedo adaptive demodulation (M-03): on a dark matte surface (albedo = 0.04) with
+   *    noisy illumination (I = 0.012, A = 0.008), 1/albedo_scale = 25.0 produces demod_error > 0.35
+   *    whereas 1/sqrt(albedo_scale) = 5.0 produced demod_error ~ 0.16 (premature convergence at
+   *    threshold = 0.25). */
+  {
+    KernelGlobalsCPU adapt_base;
+    adapt_base.data.integrator.use_perceptual_adaptive_sampling = 1;
+    adapt_base.data.film.exposure = 1.0f;
+    adapt_base.data.film.pass_stride = 16;
+    adapt_base.data.film.pass_combined = 0;
+    adapt_base.data.film.pass_adaptive_aux_buffer = 4;
+    adapt_base.data.film.pass_sample_count = 8;
+    adapt_base.data.film.pass_denoising_albedo = 9;
+    adapt_base.data.film.xyz_to_r = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    adapt_base.data.film.xyz_to_g = make_float4(0.0f, 1.0f, 0.0f, 0.0f);
+    adapt_base.data.film.xyz_to_b = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+    adapt_base.data.film.rgb_to_y = make_float4(0.2126f, 0.7152f, 0.0722f, 0.0f);
+    ThreadKernelGlobalsCPU adapt_kg(adapt_base, nullptr, prof, 0);
+
+    float render_buf[16] = {};
+    const uint32_t spp = 16u;
+    /* Combined = 0.012 * spp, Aux = 0.008 * spp, Denoising Albedo = 0.04 * spp. */
+    render_buf[0] = render_buf[1] = render_buf[2] = 0.012f * (float)spp;
+    render_buf[3] = 1.0f * (float)spp;
+    render_buf[4] = render_buf[5] = render_buf[6] = 0.008f * (float)spp;
+    render_buf[7] = 0.0f;
+    render_buf[8] = __uint_as_float(spp);
+    render_buf[9] = render_buf[10] = render_buf[11] = 0.04f * (float)spp;
+
+    const bool converged = film_adaptive_sampling_convergence_check(
+        &adapt_kg, render_buf, 0, 0, 0.25f, 1, 0, 1);
+    TEST_EXPECT_TRUE(!converged);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -4780,6 +5072,11 @@ TEST(IntegratorGuidingStandalone, VolumeChromaticPhaseDraineAndVSPGDenoise)
 {
   run_test_volume_chromatic_phase_draine_and_vspg_denoise();
 }
+
+TEST(IntegratorGuidingStandalone, VisSplitKernelDeterminismAgingAndHairReg)
+{
+  run_test_vis_split_kernel_determinism_aging_and_hair_reg();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -4806,6 +5103,7 @@ int main()
   ccl::run_test_irradiance_units_continuation_and_split_clamp();
   ccl::run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly();
   ccl::run_test_volume_chromatic_phase_draine_and_vspg_denoise();
+  ccl::run_test_vis_split_kernel_determinism_aging_and_hair_reg();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

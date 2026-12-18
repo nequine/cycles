@@ -1244,6 +1244,7 @@ ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
 
   if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
       bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+      bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
       bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
   {
     const float mu = (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) ?
