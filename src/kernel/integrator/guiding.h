@@ -694,7 +694,7 @@ ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
     const float sw = sc->sample_weight;
     sum_all += sw;
     if (CLOSURE_IS_BSSRDF(sc->type) || CLOSURE_IS_BSDF_TRANSPARENT(sc->type) ||
-        CLOSURE_IS_RAY_PORTAL(sc->type))
+        CLOSURE_IS_RAY_PORTAL(sc->type) || sc->type == CLOSURE_BSDF_HAIR_HUANG_ID)
     {
       continue;
     }
@@ -744,10 +744,12 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
                                                  const float kappa_b,
                                                  const float non_sing_prob,
                                                  const float guidable_prob,
+                                                 const float unguided_throughput,
                                                  ccl_private GuidingSurfaceDist *dist)
 {
   dist->valid = false;
   dist->alpha = 0.0f;
+  dist->prod_norm_Z = 0.0f;
   dist->non_sing_prob = non_sing_prob;
 
 #if defined(__KERNEL_GUIDING__)
@@ -756,6 +758,17 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   {
     return false;
   }
+  /* Cumulative multi-bounce guiding weight guard: 1 / unguided_throughput tracks the exact
+   * product of (p_bsdf / q_mix) across prior bounces on this path prefix. Smoothly taper alpha
+   * to zero once cumulative boost reaches ~3.3x (unclamped) or ~1.67x (indirect clamped), and
+   * bound alpha <= 1 - (ung_lo / unguided_throughput) so unguided_throughput * (1 - alpha) >= ung_lo. */
+  const bool has_clamp = (kernel_data.integrator.sample_clamp_indirect < 1.0e8f);
+  const float ung_lo = has_clamp ? 0.60f : 0.30f;
+  const float ung_hi = has_clamp ? 0.90f : 0.70f;
+  if (unguided_throughput <= ung_lo) {
+    return false;
+  }
+
   const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(cell_handle);
   if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
     return false;
@@ -771,9 +784,13 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
     return false;
   }
 
-  /* Scale alpha by fraction of non-singular closures that are guidable (rough >= threshold). */
+  /* Scale alpha by fraction of non-singular closures that are guidable (rough >= threshold),
+   * and apply the smooth post-bounce weight guard. */
   const float guidable_frac = clamp(guidable_prob / non_sing_prob, 0.0f, 1.0f);
-  const float alpha = clamp(cell_alpha * guidable_frac, 0.0f, GUIDING_ALPHA_MAX);
+  const float ung_taper = smoothstep(ung_lo, ung_hi, unguided_throughput);
+  const float alpha_cap = fmaxf(0.0f, 1.0f - (ung_lo / unguided_throughput) - 1.0e-6f);
+  const float alpha = clamp(
+      cell_alpha * guidable_frac * ung_taper, 0.0f, fminf(GUIDING_ALPHA_MAX, alpha_cap));
   if (alpha <= 1.0e-4f) {
     return false;
   }
@@ -844,6 +861,7 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   (void)mu_b;
   (void)kappa_b;
   (void)guidable_prob;
+  (void)unguided_throughput;
   return false;
 #endif
 }

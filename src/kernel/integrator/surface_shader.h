@@ -35,6 +35,7 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
 {
   guiding_dist->valid = false;
   guiding_dist->alpha = 0.0f;
+  guiding_dist->prod_norm_Z = 0.0f;
   guiding_dist->non_sing_prob = 0.0f;
 
   /* Have any BSDF to guide? */
@@ -69,9 +70,18 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
   float guidable_prob;
   guiding_surface_bsdf_lobe(kg, sd, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
 
+  const float unguided_throughput = INTEGRATOR_STATE(state, path, unguided_throughput);
   const float3 cell_center = guiding_cell_center_from_handle(kg, sd->P, handle, flags);
-  guiding_surface_dist_init(
-      kg, handle, sd->P, cell_center, mu_b, kappa_b, non_sing_prob, guidable_prob, guiding_dist);
+  guiding_surface_dist_init(kg,
+                            handle,
+                            sd->P,
+                            cell_center,
+                            mu_b,
+                            kappa_b,
+                            non_sing_prob,
+                            guidable_prob,
+                            unguided_throughput,
+                            guiding_dist);
 }
 #endif
 
@@ -545,10 +555,13 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
                                GUIDING_RUNTIME_SURFACE) != 0 &&
                               guiding_dist != nullptr && guiding_dist->valid &&
                               !CLOSURE_IS_BSDF_TRANSPARENT(sc->type) &&
+                              (sc->type != CLOSURE_BSDF_HAIR_HUANG_ID) &&
                               (bsdf_get_specular_roughness_squared(sc) > 1.0e-8f);
 
   const float alpha = active_guiding ? guiding_dist->alpha : 0.0f;
   const float non_sing_prob = active_guiding ? guiding_dist->non_sing_prob : 0.0f;
+  const float inv_Z = active_guiding ? (1.0f / fmaxf(guiding_dist->prod_norm_Z, 1.0e-6f)) : 0.0f;
+  const bool has_valid_prod_Z = active_guiding && (guiding_dist->prod_norm_Z > 1.0e-12f);
   const float rand_g_sel = active_guiding ? rand_bsdf_guiding : 1.0f;
   const bool use_ris = active_guiding &&
                        (kernel_data.integrator.guiding_directional_sampling_type ==
@@ -590,8 +603,11 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
       }
       const float avg_f = average(bsdf_eval->sum);
       if (avg_f > 0.0f && q_mix > 1.0e-12f) {
-        const float rad_pdf = guiding_surface_dist_rad_pdf_from_prod(guiding_dist, *wo, prod_pdf);
-        const float p_hat = avg_f * ((1.0f - alpha) * M_1_2PI_F + alpha * fmaxf(rad_pdf, 0.0f));
+        const float rad_pdf = has_valid_prod_Z ?
+                                  guiding_surface_dist_rad_pdf_from_prod(
+                                      guiding_dist, *wo, prod_pdf) :
+                                  0.0f;
+        const float p_hat = avg_f * ((1.0f - alpha) + alpha * (fmaxf(rad_pdf, 0.0f) * inv_Z));
         const float w0 = (1.0f - alpha) * (p_hat / q_mix);
         if (isfinite_safe(w0) && w0 > 0.0f) {
           ris_sum_w = w0;
@@ -646,13 +662,15 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
 
       const float avg_f = average(c1_eval.sum);
       if (c1_bsdf_pdf > 0.0f && avg_f > 0.0f && q_mix > 1.0e-12f) {
-        const float rad_pdf = guiding_surface_dist_rad_pdf_from_prod(
-            guiding_dist, c1_wo, c1_guide_raw);
-        const float p_hat = avg_f * ((1.0f - alpha) * M_1_2PI_F + alpha * fmaxf(rad_pdf, 0.0f));
+        const float rad_pdf = has_valid_prod_Z ?
+                                  guiding_surface_dist_rad_pdf_from_prod(
+                                      guiding_dist, c1_wo, c1_guide_raw) :
+                                  0.0f;
+        const float p_hat = avg_f * ((1.0f - alpha) + alpha * (fmaxf(rad_pdf, 0.0f) * inv_Z));
         const float w1 = alpha * (p_hat / q_mix);
         if (isfinite_safe(w1) && w1 > 0.0f) {
           ris_sum_w += w1;
-          if (rand_g_sel * ris_sum_w < w1) {
+          if (ris_sum_w == w1 || rand_g_sel * ris_sum_w < w1) {
             *wo = c1_wo;
             *bsdf_eval = c1_eval;
             *unguided_bsdf_pdf = c1_bsdf_pdf;

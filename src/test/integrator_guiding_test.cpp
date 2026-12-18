@@ -41,6 +41,8 @@
 #include "kernel/closure/volume.h"
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/adrrs.h"
+#include "kernel/integrator/path_state.h"
+#include "kernel/integrator/surface_shader.h"
 #include "kernel/light/tree.h"
 
 CCL_NAMESPACE_BEGIN
@@ -238,7 +240,7 @@ static void run_test_parallax_cas_and_thin_wall_isolation()
   const float3 query_P = c_pos + make_float3(0.4f, -0.3f, 0.1f);
   GuidingSurfaceDist dist{};
   TEST_EXPECT_TRUE(guiding_surface_dist_init(
-      &kg, h_pos, query_P, c_pos, make_float3(0.0f, 0.0f, 1.0f), 2.1885f, 1.0f, 1.0f, &dist));
+      &kg, h_pos, query_P, c_pos, make_float3(0.0f, 0.0f, 1.0f), 2.1885f, 1.0f, 1.0f, 1.0f, &dist));
   const double prod_int = integrate_sphere_gl2(
       [&](const float3 wo) { return guiding_surface_dist_pdf(&dist, wo); }, 240, 480);
   TEST_EXPECT_NEAR(prod_int, 1.0, 4.0e-4);
@@ -675,6 +677,10 @@ static void run_test_adversarial_defensive_ris_unbiasedness()
     const int N_samples = 120000;
     double sum = 0.0;
     double sum_sq = 0.0;
+    const float mu_b_kappa = 2.1885f;
+    const float Z_prod = guiding_vmf_product_integral(
+        256.0f, mu_b_kappa, len(bad_guide_dir * 256.0f + N * mu_b_kappa));
+    const float inv_Z = 1.0f / fmaxf(Z_prod, 1.0e-6f);
 
     for (int s = 0; s < N_samples; ++s) {
       /* Enter non-singular branch with probability non_sing_prob. */
@@ -688,21 +694,24 @@ static void run_test_adversarial_defensive_ris_unbiasedness()
       const float phi = M_2PI_F * r2;
       const float3 w0 = make_float3(r * std::cos(phi), r * std::sin(phi), std::sqrt(1.0f - r1));
       const float p_bsdf0 = non_sing_prob * (w0.z * M_1_PI_F);
-      const float p_g0 = guiding_vmf_pdf(bad_guide_dir, 256.0f, w0) * non_sing_prob;
-      const float q0 = (1.0f - alpha) * p_bsdf0 + alpha * p_g0;
+      const float rad0 = guiding_vmf_pdf(bad_guide_dir, 256.0f, w0);
+      const float prod0 = rad0 * guiding_vmf_pdf(N, mu_b_kappa, w0) * inv_Z;
+      const float q0 = (1.0f - alpha) * p_bsdf0 + alpha * non_sing_prob * prod0;
       const float f0_bsdf = w0.z * M_1_PI_F;
-      const float phat0 = f0_bsdf * ((1.0f - alpha) * M_1_2PI_F +
-                                     alpha * guiding_vmf_pdf(bad_guide_dir, 256.0f, w0));
+      const float phat0 = f0_bsdf * ((1.0f - alpha) + alpha * (rad0 * inv_Z));
       const float rw0 = (q0 > 1.0e-12f && p_bsdf0 > 0.0f) ? ((1.0f - alpha) * phat0 / q0) : 0.0f;
 
-      /* Candidate 1: adversarial high-kappa guiding lobe (points away from peak!). */
-      const float3 w1 = guiding_vmf_sample(bad_guide_dir, 256.0f, make_float2(u01(rng), u01(rng)));
+      /* Candidate 1: product vMF lobe aligned with bad_guide_dir x N. */
+      const float3 vp = bad_guide_dir * 256.0f + N * mu_b_kappa;
+      const float kp = len(vp);
+      const float3 mup = vp / kp;
+      const float3 w1 = guiding_vmf_sample(mup, kp, make_float2(u01(rng), u01(rng)));
       const float p_bsdf1 = (w1.z > 0.0f) ? (non_sing_prob * (w1.z * M_1_PI_F)) : 0.0f;
-      const float p_g1 = guiding_vmf_pdf(bad_guide_dir, 256.0f, w1) * non_sing_prob;
-      const float q1 = (1.0f - alpha) * p_bsdf1 + alpha * p_g1;
+      const float rad1 = guiding_vmf_pdf(bad_guide_dir, 256.0f, w1);
+      const float prod1 = guiding_vmf_pdf(mup, kp, w1);
+      const float q1 = (1.0f - alpha) * p_bsdf1 + alpha * non_sing_prob * prod1;
       const float f1_bsdf = fmaxf(w1.z, 0.0f) * M_1_PI_F;
-      const float phat1 = f1_bsdf * ((1.0f - alpha) * M_1_2PI_F +
-                                     alpha * guiding_vmf_pdf(bad_guide_dir, 256.0f, w1));
+      const float phat1 = f1_bsdf * ((1.0f - alpha) + alpha * (rad1 * inv_Z));
       const float rw1 = (p_bsdf1 > 0.0f && q1 > 1.0e-12f) ? (alpha * phat1 / q1) : 0.0f;
 
       const float sw = rw0 + rw1;
@@ -722,6 +731,420 @@ static void run_test_adversarial_defensive_ris_unbiasedness()
     const double var = std::max(0.0, sum_sq / N_samples - mean * mean);
     const double se = std::sqrt(var / N_samples);
     TEST_EXPECT_TRUE(std::fabs(mean - exact_val) < 3.5 * se + 1.0e-4);
+  }
+}
+
+static void run_test_surface_ris_glossy_variance_and_weight_guard()
+{
+  /* Verify:
+   *  1. Dimensionally normalized surface RIS (C-01) preserves BSDF defensive selection rate in
+   *     [0.15, 0.25] and keeps variance <= 1.35 * var_one_sample_mis on both diffuse and glossy
+   *     surfaces when Z_prod > 4.0 and a bright unlearned peak sits off-lobe (rad_pdf ~ 0).
+   *  2. Multi-bounce surface unguided_throughput guard (H-01) shuts off guiding at <= 0.30
+   *     (unclamped) / <= 0.60 (clamped) and bounds alpha so unguided_throughput*(1-alpha)>=0.30.
+   *  3. Huang hair closure (M-01) is excluded from surface guiding (non_sing_prob == 0,
+   *     guidable_prob == 0). */
+  constexpr uint32_t kCoarseCap = 64u;
+  constexpr uint32_t kFineCap = 256u;
+  std::vector<GuidingCoarseCell> cread(kCoarseCap);
+  std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+  std::vector<GuidingReadCell> fread(kFineCap);
+  std::vector<GuidingWriteStats> fwrite(kFineCap);
+  std::vector<GuidingVisStats> vstats(kFineCap);
+  std::vector<float> lut(32 * 32 * 32, 1.0f);
+  std::vector<KernelObject> objects(1);
+  memset(objects.data(), 0, sizeof(KernelObject));
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.lookup_table.data = lut.data();
+  base_kg.lookup_table.width = (int)lut.size();
+  base_kg.objects.data = objects.data();
+  base_kg.objects.width = (int)objects.size();
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 10.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+  base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+  base_kg.data.integrator.guiding_roughness_threshold = 0.0025f;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.data.integrator.sampling_pattern = SAMPLING_PATTERN_SOBOL_BURLEY;
+  base_kg.data.integrator.sobol_index_mask = 0xFFFFFFFFu;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 P = make_float3(0.25f, 0.25f, 0.25f);
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+  float3 cell_center = zero_float3();
+  const uint32_t handle = guiding_resolve_cell(kg, P, N, false, true, &cell_center);
+  TEST_EXPECT_TRUE(handle != GUIDING_CELL_INVALID);
+  const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
+  fread[fine_idx].flags = GUIDING_CELL_FLAG_TRAINED;
+  fread[fine_idx].sample_count = 64.0f;
+  fread[fine_idx].guiding_alpha = 0.85f;
+  for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+    fread[fine_idx].lobes[k].mu_oct = guiding_oct_encode(N);
+    fread[fine_idx].lobes[k].kappa = 128.0f;
+    fread[fine_idx].lobes[k].weight = (k == 0) ? 0.99f : 0.002f;
+    fread[fine_idx].lobes[k].inv_mean_dist = 0.0f;
+  }
+
+  /* 1. Test RIS vs One-Sample MIS via surface_shader_bsdf_unified_sample_closure on both
+   *    diffuse (kappa_b = 2.1885) and glossy (kappa_b = 64.0, Z_prod > 4.0) at alpha = 0.80. */
+  struct SurfaceCase {
+    bool glossy;
+    float kappa_b;
+    float3 off_peak;
+  };
+  const SurfaceCase cases[2] = {
+      {false, 2.1885f, normalize(make_float3(0.75f, 0.0f, 0.6614378f))},
+      {true, 64.0f, normalize(make_float3(0.42f, 0.0f, 0.9075241f))},
+  };
+
+  for (const SurfaceCase &sc_case : cases) {
+    GuidingSurfaceDist dist{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, sc_case.kappa_b, 1.0f, 1.0f, 1.0f, &dist));
+    if (sc_case.glossy) {
+      TEST_EXPECT_TRUE(dist.prod_norm_Z > 4.0f);
+    }
+    /* Pin alpha = 0.80 to directly exercise high-alpha defensive selection balance. */
+    dist.alpha = 0.80f;
+
+    ShaderData sd{};
+    sd.P = cell_center;
+    sd.N = N;
+    sd.Ng = N;
+    sd.wi = N;
+    sd.num_closure = 0;
+    sd.num_closure_left = MAX_CLOSURE;
+    if (!sc_case.glossy) {
+      bsdf_diffuse_setup(&sd, N, one_spectrum());
+    }
+    else {
+      ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+          &sd, sizeof(MicrofacetBsdf), one_spectrum());
+      TEST_EXPECT_TRUE(bsdf != nullptr);
+      bsdf->N = N;
+      bsdf->T = zero_float3();
+      bsdf->alpha_x = 0.0883883f;
+      bsdf->alpha_y = 0.0883883f;
+      bsdf->ior = 1.5f;
+      sd.runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+    }
+    const ccl_private ShaderClosure *sc = &sd.closure[0];
+
+    auto off_lobe_radiance = [&](const float3 wo) -> float {
+      return 0.2f + 120.0f * guiding_vmf_pdf(sc_case.off_peak, 64.0f, wo);
+    };
+    /* Verify off-lobe peak indeed has negligible learned radiance PDF. */
+    TEST_EXPECT_TRUE(guiding_surface_dist_rad_pdf(kg, &dist, sc_case.off_peak) < 5.0e-4f);
+
+    /* Ground truth integral via high-order GL2 quadrature. */
+    const double exact_val = integrate_sphere_gl2(
+        [&](const float3 wo) -> float {
+          if (dot(N, wo) <= 0.0f) {
+            return 0.0f;
+          }
+          float eval_pdf = 0.0f;
+          const Spectrum f = bsdf_eval(kg, &sd, sc, wo, &eval_pdf);
+          return average(f) * off_lobe_radiance(wo);
+        },
+        180,
+        360);
+
+    constexpr int kNSamples = 60000;
+    double var_ris = 0.0;
+    double var_mis = 0.0;
+    double bsdf_sel_rate = 0.0;
+    double off_lobe_bsdf_sel_rate = 0.0;
+
+    for (int mode = 0; mode < 2; ++mode) {
+      kg_val.data.integrator.guiding_directional_sampling_type =
+          (mode == 0) ? GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS :
+                        GUIDING_DIRECTIONAL_SAMPLING_TYPE_PRODUCT_MIS;
+      std::mt19937 rng(mode == 0 ? 7777u : 8888u);
+      std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+      double sum = 0.0;
+      double sum_sq = 0.0;
+      int bsdf_picks = 0;
+      int off_lobe_c0_count = 0;
+      int off_lobe_bsdf_picks = 0;
+
+      for (int s = 0; s < kNSamples; ++s) {
+        const float3 rand_bsdf = make_float3(u01(rng), u01(rng), u01(rng));
+        const float rand_g_sel = u01(rng);
+        RNGState rng_state{(uint32_t)s + 1u, (uint32_t)(mode * 100000 + s), PRNG_BOUNCE_NUM};
+
+        BsdfEval eval{};
+        float3 wo = zero_float3();
+        float bsdf_pdf = 0.0f;
+        float mis_pdf = 0.0f;
+        float unguided_pdf = 0.0f;
+        float2 rough = zero_float2();
+        float eta = 1.0f;
+        float avg_r2 = 0.0f;
+
+        const int label = surface_shader_bsdf_unified_sample_closure(kg,
+                                                                     &sd,
+                                                                     sc,
+                                                                     rand_bsdf,
+                                                                     rand_g_sel,
+                                                                     &dist,
+                                                                     &eval,
+                                                                     &wo,
+                                                                     &bsdf_pdf,
+                                                                     &mis_pdf,
+                                                                     &unguided_pdf,
+                                                                     &rough,
+                                                                     &eta,
+                                                                     &rng_state,
+                                                                     avg_r2);
+        if (label != LABEL_NONE && bsdf_pdf > 0.0f) {
+          TEST_EXPECT_TRUE(isfinite_safe(bsdf_pdf) && isfinite_safe(mis_pdf));
+          const float3 rand_g = path_state_rng_3D(kg, &rng_state, PRNG_SURFACE_RIS_GUIDING_0);
+          float3 c1_wo = zero_float3();
+          guiding_surface_dist_sample(&dist, rand_g, &c1_wo);
+          const bool picked_bsdf = (len_squared(wo - c1_wo) > 1.0e-8f);
+          if (picked_bsdf) {
+            bsdf_picks++;
+          }
+          /* Track conditional defensive BSDF selection rate when candidate 0 is off-lobe. */
+          BsdfEval c0_probe_eval{};
+          float3 c0_wo_probe = zero_float3();
+          float c0_pdf_probe = 0.0f, c0_eta_probe = 1.0f, c0_r2_probe = 0.0f;
+          float2 c0_rough_probe = zero_float2();
+          if (surface_shader_bsdf_sample_closure(kg,
+                                                 &sd,
+                                                 sc,
+                                                 rand_bsdf,
+                                                 &c0_probe_eval,
+                                                 &c0_wo_probe,
+                                                 &c0_pdf_probe,
+                                                 &c0_rough_probe,
+                                                 &c0_eta_probe,
+                                                 c0_r2_probe) != LABEL_NONE &&
+              c0_pdf_probe > 0.0f && guiding_surface_dist_rad_pdf(kg, &dist, c0_wo_probe) < 0.05f)
+          {
+            off_lobe_c0_count++;
+            if (picked_bsdf) {
+              off_lobe_bsdf_picks++;
+            }
+          }
+          const double est = (double)(average(eval.sum) * off_lobe_radiance(wo)) / (double)bsdf_pdf;
+          sum += est;
+          sum_sq += est * est;
+        }
+      }
+
+      const double mean = sum / kNSamples;
+      const double var = std::max(0.0, sum_sq / kNSamples - mean * mean);
+      const double se = std::sqrt(var / kNSamples);
+      TEST_EXPECT_TRUE(std::fabs(mean - exact_val) < 3.5 * se + 1.0e-3);
+      if (mode == 0) {
+        var_ris = var;
+        bsdf_sel_rate = (double)bsdf_picks / (double)kNSamples;
+        off_lobe_bsdf_sel_rate = (off_lobe_c0_count > 0) ?
+                                     ((double)off_lobe_bsdf_picks / (double)off_lobe_c0_count) :
+                                     0.0;
+      }
+      else {
+        var_mis = var;
+      }
+    }
+
+    if (!(bsdf_sel_rate >= 0.15 && bsdf_sel_rate <= 0.25)) {
+      fprintf(stderr,
+              "DIAG glossy=%d bsdf_sel_rate=%.6f off_lobe_bsdf_sel_rate=%.6f (expected [0.15, 0.25])\n",
+              (int)sc_case.glossy,
+              bsdf_sel_rate,
+              off_lobe_bsdf_sel_rate);
+    }
+    TEST_EXPECT_TRUE(bsdf_sel_rate >= 0.15 && bsdf_sel_rate <= 0.25);
+    if (!(off_lobe_bsdf_sel_rate >= 0.15 && off_lobe_bsdf_sel_rate <= 0.25)) {
+      fprintf(stderr,
+              "DIAG glossy=%d off_lobe_bsdf_sel_rate=%.6f (expected [0.15, 0.25])\n",
+              (int)sc_case.glossy,
+              off_lobe_bsdf_sel_rate);
+    }
+    TEST_EXPECT_TRUE(off_lobe_bsdf_sel_rate >= 0.15 && off_lobe_bsdf_sel_rate <= 0.25);
+    if (!(var_ris <= 1.35 * var_mis)) {
+      fprintf(stderr,
+              "DIAG glossy=%d var_ris=%.6g var_mis=%.6g ratio=%.3fx (expected <= 1.35x)\n",
+              (int)sc_case.glossy,
+              var_ris,
+              var_mis,
+              var_ris / std::max(var_mis, 1.0e-12));
+    }
+    TEST_EXPECT_TRUE(var_ris <= 1.35 * var_mis);
+  }
+
+  /* 2. Surface multi-bounce unguided_throughput weight guard (H-01). */
+  {
+    GuidingSurfaceDist d_guard{};
+    /* Unclamped (sample_clamp_indirect = FLT_MAX): floor = 0.30f. */
+    TEST_EXPECT_TRUE(!guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 0.20f, &d_guard));
+    TEST_EXPECT_TRUE(!d_guard.valid);
+    TEST_EXPECT_TRUE(!guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 0.30f, &d_guard));
+
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 0.45f, &d_guard));
+    TEST_EXPECT_TRUE(0.45f * (1.0f - d_guard.alpha) >= 0.30f - 1.0e-6f);
+
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 0.70f, &d_guard));
+    TEST_EXPECT_TRUE(0.70f * (1.0f - d_guard.alpha) >= 0.30f - 1.0e-6f);
+
+    /* Clamped (sample_clamp_indirect = 30.0f < 1e8f): floor = 0.60f. */
+    kg_val.data.integrator.sample_clamp_indirect = 30.0f;
+    TEST_EXPECT_TRUE(!guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 0.20f, &d_guard));
+    TEST_EXPECT_TRUE(!guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 0.55f, &d_guard));
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 0.75f, &d_guard));
+    TEST_EXPECT_TRUE(0.75f * (1.0f - d_guard.alpha) >= 0.60f - 1.0e-6f);
+    kg_val.data.integrator.sample_clamp_indirect = FLT_MAX;
+  }
+
+  /* 3. Huang hair closure exclusion (M-01). */
+  {
+    ShaderData sd_hair{};
+    sd_hair.P = cell_center;
+    sd_hair.N = N;
+    sd_hair.Ng = N;
+    sd_hair.wi = normalize(make_float3(0.0f, 0.2f, 0.98f));
+    sd_hair.dPdu = make_float3(1.0f, 0.0f, 0.0f);
+    sd_hair.num_closure = 0;
+    sd_hair.num_closure_left = MAX_CLOSURE;
+
+    ccl_private HuangHairBSDF *hbsdf = (ccl_private HuangHairBSDF *)bsdf_alloc(
+        &sd_hair, sizeof(HuangHairBSDF), one_spectrum());
+    TEST_EXPECT_TRUE(hbsdf != nullptr);
+    ccl_private HuangHairExtra *hextra = (ccl_private HuangHairExtra *)closure_alloc_extra(
+        &sd_hair, sizeof(HuangHairExtra));
+    TEST_EXPECT_TRUE(hextra != nullptr);
+    hbsdf->extra = hextra;
+    hbsdf->extra->R = 1.0f;
+    hbsdf->extra->TT = 1.0f;
+    hbsdf->extra->TRT = 1.0f;
+    hbsdf->extra->pixel_coverage = 1.0f;
+    hbsdf->roughness = 0.25f;
+    hbsdf->aspect_ratio = 1.0f;
+    hbsdf->tilt = 0.0f;
+    hbsdf->eta = 1.55f;
+    hbsdf->sigma = make_spectrum(0.3f);
+    sd_hair.runtime_flag |= bsdf_hair_huang_setup(&sd_hair, hbsdf, 0u);
+    TEST_EXPECT_TRUE(sd_hair.closure[0].type == CLOSURE_BSDF_HAIR_HUANG_ID);
+
+    float3 mu_b = zero_float3();
+    float kappa_b = 0.0f;
+    float non_sing_prob = -1.0f;
+    float guidable_prob = -1.0f;
+    guiding_surface_bsdf_lobe(kg, &sd_hair, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_NEAR(non_sing_prob, 0.0f, 1.0e-6f);
+    TEST_EXPECT_NEAR(guidable_prob, 0.0f, 1.0e-6f);
+
+    /* Also verify mixed diffuse + Huang hair reports only diffuse fraction & skips guiding on Huang. */
+    bsdf_diffuse_setup(&sd_hair, N, one_spectrum());
+    guiding_surface_bsdf_lobe(kg, &sd_hair, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_NEAR(non_sing_prob, 0.5f, 1.0e-6f);
+    TEST_EXPECT_NEAR(guidable_prob, 0.5f, 1.0e-6f);
+
+    GuidingSurfaceDist mix_dist{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, mu_b, kappa_b, non_sing_prob, guidable_prob, 1.0f, &mix_dist));
+    kg_val.data.integrator.guiding_directional_sampling_type = GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS;
+    RNGState rng_state{42u, 0u, PRNG_BOUNCE_NUM};
+    BsdfEval hair_eval{};
+    float3 hair_wo = zero_float3();
+    float hair_pdf = 0.0f, hair_mis = 0.0f, hair_ung = 0.0f, hair_r2 = 0.0f, hair_eta = 1.0f;
+    float2 hair_rough = zero_float2();
+    const int hair_lbl = surface_shader_bsdf_unified_sample_closure(
+        kg,
+        &sd_hair,
+        &sd_hair.closure[0],
+        make_float3(0.31f, 0.72f, 0.44f),
+        0.1f,
+        &mix_dist,
+        &hair_eval,
+        &hair_wo,
+        &hair_pdf,
+        &hair_mis,
+        &hair_ung,
+        &hair_rough,
+        &hair_eta,
+        &rng_state,
+        hair_r2);
+    if (hair_lbl != LABEL_NONE) {
+      TEST_EXPECT_NEAR(hair_pdf, hair_ung, 1.0e-6f);
+      TEST_EXPECT_NEAR(hair_mis, hair_ung, 1.0e-6f);
+    }
+  }
+
+  /* 4. Degenerate prod_norm_Z (< 1e-6f), invalid dist, and grazing BSDF sample safety (zero NaNs). */
+  {
+    GuidingSurfaceDist deg_dist{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 1.0f, &deg_dist));
+
+    ShaderData sd_graz{};
+    sd_graz.P = cell_center;
+    sd_graz.N = N;
+    sd_graz.Ng = N;
+    sd_graz.wi = normalize(make_float3(0.9999f, 0.0f, 0.014f));
+    sd_graz.num_closure = 0;
+    sd_graz.num_closure_left = MAX_CLOSURE;
+    bsdf_diffuse_setup(&sd_graz, N, one_spectrum());
+
+    const float test_Z[3] = {0.0f, 1.0e-9f, 0.5f};
+    kg_val.data.integrator.guiding_directional_sampling_type = GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS;
+    for (int zi = 0; zi < 3; ++zi) {
+      GuidingSurfaceDist d_test = deg_dist;
+      d_test.prod_norm_Z = test_Z[zi];
+      if (zi == 2) {
+        d_test.valid = false;
+      }
+      RNGState rng_state{101u + (uint32_t)zi, 0u, PRNG_BOUNCE_NUM};
+      BsdfEval eval{};
+      float3 wo = zero_float3();
+      float pdf = 0.0f, mis = 0.0f, ung = 0.0f, r2 = 0.0f, eta = 1.0f;
+      float2 rough = zero_float2();
+      surface_shader_bsdf_unified_sample_closure(kg,
+                                                 &sd_graz,
+                                                 &sd_graz.closure[0],
+                                                 make_float3(0.9999f, 0.1f, 0.5f),
+                                                 0.25f,
+                                                 &d_test,
+                                                 &eval,
+                                                 &wo,
+                                                 &pdf,
+                                                 &mis,
+                                                 &ung,
+                                                 &rough,
+                                                 &eta,
+                                                 &rng_state,
+                                                 r2);
+      TEST_EXPECT_TRUE(isfinite_safe(pdf) && isfinite_safe(mis) && isfinite_safe(ung));
+      TEST_EXPECT_TRUE(isfinite_safe(eval.sum));
+    }
   }
 }
 
@@ -1772,6 +2195,7 @@ static void run_test_tier2_precision_and_coherence()
 {
   /* 1. Compact struct sizes & exact product identity check (Tier 2.4). */
   TEST_EXPECT_TRUE(sizeof(GuidingSurfaceDist) <= 72);
+  TEST_EXPECT_TRUE(sizeof(GuidingVolumeDist) <= 64);
   TEST_EXPECT_TRUE(sizeof(GuidingVisRead) == 16);
   TEST_EXPECT_TRUE(sizeof(GuidingWriteStats) == 160);
 
@@ -1847,7 +2271,7 @@ static void run_test_tier2_precision_and_coherence()
   /* Verify exact algebraic product identity for O(1) rad_pdf against direct 6-lobe PDF! */
   GuidingSurfaceDist sdist{};
   TEST_EXPECT_TRUE(guiding_surface_dist_init(
-      kg, h_door, door_center, door_center, N_up, 2.1885f, 1.0f, 1.0f, &sdist));
+      kg, h_door, door_center, door_center, N_up, 2.1885f, 1.0f, 1.0f, 1.0f, &sdist));
   {
     const float3 probe_dirs[3] = {
         door_dir, safe_normalize(N_up + 0.3f * door_dir), safe_normalize(make_float3(-0.3f, 0.9f, 0.2f))};
@@ -2146,6 +2570,11 @@ TEST(IntegratorGuidingStandalone, Tier2PrecisionAndCoherence)
 {
   run_test_tier2_precision_and_coherence();
 }
+
+TEST(IntegratorGuidingStandalone, SurfaceRISGlossyVarianceAndWeightGuard)
+{
+  run_test_surface_ris_glossy_variance_and_weight_guard();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -2167,6 +2596,7 @@ int main()
   ccl::run_test_p35_runtime_flags_summary_and_cloud_cutoff();
   ccl::run_test_tier1_overhead_elimination();
   ccl::run_test_tier2_precision_and_coherence();
+  ccl::run_test_surface_ris_glossy_variance_and_weight_guard();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;
