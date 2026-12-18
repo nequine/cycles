@@ -120,7 +120,7 @@ NODE_DEFINE(Integrator)
               guiding_directional_sampling_type_enum,
               GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS);
   SOCKET_FLOAT(guiding_roughness_threshold, "Guiding Roughness Threshold", 0.05f);
-  SOCKET_FLOAT(guiding_auto_gate_kl, "Guiding Auto-Gate KL Threshold", 0.42f);
+  SOCKET_FLOAT(guiding_auto_gate_kl, "Guiding Auto-Gate KL Threshold", 0.22f);
   SOCKET_BOOLEAN(use_guiding_adrrs, "Guiding ADRRS", true);
 
   SOCKET_BOOLEAN(caustics_reflective, "Reflective Caustics", true);

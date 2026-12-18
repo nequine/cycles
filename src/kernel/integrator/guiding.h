@@ -86,7 +86,7 @@ CCL_NAMESPACE_BEGIN
 #define GUIDING_MIN_OCTANT_HITS 8u
 #define GUIDING_MIN_TRAIN_SPLATS 4u
 #define GUIDING_COARSE_SUBDIV_THRESH 0.45f
-#define GUIDING_DEFAULT_GATE_KL 0.42f
+#define GUIDING_DEFAULT_GATE_KL 0.22f
 #define GUIDING_DEFAULT_COARSE_CAPACITY (1u << 16u) /* 65,536 coarse cells (2MB + 4MB) */
 #define GUIDING_DEFAULT_FINE_CAPACITY (1u << 18u)   /* 262,144 fine cells (32MB + 40MB) */
 
@@ -604,6 +604,67 @@ ccl_device_forceinline float3 guiding_cell_center_from_handle(KernelGlobals kg,
   return grid_min + (floor(rel) + make_float3(0.5f, 0.5f, 0.5f)) * cell_size;
 }
 
+/* Recompute parent coarse voxel center matching guiding_resolve_cell(..., allow_insert=false)
+ * bit-for-bit so newly split fine cells inherit exact parent parallax shift and MIS parity. */
+ccl_device_forceinline float3 guiding_coarse_center(KernelGlobals kg,
+                                                    const float3 P,
+                                                    const uint32_t lod)
+{
+  const float4 grid = kernel_data.integrator.guiding_grid_min_cell;
+  const float3 grid_min = make_float3(grid.x, grid.y, grid.z);
+  const float fine_size = fmaxf(grid.w, 1.0e-4f) * (float)(1u << lod);
+  const float inv_fine = 1.0f / fine_size;
+  const float3 rel = (P - grid_min) * inv_fine;
+  const int32_t cx = ((int32_t)floorf(rel.x)) >> 1;
+  const int32_t cy = ((int32_t)floorf(rel.y)) >> 1;
+  const int32_t cz = ((int32_t)floorf(rel.z)) >> 1;
+  const float coarse_size = 2.0f * fine_size;
+  return grid_min +
+         make_float3((float)cx + 0.5f, (float)cy + 0.5f, (float)cz + 0.5f) * coarse_size;
+}
+
+/* Resolve the active immutable GuidingReadCell for sampling/PDF evaluation.
+ * If fine_idx is a newly split fine child (IS_FINE && !TRAINED), transparently fall back to its
+ * trained parent coarse fallback cell and coarse voxel center until the child completes its first
+ * M-step, preventing 1-wave guiding blackouts and preserving exact NEE/forward MIS parity. */
+ccl_device_forceinline const ccl_global GuidingReadCell *guiding_resolve_trained_cell(
+    KernelGlobals kg,
+    const uint32_t fine_idx,
+    const float3 P,
+    ccl_private float3 *io_cell_center)
+{
+#if defined(__KERNEL_GUIDING__)
+  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+    return nullptr;
+  }
+  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
+  const uint32_t flags = cell->flags;
+  if ((flags & GUIDING_CELL_FLAG_TRAINED) == 0u && (flags & GUIDING_CELL_FLAG_IS_FINE) != 0u) {
+    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(flags);
+    if (coarse_idx < kernel_data.integrator.guiding_coarse_capacity) {
+      const uint32_t fb_plus1 = atomic_load_uint32(
+          &kernel_data_array(guiding_coarse_read)[coarse_idx].fine_fallback_plus1);
+      if (fb_plus1 != 0u) {
+        const uint32_t fb_idx = fb_plus1 - 1u;
+        if (fb_idx < kernel_data.integrator.guiding_fine_capacity && fb_idx != fine_idx) {
+          cell = &kernel_data_array(guiding_cells_read)[fb_idx];
+          if (io_cell_center) {
+            *io_cell_center = guiding_coarse_center(kg, P, GUIDING_FLAGS_GET_LOD(flags));
+          }
+        }
+      }
+    }
+  }
+  return cell;
+#else
+  (void)kg;
+  (void)fine_idx;
+  (void)P;
+  (void)io_cell_center;
+  return nullptr;
+#endif
+}
+
 /* --------------------------------------------------------------------------
  * Stack-Local Parallax-Shifted & Analytical Product vMF Surface Distribution
  * -------------------------------------------------------------------------- */
@@ -818,10 +879,12 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   }
 
   const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(cell_handle);
-  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+  float3 eff_center = cell_center;
+  const ccl_global GuidingReadCell *cell = guiding_resolve_trained_cell(
+      kg, fine_idx, P, &eff_center);
+  if (cell == nullptr) {
     return false;
   }
-  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
   const uint32_t flags = cell->flags;
   if ((flags & GUIDING_CELL_FLAG_TRAINED) == 0u || (flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u) {
     return false;
@@ -843,7 +906,7 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
     return false;
   }
 
-  const float3 offset = cell_center - P;
+  const float3 offset = eff_center - P;
   const uint32_t mu_b_oct = guiding_oct_encode(mu_b);
   dist->bsdf_mu_oct = mu_b_oct;
   dist->bsdf_kappa = kappa_b;
@@ -1191,10 +1254,11 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
   else {
     /* Soft EM responsibilities across top-2 lobes (keeps atomic pressure low while splitting modes).
      * Simultaneously accumulate p_rad and exact analytical product normalizer Z_prod in the same
-     * 6-lobe pass for online 1D Newton variance-optimal alpha estimation on surface cells. */
-    const bool track_var_alpha = ((flags & GUIDING_CELL_FLAG_VOLUME) == 0u) &&
-                                 (rcell->guiding_alpha > 0.05f) && (irr_raw > 1.0e-7f) &&
-                                 (cos_n > 1.0e-4f);
+     * 6-lobe pass for online 1D Newton variance-optimal alpha estimation on both surface and 3D
+     * volume cells. */
+    const bool is_vol_cell = (flags & GUIDING_CELL_FLAG_VOLUME) != 0u;
+    const bool track_var_alpha = (rcell->guiding_alpha > 0.05f) && (irr_raw > 1.0e-7f) &&
+                                 (is_vol_cell || cos_n > 1.0e-4f);
     int best0 = 0;
     int best1 = 1;
     float p0 = -1.0f;
@@ -1207,8 +1271,10 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
       const float pk = lobe.weight * guiding_vmf_pdf(lmu, lobe.kappa, dir);
       if (track_var_alpha && lobe.weight > 0.0f) {
         p_rad_sum += pk;
-        const float kp = len(lmu * lobe.kappa + cell_N * 2.1885f);
-        z_prod_sum += lobe.weight * guiding_vmf_product_integral(lobe.kappa, 2.1885f, kp);
+        if (!is_vol_cell) {
+          const float kp = len(lmu * lobe.kappa + cell_N * 2.1885f);
+          z_prod_sum += lobe.weight * guiding_vmf_product_integral(lobe.kappa, 2.1885f, kp);
+        }
       }
       if (pk > p0) {
         p1 = p0;
@@ -1222,17 +1288,21 @@ ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
       }
     }
 
-    if (track_var_alpha && z_prod_sum > 1.0e-8f) {
+    if (track_var_alpha && (is_vol_cell || z_prod_sum > 1.0e-8f)) {
       const float alpha0 = rcell->guiding_alpha;
-      const float p_b = cos_n * M_1_PI_F;
-      const float p_g = (p_rad_sum * guiding_vmf_pdf(cell_N, 2.1885f, dir)) / z_prod_sum;
+      const float p_b = is_vol_cell ? M_1_4PI_F : (cos_n * M_1_PI_F);
+      const float p_g = is_vol_cell ?
+                            p_rad_sum :
+                            ((p_rad_sum * guiding_vmf_pdf(cell_N, 2.1885f, dir)) / z_prod_sum);
       const float q_a0 = (1.0f - alpha0) * p_b + alpha0 * p_g;
       if (q_a0 > 1.0e-5f) {
         const float r_var = (p_b - p_g) / q_a0;
         const float uncap_fac = (q_a0 < M_1_4PI_F) ? (M_1_4PI_F / q_a0) : 1.0f;
         const float scale_E = fmaxf(
             rcell->indirect_irradiance_est, fmaxf(rcell->irradiance_est * 0.25f, 1.0e-3f));
-        const float y_norm = fminf((irr_raw * uncap_fac) / scale_E, 16.0f);
+        /* Symmetric winsorization <= 256.0f guards only against FP32 square overflow (256^2=65536)
+         * without asymmetrically truncating defensive-tail fireflies that must yield S'(a0) > 0. */
+        const float y_norm = fminf((irr_raw * uncap_fac) / scale_E, 256.0f);
         const float y2 = (y_norm * y_norm) * thin_scale;
         atomic_add_and_fetch_float(&wstats->sum_irradiance_sq, y2);
         atomic_add_and_fetch_float(&wstats->sum_irradiance_sq_guided, y2 * r_var);
@@ -1829,23 +1899,27 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
       1.0f);
   uint32_t new_flags = (flags | GUIDING_CELL_FLAG_TRAINED) & ~GUIDING_CELL_FLAG_GATED_OFF;
 
-  /* Auto-gate flat/uniform cells starting at wave 1 (completed_samples >= 4) ONLY when the cell
-   * is already trained or has high cold-start directional coverage (>= 24 splats AND >= 50% of
-   * queries returned non-zero radiance). Open skies & studio HDRIs hit ~100% splat rate and gate
-   * off immediately at 4 spp (zero tax), while dark indirect-only rooms (low wave-1 hit rate)
-   * wait until wave 2 after multi-bounce bootstrapping and soft-EM sharpen their doorway lobes.
-   * For non-SSS 3D volume cells, an open-sky hemisphere already has KL(hemisphere || S^2) = ln(2)
-   * (~0.693 nats), so soft-zero volume guiding_alpha below 0.65 + vol_gate_kl without setting
-   * permanent GATED_OFF (keeping Dwivedi SSS interior cells intact and splats alive). */
-  const bool kl_confident = was_trained || (wave_splats >= 24u && wave_splats * 2u >= wave_queries);
-  if (eff_gate_kl > 0.0f && completed_samples >= 4 && kl_confident && cell->sample_count >= 12.0f &&
-      kl_est < eff_gate_kl)
+  /* Two-stage auto-gating:
+   *  - Wave 1 (!was_trained, cold-start 6-axis cube-face fit): NEVER set permanent GATED_OFF!
+   *    If kl_est <= eff_gate_kl, set guiding_alpha = 0.0f while keeping TRAINED so Wave 2
+   *    (4..8 spp) runs a real soft-EM pass at zero Wave-2 guiding noise (protecting Cornell-box
+   *    and moderate-KL interior walls from premature cold-start death while incurring zero
+   *    guiding variance on flat open skies).
+   *  - Wave >= 2 (was_trained && completed_samples >= 8): permanently set GATED_OFF if
+   *    kl_est <= eff_gate_kl or Newton variance derivative S'(alpha0) > 0.05 * S(0).
+   *  - For non-SSS 3D volume cells, an open-sky hemisphere already has KL(hemisphere || S^2) =
+   *    ln(2) (~0.693 nats), so soft-zero volume guiding_alpha <= 0.65 + vol_gate_kl without
+   *    setting permanent GATED_OFF (keeping Dwivedi SSS interior cells intact and splats alive). */
+  if (eff_gate_kl > 0.0f && completed_samples >= 4 && cell->sample_count >= 12.0f &&
+      kl_est <= eff_gate_kl)
   {
-    new_flags |= GUIDING_CELL_FLAG_GATED_OFF;
+    if (was_trained && completed_samples >= 8) {
+      new_flags |= GUIDING_CELL_FLAG_GATED_OFF;
+    }
     cell->guiding_alpha = 0.0f;
   }
   else if (is_vol_cell && !is_sss_cell && gate_kl > 0.0f && completed_samples >= 4 &&
-           cell->sample_count >= 12.0f && kl_est < (0.65f + vol_gate_kl))
+           cell->sample_count >= 12.0f && kl_est <= (0.65f + vol_gate_kl))
   {
     cell->guiding_alpha = 0.0f;
   }
@@ -1861,14 +1935,14 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
                                                 0.0f;
 
     /* Tier 2.1: Online 1D Newton variance-optimal per-cell alpha refinement for trained surface
-     * cells using exact unbiased second-moment derivatives S'(alpha0) and S''(alpha0).
-     * Upward excursion is smoothly bounded on low-KL cells (kl_est < 1.0) to prevent multi-bounce
+     * and non-SSS 3D volume cells using exact unbiased second-moment derivatives S'(alpha0) and
+     * S''(alpha0). Upward excursion is smoothly bounded on low-KL cells to prevent multi-bounce
      * (1-alpha)^-b defensive-tail fireflies on open skies / directly-lit walls, while high-KL
-     * indirect-only cells (kl_est >= 1.0) retain full [0, max_alpha] range. */
-    if (!is_vol_cell && was_trained && prev_alpha > 0.05f && wave_var_s0 > 1.0e-6f &&
+     * indirect-only cells retain full [0, max_alpha] range. */
+    if (!is_sss_cell && was_trained && prev_alpha > 0.05f && wave_var_s0 > 1.0e-6f &&
         wave_splats >= 12u && user_prob > 0.0f)
     {
-      const float kl_high_t = clamp((kl_est - 0.50f) / 0.35f, 0.0f, 1.0f);
+      const float kl_high_t = clamp((kl_est - (is_vol_cell ? 0.90f : 0.50f)) / 0.35f, 0.0f, 1.0f);
       const float cell_max_alpha = mix(fminf(max_alpha, kl_alpha + 0.08f), max_alpha, kl_high_t);
       const float delta_a = clamp(
           -wave_var_g / (2.0f * wave_var_h2 + 0.5f * wave_var_s0), -0.25f, 0.25f);
@@ -1876,17 +1950,17 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
 
       if (gate_kl > 0.0f && completed_samples >= 8 && wave_splats >= 24u &&
           wave_var_g > 0.05f * wave_var_s0 &&
-          (newton_alpha < 0.08f ||
-           (kl_est < 0.75f && wave_var_g > 0.08f * wave_var_s0 && newton_alpha < 0.22f)))
+          (newton_alpha < 0.08f || kl_est < (is_vol_cell ? 1.25f : 0.75f)))
       {
-        /* Guiding provably increases variance above BSDF sampling in this cell -> auto-gate off. */
+        /* Guiding provably increases variance above BSDF/phase sampling in this cell -> gate off. */
         new_flags |= GUIDING_CELL_FLAG_GATED_OFF;
         cell->guiding_alpha = 0.0f;
       }
       else {
         const float opt_conf = clamp(((float)wave_splats - 12.0f) / 36.0f, 0.25f, 1.0f);
+        const float anchor_alpha = (wave_var_g > 0.0f) ? fminf(kl_alpha, prev_alpha) : kl_alpha;
         cell->guiding_alpha = clamp(
-            mix(kl_alpha, newton_alpha, opt_conf), 0.08f, cell_max_alpha);
+            mix(anchor_alpha, newton_alpha, opt_conf), 0.08f, cell_max_alpha);
       }
     }
     else {
@@ -2576,10 +2650,11 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
     return false;
   }
   const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
-  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+  const ccl_global GuidingReadCell *cell = guiding_resolve_trained_cell(
+      kg, fine_idx, P, &cell_center);
+  if (cell == nullptr) {
     return false;
   }
-  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
   const uint32_t flags = cell->flags;
   if ((flags & GUIDING_CELL_FLAG_TRAINED) == 0u || (flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u) {
     return false;
@@ -2773,10 +2848,10 @@ ccl_device_noinline void guiding_subsurface_dwivedi_params(
     return;
   }
   const uint32_t fine_idx = GUIDING_HANDLE_GET_INDEX(handle);
-  if (fine_idx >= kernel_data.integrator.guiding_fine_capacity) {
+  const ccl_global GuidingReadCell *cell = guiding_resolve_trained_cell(kg, fine_idx, P, nullptr);
+  if (cell == nullptr) {
     return;
   }
-  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
   const uint32_t flags = cell->flags;
   if ((flags & GUIDING_CELL_FLAG_TRAINED) == 0u || (flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u ||
       cell->sample_count < 8.0f)

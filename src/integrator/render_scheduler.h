@@ -238,6 +238,10 @@ class RenderScheduler {
   {
     guiding_training_stopped_ = stopped;
   }
+  int get_pixel_size() const
+  {
+    return pixel_size_;
+  }
 
   /* Atelier patch (0043): live viewport navigation state from Session::set_navigating.
    * While true, the scheduler holds its coarse start resolution divider instead of

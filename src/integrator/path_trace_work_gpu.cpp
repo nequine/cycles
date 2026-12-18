@@ -1381,9 +1381,14 @@ void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples, uint32_t
   const bool use_active = (device_scene_->data.integrator.guiding_use_active_list != 0) &&
                           (device_scene_->guiding_active_counts.size() >= 2);
   if (use_active) {
-    queue_->copy_from_device(device_scene_->guiding_active_counts);
-    queue_->synchronize();
-    const uint *counts = device_scene_->guiding_active_counts.data();
+    /* Read into device-local staging storage via copy_from_device_synchronized so MultiDevice
+     * GPU readbacks never clobber a sibling CPU worker's host pointer. */
+    vector<uint8_t> counts_storage;
+    const uint *counts = reinterpret_cast<const uint *>(queue_->copy_from_device_synchronized(
+        device_scene_->guiding_active_counts, counts_storage));
+    if (!counts) {
+      return;
+    }
     dispatch_coarse = min((int)counts[0], num_coarse);
     dispatch_fine = min((int)counts[1], num_fine);
     if (dispatch_coarse <= 0 && dispatch_fine <= 0) {
@@ -1405,14 +1410,17 @@ void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples, uint32_t
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM, dispatch_fine, args);
   }
   if (out_summary && have_summary) {
-    queue_->copy_from_device(device_scene_->guiding_em_summary);
-  }
-  queue_->synchronize();
-  if (out_summary && have_summary) {
-    const uint *src = device_scene_->guiding_em_summary.data();
-    for (uint32_t i = 0; i < GUIDING_EM_SUMMARY_SIZE; ++i) {
-      out_summary[i] += src[i];
+    vector<uint8_t> summary_storage;
+    const uint *src = reinterpret_cast<const uint *>(queue_->copy_from_device_synchronized(
+        device_scene_->guiding_em_summary, summary_storage));
+    if (src) {
+      for (uint32_t i = 0; i < GUIDING_EM_SUMMARY_SIZE; ++i) {
+        out_summary[i] += src[i];
+      }
     }
+  }
+  else {
+    queue_->synchronize();
   }
 }
 

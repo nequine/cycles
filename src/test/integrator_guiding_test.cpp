@@ -2805,7 +2805,7 @@ static void run_test_tier2_precision_and_coherence()
   base_kg.data.integrator.use_light_tree = 1;
   base_kg.data.integrator.use_surface_guiding = 1;
   base_kg.data.integrator.surface_guiding_probability = 0.5f;
-  base_kg.data.integrator.guiding_auto_gate_kl = 0.42f;
+  base_kg.data.integrator.guiding_auto_gate_kl = GUIDING_DEFAULT_GATE_KL;
   base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
   base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3103,7 +3103,7 @@ static void run_test_irradiance_units_continuation_and_split_clamp()
   base_kg.data.integrator.use_guiding_adrrs = 1;
   base_kg.data.integrator.use_surface_guiding = 1;
   base_kg.data.integrator.surface_guiding_probability = 0.5f;
-  base_kg.data.integrator.guiding_auto_gate_kl = 0.42f;
+  base_kg.data.integrator.guiding_auto_gate_kl = GUIDING_DEFAULT_GATE_KL;
   base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
   base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
   base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3301,6 +3301,347 @@ static void run_test_irradiance_units_continuation_and_split_clamp()
   TEST_EXPECT_NEAR(reduce_add(fabs(dir_L)), 60.0f, 1.0e-5f);
 }
 
+static void run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly()
+{
+  constexpr uint32_t kCoarseCap = 64u;
+  constexpr uint32_t kFineCap = 256u;
+  std::vector<GuidingCoarseCell> cread(kCoarseCap);
+  std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+  std::vector<GuidingReadCell> fread(kFineCap);
+  std::vector<GuidingWriteStats> fwrite(kFineCap);
+  std::vector<GuidingVisStats> vstats(kFineCap);
+  std::vector<GuidingVisRead> vread(kFineCap);
+  std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+  memset(cread.data(), 0, cread.size() * sizeof(GuidingCoarseCell));
+  memset(cwrite.data(), 0, cwrite.size() * sizeof(GuidingCoarseStats));
+  memset(fread.data(), 0, fread.size() * sizeof(GuidingReadCell));
+  memset(fwrite.data(), 0, fwrite.size() * sizeof(GuidingWriteStats));
+  memset(vstats.data(), 0, vstats.size() * sizeof(GuidingVisStats));
+  memset(vread.data(), 0, vread.size() * sizeof(GuidingVisRead));
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.use_volume_guiding = 1;
+  base_kg.data.integrator.surface_guiding_probability = 0.5f;
+  base_kg.data.integrator.volume_guiding_probability = 0.5f;
+  base_kg.data.integrator.guiding_auto_gate_kl = GUIDING_DEFAULT_GATE_KL;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+  base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+  base_kg.data.integrator.guiding_roughness_threshold = 6.25e-6f;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_vis_read.data = vread.data();
+  base_kg.guiding_vis_read.width = (int)vread.size();
+  base_kg.guiding_em_summary.data = summary.data();
+  base_kg.guiding_em_summary.width = (int)summary.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+
+  /* 1. Two-wave soft-EM auto-gating using production default GUIDING_DEFAULT_GATE_KL:
+   *    (a) Cornell-box cell (24 splats at 4 spp: 40% ceiling area light + 60% cosine walls):
+   *        - Wave 1 (completed_samples=4): GATED_OFF MUST be 0 (never permanently killed by
+   *          blurred 6-axis cold-start fit).
+   *        - Wave 2 (completed_samples=8, soft-EM refines ceiling/indirect lobes): stays active
+   *          with guiding_alpha >= 0.25f.
+   *    (b) Uniform open-sky hemisphere cell:
+   *        - Wave 1 (completed_samples=4): GATED_OFF == 0 AND guiding_alpha == 0.0f (zero
+   *          Wave-2 guiding noise!).
+   *        - Wave 2 (completed_samples=8): permanently gates off (GATED_OFF != 0). */
+  {
+    const uint32_t h_cornell = guiding_resolve_cell(
+        kg, make_float3(0.25f, 0.25f, 0.25f), N, false, true, nullptr);
+    const uint32_t h_sky = guiding_resolve_cell(
+        kg, make_float3(2.25f, 0.25f, 0.25f), N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_cornell != GUIDING_CELL_INVALID && h_sky != GUIDING_CELL_INVALID);
+    const uint32_t idx_cornell = GUIDING_HANDLE_GET_INDEX(h_cornell);
+    const uint32_t idx_sky = GUIDING_HANDLE_GET_INDEX(h_sky);
+
+    /* Ceiling area light at ~46 deg off-normal (Cornell box wall / floor corner): on Wave 1,
+     * the 6-axis cube-face cold-start splits the ceiling light across +X and +Z faces and blends
+     * it with the 60% cosine walls; on Wave 2, soft-EM concentrates a sharp lobe on the ceiling. */
+    const float3 ceil_dir = normalize(make_float3(0.60f, 0.40f, 0.6928203f));
+    std::mt19937 rng(5001);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    auto splat_cornell_and_sky = [&](const int n_total) {
+      const int n_ceil = (n_total * 40 + 50) / 100;
+      const int n_wall = n_total - n_ceil;
+      for (int i = 0; i < n_ceil; ++i) {
+        const float3 d = guiding_vmf_sample(ceil_dir, 32.0f, make_float2(u01(rng), u01(rng)));
+        if (d.z > 0.05f) {
+          guiding_splat_radiance(kg, h_cornell, guiding_oct_encode(d), 2.5f, 15.0f, true);
+        }
+      }
+      for (int i = 0; i < n_wall; ++i) {
+        const float r1 = u01(rng);
+        const float r2 = u01(rng);
+        const float r = std::sqrt(r1);
+        const float phi = M_2PI_F * r2;
+        const float3 d = make_float3(r * std::cos(phi), r * std::sin(phi), std::sqrt(1.0f - r1));
+        guiding_splat_radiance(kg, h_cornell, guiding_oct_encode(d), 2.5f, 1.0f, true);
+      }
+      fwrite[idx_cornell].num_queries = (uint32_t)n_total;
+
+      for (int i = 0; i < n_total; ++i) {
+        const float z = u01(rng);
+        const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+        const float phi = M_2PI_F * u01(rng);
+        const float3 d = make_float3(r * std::cos(phi), r * std::sin(phi), z);
+        guiding_splat_radiance(kg, h_sky, guiding_oct_encode(d), GUIDING_DIST_INF, 1.0f, false);
+      }
+      fwrite[idx_sky].num_queries = (uint32_t)n_total;
+    };
+
+    /* Wave 1 (completed_samples = 4): 24 splats. */
+    splat_cornell_and_sky(24);
+    integrator_guiding_update_em(kg, (int)idx_cornell, 4);
+    integrator_guiding_update_em(kg, (int)idx_sky, 4);
+
+    TEST_EXPECT_TRUE((fread[idx_cornell].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    TEST_EXPECT_TRUE((fread[idx_cornell].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+    TEST_EXPECT_TRUE((fread[idx_sky].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    TEST_EXPECT_TRUE((fread[idx_sky].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+    TEST_EXPECT_NEAR(fread[idx_sky].guiding_alpha, 0.0f, 1.0e-6f);
+
+    /* Wave 2 (completed_samples = 8): soft-EM pass (64 splats). */
+    splat_cornell_and_sky(64);
+    integrator_guiding_update_em(kg, (int)idx_cornell, 8);
+    integrator_guiding_update_em(kg, (int)idx_sky, 8);
+
+    TEST_EXPECT_TRUE((fread[idx_cornell].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+    TEST_EXPECT_TRUE(fread[idx_cornell].guiding_alpha >= 0.25f);
+    TEST_EXPECT_TRUE((fread[idx_sky].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
+    TEST_EXPECT_NEAR(fread[idx_sky].guiding_alpha, 0.0f, 1.0e-6f);
+  }
+
+  /* 2. Coarse parent fallback on newly split fine cells (IS_FINE && !TRAINED):
+   *    Both guiding_surface_dist_init and guiding_volume_dist_init must inherit the trained
+   *    parent coarse fallback cell (and coarse cell center for exact parallax shift), matching
+   *    allow_insert=false PDF to < 1e-6f (preserving w_NEE + w_fwd = 1 across the split wave). */
+  {
+    const float3 probe_dirs[4] = {
+        normalize(make_float3(0.4f, 0.2f, 0.894427f)),
+        normalize(make_float3(-0.3f, 0.6f, 0.741620f)),
+        normalize(make_float3(0.7f, -0.4f, 0.591608f)),
+        normalize(make_float3(-0.5f, -0.5f, 0.707107f)),
+    };
+
+    /* (a) Surface split cell (off-center so coarse vs fine parallax offset differs). */
+    const float3 P_s = make_float3(4.12f, 0.37f, 0.18f);
+    float3 c_coarse_s = zero_float3();
+    const uint32_t h_coarse_s = guiding_resolve_cell(kg, P_s, N, false, true, &c_coarse_s);
+    TEST_EXPECT_TRUE(h_coarse_s != GUIDING_CELL_INVALID);
+    TEST_EXPECT_TRUE(GUIDING_HANDLE_IS_UNSPLIT(h_coarse_s));
+    const uint32_t fb_idx_s = GUIDING_HANDLE_GET_INDEX(h_coarse_s);
+    const uint32_t oct_s = GUIDING_HANDLE_GET_OCTANT(h_coarse_s);
+    const uint32_t coarse_idx_s = GUIDING_FLAGS_GET_COARSE(fread[fb_idx_s].flags);
+
+    fread[fb_idx_s].flags |= GUIDING_CELL_FLAG_TRAINED;
+    fread[fb_idx_s].sample_count = 48.0f;
+    fread[fb_idx_s].guiding_alpha = 0.65f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      fread[fb_idx_s].lobes[k].mu_oct = guiding_oct_encode(
+          (k == 0) ? normalize(make_float3(0.55f, 0.25f, 0.796869f)) :
+                     normalize(make_float3(-0.4f, 0.5f, 0.768115f)));
+      fread[fb_idx_s].lobes[k].kappa = (k == 0) ? 24.0f : 12.0f;
+      fread[fb_idx_s].lobes[k].weight = (k == 0) ? 0.70f : 0.06f;
+      fread[fb_idx_s].lobes[k].inv_mean_dist = 0.5f;
+    }
+
+    /* Mark coarse octant split (simulating post-wave coarse update). */
+    cread[coarse_idx_s].fine_subdiv_mask |= (1u << oct_s);
+
+    /* NEE-style lookup BEFORE fine child insertion (allow_insert = false -> resolves coarse). */
+    float3 c_nee_s = zero_float3();
+    const uint32_t h_nee_s = guiding_resolve_cell(kg, P_s, N, false, false, &c_nee_s);
+    TEST_EXPECT_TRUE(h_nee_s == h_coarse_s);
+    GuidingSurfaceDist dist_nee{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, h_nee_s, P_s, c_nee_s, N, 2.1885f, 1.0f, 1.0f, 1.0f, &dist_nee));
+
+    /* Bounce/segment lookup inserts untrained fine child (IS_FINE && !TRAINED). */
+    float3 c_fine_s = zero_float3();
+    const uint32_t h_fine_s = guiding_resolve_cell(kg, P_s, N, false, true, &c_fine_s);
+    TEST_EXPECT_TRUE(h_fine_s != GUIDING_CELL_INVALID && !GUIDING_HANDLE_IS_UNSPLIT(h_fine_s));
+    const uint32_t fine_idx_s = GUIDING_HANDLE_GET_INDEX(h_fine_s);
+    TEST_EXPECT_TRUE((fread[fine_idx_s].flags & GUIDING_CELL_FLAG_IS_FINE) != 0u);
+    TEST_EXPECT_TRUE((fread[fine_idx_s].flags & GUIDING_CELL_FLAG_TRAINED) == 0u);
+
+    GuidingSurfaceDist dist_fine{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, h_fine_s, P_s, c_fine_s, N, 2.1885f, 1.0f, 1.0f, 1.0f, &dist_fine));
+    TEST_EXPECT_NEAR(dist_fine.alpha, dist_nee.alpha, 1.0e-6f);
+    for (const float3 &wo : probe_dirs) {
+      TEST_EXPECT_NEAR(
+          guiding_surface_dist_pdf(&dist_fine, wo), guiding_surface_dist_pdf(&dist_nee, wo), 1.0e-6f);
+      TEST_EXPECT_NEAR(guiding_surface_dist_rad_pdf(kg, &dist_fine, wo),
+                       guiding_surface_dist_rad_pdf(kg, &dist_nee, wo),
+                       1.0e-6f);
+    }
+
+    /* Also verify surface_shader_prepare_guiding inherits the parent instead of early-returning. */
+    ShaderData sd_split{};
+    sd_split.P = P_s;
+    sd_split.N = N;
+    sd_split.Ng = N;
+    sd_split.wi = N;
+    sd_split.num_closure = 0;
+    sd_split.num_closure_left = MAX_CLOSURE;
+    bsdf_diffuse_setup(&sd_split, N, one_spectrum());
+    IntegratorStateCPU st_split{};
+    st_split.path.unguided_throughput = 1.0f;
+    st_split.guiding.current_cell_idx = h_fine_s;
+    GuidingSurfaceDist dist_prep{};
+    surface_shader_prepare_guiding(kg, &st_split, &sd_split, &dist_prep);
+    TEST_EXPECT_TRUE(dist_prep.valid);
+    TEST_EXPECT_NEAR(dist_prep.alpha, dist_nee.alpha, 1.0e-6f);
+    for (const float3 &wo : probe_dirs) {
+      TEST_EXPECT_NEAR(
+          guiding_surface_dist_pdf(&dist_prep, wo), guiding_surface_dist_pdf(&dist_nee, wo), 1.0e-6f);
+    }
+
+    /* (b) 3D Volume split cell (off-center so coarse vs fine parallax offset differs). */
+    const float3 P_v = make_float3(6.14f, 0.36f, 0.19f);
+    const float3 D_v = normalize(make_float3(0.2f, 0.1f, 0.974679f));
+    float3 c_coarse_v = zero_float3();
+    const uint32_t h_coarse_v = guiding_resolve_cell(
+        kg, P_v, zero_float3(), true, true, &c_coarse_v);
+    TEST_EXPECT_TRUE(h_coarse_v != GUIDING_CELL_INVALID);
+    TEST_EXPECT_TRUE(GUIDING_HANDLE_IS_UNSPLIT(h_coarse_v));
+    const uint32_t fb_idx_v = GUIDING_HANDLE_GET_INDEX(h_coarse_v);
+    const uint32_t oct_v = GUIDING_HANDLE_GET_OCTANT(h_coarse_v);
+    const uint32_t coarse_idx_v = GUIDING_FLAGS_GET_COARSE(fread[fb_idx_v].flags);
+
+    fread[fb_idx_v].flags |= GUIDING_CELL_FLAG_TRAINED;
+    fread[fb_idx_v].sample_count = 48.0f;
+    fread[fb_idx_v].guiding_alpha = 0.65f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      fread[fb_idx_v].lobes[k].mu_oct = guiding_oct_encode(
+          (k == 0) ? normalize(make_float3(0.60f, 0.10f, 0.793725f)) :
+                     normalize(make_float3(-0.3f, 0.4f, 0.866025f)));
+      fread[fb_idx_v].lobes[k].kappa = (k == 0) ? 20.0f : 10.0f;
+      fread[fb_idx_v].lobes[k].weight = (k == 0) ? 0.75f : 0.05f;
+      fread[fb_idx_v].lobes[k].inv_mean_dist = 0.5f;
+    }
+
+    cread[coarse_idx_v].fine_subdiv_mask |= (1u << oct_v);
+
+    /* NEE-style volume init BEFORE fine child insertion. */
+    GuidingVolumeDist vdist_nee{};
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P_v, D_v, 0.35f, 1, 1.0f, &vdist_nee));
+
+    /* Segment recording inserts untrained fine volume child (IS_FINE && !TRAINED). */
+    const uint32_t h_fine_v = guiding_resolve_cell(kg, P_v, zero_float3(), true, true, nullptr);
+    TEST_EXPECT_TRUE(h_fine_v != GUIDING_CELL_INVALID && !GUIDING_HANDLE_IS_UNSPLIT(h_fine_v));
+    const uint32_t fine_idx_v = GUIDING_HANDLE_GET_INDEX(h_fine_v);
+    TEST_EXPECT_TRUE((fread[fine_idx_v].flags & GUIDING_CELL_FLAG_IS_FINE) != 0u);
+    TEST_EXPECT_TRUE((fread[fine_idx_v].flags & GUIDING_CELL_FLAG_TRAINED) == 0u);
+
+    GuidingVolumeDist vdist_fine{};
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P_v, D_v, 0.35f, 1, 1.0f, &vdist_fine));
+    TEST_EXPECT_NEAR(vdist_fine.alpha, vdist_nee.alpha, 1.0e-6f);
+    for (const float3 &wo : probe_dirs) {
+      TEST_EXPECT_NEAR(
+          guiding_volume_dist_pdf(&vdist_fine, wo), guiding_volume_dist_pdf(&vdist_nee, wo), 1.0e-6f);
+    }
+  }
+
+  /* 3. Unclamped Newton alpha on defensive BSDF tail fireflies (H-02):
+   *    95% low-weight guided lobe splats (Y = 1.0) + 5% heavy defensive BSDF tail fireflies
+   *    (Y = 60.0 at p_g = 0, alpha_0 = 0.80) must produce wave_var_g > 0 and DECREASE alpha
+   *    (old 16.0f clamp truncates Y = 60 -> 16, making wave_var_g < 0 and increasing alpha!). */
+  {
+    const uint32_t h_ff = guiding_resolve_cell(
+        kg, make_float3(-2.25f, 0.25f, 0.25f), N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_ff != GUIDING_CELL_INVALID);
+    const uint32_t idx_ff = GUIDING_HANDLE_GET_INDEX(h_ff);
+    const float3 lobe_dir = normalize(make_float3(0.55f, 0.0f, 0.8351646f));
+    const float3 tail_dir = normalize(make_float3(-0.70f, 0.0f, 0.7141428f));
+
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      fread[idx_ff].lobes[k].mu_oct = guiding_oct_encode(lobe_dir);
+      fread[idx_ff].lobes[k].kappa = 64.0f;
+      fread[idx_ff].lobes[k].weight = (k == 0) ? 0.995f : 0.001f;
+      fread[idx_ff].lobes[k].inv_mean_dist = 0.0f;
+    }
+    fread[idx_ff].flags = GUIDING_CELL_FLAG_TRAINED;
+    fread[idx_ff].sample_count = 64.0f;
+    fread[idx_ff].irradiance_est = 0.10f;
+    fread[idx_ff].indirect_irradiance_est = 0.10f;
+    fread[idx_ff].guiding_alpha = 0.80f;
+
+    /* 95% guided splats with irr_raw = 1.0, 5% tail fireflies with irr_raw = 60.0 at p_g ~ 0. */
+    const float rad_guided = M_PI_F / lobe_dir.z;
+    const float rad_tail = 60.0f * M_PI_F / tail_dir.z;
+    for (int i = 0; i < 95; ++i) {
+      guiding_splat_radiance(kg, h_ff, guiding_oct_encode(lobe_dir), 5.0f, rad_guided, true);
+    }
+    for (int i = 0; i < 5; ++i) {
+      guiding_splat_radiance(kg, h_ff, guiding_oct_encode(tail_dir), 5.0f, rad_tail, true);
+    }
+    fwrite[idx_ff].num_queries = 100u;
+
+    const float wave_var_g = fwrite[idx_ff].sum_irradiance_sq_guided;
+    TEST_EXPECT_TRUE(wave_var_g > 0.0f);
+    integrator_guiding_update_em(kg, (int)idx_ff, 8);
+    TEST_EXPECT_TRUE(fread[idx_ff].guiding_alpha < 0.80f);
+  }
+
+  /* 4. 3D open-sky sun+sky volume cell Newton variance gating (H-02):
+   *    Sharp sun lobe keeps KL high (> 1.0), while bright indirect hits arrive off-lobe
+   *    (p_g ~ 0) where unguided phase/NEE beats vMF guiding -> track_var_alpha must accumulate
+   *    wave_var_g > 0 and drive volume guiding_alpha DOWN. */
+  {
+    const uint32_t h_vol = guiding_resolve_cell(
+        kg, make_float3(-4.25f, 0.25f, 0.25f), zero_float3(), true, true, nullptr);
+    TEST_EXPECT_TRUE(h_vol != GUIDING_CELL_INVALID);
+    const uint32_t idx_vol = GUIDING_HANDLE_GET_INDEX(h_vol);
+    const float3 sun_dir = normalize(make_float3(0.0f, 0.30f, 0.953939f));
+    const float3 indirect_dir = normalize(make_float3(0.0f, -0.30f, -0.953939f));
+
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      fread[idx_vol].lobes[k].mu_oct = guiding_oct_encode(sun_dir);
+      fread[idx_vol].lobes[k].kappa = 48.0f;
+      fread[idx_vol].lobes[k].weight = (k == 0) ? 0.995f : 0.001f;
+      fread[idx_vol].lobes[k].inv_mean_dist = 0.0f;
+    }
+    fread[idx_vol].flags = GUIDING_CELL_FLAG_TRAINED | GUIDING_CELL_FLAG_VOLUME;
+    fread[idx_vol].sample_count = 64.0f;
+    fread[idx_vol].irradiance_est = 1.0f;
+    fread[idx_vol].indirect_irradiance_est = 1.0f;
+    fread[idx_vol].guiding_alpha = 0.55f;
+
+    for (int i = 0; i < 48; ++i) {
+      guiding_splat_radiance(kg, h_vol, guiding_oct_encode(indirect_dir), 10.0f, 12.0f, true);
+    }
+    fwrite[idx_vol].num_queries = 48u;
+
+    TEST_EXPECT_TRUE(fwrite[idx_vol].sum_irradiance_sq > 0.0f);
+    TEST_EXPECT_TRUE(fwrite[idx_vol].sum_irradiance_sq_guided > 0.0f);
+    integrator_guiding_update_em(kg, (int)idx_vol, 8);
+    TEST_EXPECT_TRUE(fread[idx_vol].guiding_alpha < 0.50f);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -3386,6 +3727,11 @@ TEST(IntegratorGuidingStandalone, IrradianceUnitsContinuationAndSplitClamp)
 {
   run_test_irradiance_units_continuation_and_split_clamp();
 }
+
+TEST(IntegratorGuidingStandalone, Wave1CornellSurvivalCoarseFallbackAndNewtonFirefly)
+{
+  run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -3410,6 +3756,7 @@ int main()
   ccl::run_test_surface_ris_glossy_variance_and_weight_guard();
   ccl::run_test_direct_light_mis_stationarity_and_bsdf_lobes();
   ccl::run_test_irradiance_units_continuation_and_split_clamp();
+  ccl::run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

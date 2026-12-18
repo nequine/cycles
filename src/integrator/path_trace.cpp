@@ -122,12 +122,22 @@ void PathTrace::reset(const BufferParams &full_params,
                       const BufferParams &big_tile_params,
                       const bool reset_rendering)
 {
-  if (big_tile_params_.modified(big_tile_params)) {
+  const bool had_prev_tile = (big_tile_params_.width > 0 && big_tile_params_.height > 0);
+  const bool tile_modified = big_tile_params_.modified(big_tile_params);
+  if (tile_modified) {
     big_tile_params_ = big_tile_params;
     render_state_.need_reset_params = true;
   }
 
   full_params_ = full_params;
+
+  /* Reset per-tile / per-camera guiding lifecycle gates so an auto-gated open-sky tile or prior
+   * camera framing never leaves guiding disabled for a subsequent indoor tile or view. On
+   * multi-tile boundaries (had_prev_tile && tile_modified), also zero read/active tables so prior
+   * tile's idle gated-off cells cannot skew the next tile's scene-level summary. */
+  if (reset_rendering || tile_modified) {
+    guiding_reset_state(had_prev_tile && tile_modified);
+  }
 
   /* NOTE: GPU display checks for buffer modification and avoids unnecessary re-allocation.
    * It is requires to inform about reset whenever it happens, so that the redraw state tracking is
@@ -1466,6 +1476,34 @@ string PathTrace::full_report() const
   return result;
 }
 
+void PathTrace::guiding_reset_state(const bool zero_read_tables)
+{
+  guiding_update_count_ = 0;
+  guiding_scene_disabled_mask_ = 0u;
+  guiding_training_stopped_early_ = false;
+  guiding_has_split_candidates_ = false;
+  render_scheduler_.set_guiding_training_stopped(false);
+
+  if (device_scene_->guiding_coarse_read.size() > 0) {
+    device_scene_->guiding_coarse_write.zero_to_device();
+    device_scene_->guiding_cells_write.zero_to_device();
+    if (device_scene_->guiding_em_summary.size() > 0) {
+      device_scene_->guiding_em_summary.zero_to_device();
+    }
+    if (zero_read_tables) {
+      device_scene_->guiding_coarse_read.zero_to_device();
+      device_scene_->guiding_cells_read.zero_to_device();
+      device_scene_->guiding_vis_stats.zero_to_device();
+      if (device_scene_->guiding_vis_read.size() > 0) {
+        device_scene_->guiding_vis_read.zero_to_device();
+      }
+      if (device_scene_->guiding_active_counts.size() > 0) {
+        device_scene_->guiding_active_counts.zero_to_device();
+      }
+    }
+  }
+}
+
 void PathTrace::set_guiding_params(const GuidingParams &guiding_params, const bool reset)
 {
   const bool modified = guiding_params_.modified(guiding_params);
@@ -1474,27 +1512,7 @@ void PathTrace::set_guiding_params(const GuidingParams &guiding_params, const bo
   render_scheduler_.set_guiding_training(guiding_params_.use, guiding_params_.training_samples);
 
   if (guiding_params_.use && (modified || reset)) {
-    guiding_update_count_ = 0;
-    guiding_scene_disabled_mask_ = 0u;
-    guiding_training_stopped_early_ = false;
-    guiding_has_split_candidates_ = false;
-    render_scheduler_.set_guiding_training_stopped(false);
-    if (device_scene_->guiding_coarse_read.size() > 0) {
-      device_scene_->guiding_coarse_read.zero_to_device();
-      device_scene_->guiding_coarse_write.zero_to_device();
-      device_scene_->guiding_cells_read.zero_to_device();
-      device_scene_->guiding_cells_write.zero_to_device();
-      device_scene_->guiding_vis_stats.zero_to_device();
-      if (device_scene_->guiding_vis_read.size() > 0) {
-        device_scene_->guiding_vis_read.zero_to_device();
-      }
-      if (device_scene_->guiding_em_summary.size() > 0) {
-        device_scene_->guiding_em_summary.zero_to_device();
-      }
-      if (device_scene_->guiding_active_counts.size() > 0) {
-        device_scene_->guiding_active_counts.zero_to_device();
-      }
-    }
+    guiding_reset_state(true);
   }
 }
 
@@ -1510,10 +1528,12 @@ void PathTrace::guiding_prepare_structures(const RenderWork &render_work)
                                  128;
 
   /* P3.5 Navigation fast-path: while actively navigating or rendering coarse interactive preview
-   * frames (resolution_divider > 1), freeze guiding training and bypass guiding lookups/ADRRS so
-   * camera drags achieve minimum 1-spp latency while keeping the world-space cache warm. */
+   * frames (resolution_divider > pixel_size), freeze guiding training and bypass guiding
+   * lookups/ADRRS so camera drags achieve minimum 1-spp latency while keeping the world-space
+   * cache warm and keeping guiding active at settled Retina pixel_size (e.g. 2x). */
+  const float settled_divider = (float)render_scheduler_.get_pixel_size();
   const bool nav_bypass = is_navigating_.load(std::memory_order_acquire) ||
-                          (render_work.resolution_divider > 1.0f);
+                          (render_work.resolution_divider > settled_divider);
 
   uint32_t base_flags = GUIDING_RUNTIME_NONE;
   if (guiding_params_.use) {
@@ -1555,7 +1575,8 @@ void PathTrace::guiding_update_structures(const RenderWork &render_work)
   if (render_work.path_trace.num_samples <= 0) {
     return;
   }
-  if (is_navigating_.load(std::memory_order_acquire) || render_work.resolution_divider > 1.0f ||
+  if (is_navigating_.load(std::memory_order_acquire) ||
+      render_work.resolution_divider > (float)render_scheduler_.get_pixel_size() ||
       guiding_training_stopped_early_)
   {
     return;
@@ -1596,14 +1617,20 @@ void PathTrace::guiding_update_structures(const RenderWork &render_work)
   guiding_has_split_candidates_ = (surf_trained > surf_gated);
 
   /* Per-feature scene-level auto-gating and early training cutoff (P3.5+).
-   * Strictly disabled when guiding_auto_gate_kl == 0 (manual ablation / override). */
-  if (device_scene_->data.integrator.guiding_auto_gate_kl > 0.0f && completed_after >= 8) {
-    if (surf_trained >= 32u && (float)surf_gated > 0.85f * (float)surf_trained) {
+   * Strictly disabled when guiding_auto_gate_kl == 0 (manual ablation / override).
+   * Defer permanent scene-level shutdown to guiding_update_count_ >= 3 (16 spp at > 85% gated),
+   * or guiding_update_count_ >= 2 (8 spp, strictly after soft-EM Wave 2) only when > 90% of
+   * trained cells gated off (uniform open skies / studio domes). */
+  if (device_scene_->data.integrator.guiding_auto_gate_kl > 0.0f && guiding_update_count_ >= 2 &&
+      completed_after >= 8)
+  {
+    const float gate_ratio_thresh = (guiding_update_count_ >= 3) ? 0.85f : 0.90f;
+    if (surf_trained >= 32u && (float)surf_gated > gate_ratio_thresh * (float)surf_trained) {
       guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_SURFACE | GUIDING_RUNTIME_ADRRS |
                                       GUIDING_RUNTIME_ADRRS_SPLIT;
       guiding_has_split_candidates_ = false;
     }
-    if (vol_trained >= 16u && (float)vol_gated > 0.85f * (float)vol_trained) {
+    if (vol_trained >= 16u && (float)vol_gated > gate_ratio_thresh * (float)vol_trained) {
       guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_VOLUME;
     }
     if (completed_after >= 16 && (surf_trained + vol_trained) >= 32u && vis_occ == 0u) {

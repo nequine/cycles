@@ -56,7 +56,14 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
     return;
   }
 
-  const ccl_global GuidingReadCell *cell = &kernel_data_array(guiding_cells_read)[fine_idx];
+  const ccl_global GuidingReadCell *raw_cell = &kernel_data_array(guiding_cells_read)[fine_idx];
+  const uint32_t raw_flags = raw_cell->flags;
+  float3 cell_center = guiding_cell_center_from_handle(kg, sd->P, handle, raw_flags);
+  const ccl_global GuidingReadCell *cell = guiding_resolve_trained_cell(
+      kg, fine_idx, sd->P, &cell_center);
+  if (cell == nullptr) {
+    return;
+  }
   const uint32_t flags = cell->flags;
   if ((flags & GUIDING_CELL_FLAG_TRAINED) == 0u || (flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u ||
       cell->guiding_alpha <= 1.0e-4f)
@@ -71,7 +78,6 @@ ccl_device_inline void surface_shader_prepare_guiding(KernelGlobals kg,
   guiding_surface_bsdf_lobe(kg, sd, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
 
   const float unguided_throughput = INTEGRATOR_STATE(state, path, unguided_throughput);
-  const float3 cell_center = guiding_cell_center_from_handle(kg, sd->P, handle, flags);
   guiding_surface_dist_init(kg,
                             handle,
                             sd->P,

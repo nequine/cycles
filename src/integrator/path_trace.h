@@ -245,6 +245,9 @@ class PathTrace {
   /* Prepares per-wave guiding training state before path_trace(render_work). */
   void guiding_prepare_structures(const RenderWork &render_work);
 
+  /* Reset per-tile / per-view guiding lifecycle flags and optionally zero read/active tables. */
+  void guiding_reset_state(const bool zero_read_tables);
+
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();
 
