@@ -693,8 +693,18 @@ ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
     }
     const float sw = sc->sample_weight;
     sum_all += sw;
+    if (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID) {
+      /* bsdf_hair_huang_eval() returns a dummy pdf = 1.0f with un-divided eval while
+       * bsdf_hair_huang_sample() returns pre-divided eval, which breaks
+       * _surface_shader_bsdf_eval_mis and mixture PDFs if any sibling closure is guided. */
+      *out_mu_b = sd->N;
+      *out_kappa_b = 2.1885f;
+      *out_non_sing_prob = 0.0f;
+      *out_guidable_prob = 0.0f;
+      return;
+    }
     if (CLOSURE_IS_BSSRDF(sc->type) || CLOSURE_IS_BSDF_TRANSPARENT(sc->type) ||
-        CLOSURE_IS_RAY_PORTAL(sc->type) || sc->type == CLOSURE_BSDF_HAIR_HUANG_ID)
+        CLOSURE_IS_RAY_PORTAL(sc->type))
     {
       continue;
     }
@@ -834,21 +844,15 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
     sum_prod_w += pw;
   }
 
-  if (sum_prod_w > 1.0e-12f) {
-    dist->prod_norm_Z = sum_prod_w;
-    guiding_pack_product_lobes(
-        mup_arr, prod_k_arr, pw_arr, sum_prod_w, dist->prod_mu_oct, dist->prod_kw);
+  if (sum_prod_w < 1.0e-6f) {
+    /* Degenerate backside / orthogonal radiance (Z_prod < 1e-6f): fall back cleanly to pure BSDF
+     * so NEE MIS and forward sampling stay consistent without glossy RIS weight blow-up. */
+    return false;
   }
-  else {
-    /* Degenerate backside-only radiance: fall back cleanly to cosine/uniform weights. */
-    dist->prod_norm_Z = 0.0f;
-    const uint32_t base_w = 65535u / (uint32_t)GUIDING_VMF_NUM_LOBES;
-    const uint32_t rem_w = 65535u - base_w * (uint32_t)GUIDING_VMF_NUM_LOBES;
-    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-      dist->prod_mu_oct[k] = mu_b_oct;
-      dist->prod_kw[k] = guiding_pack_kw(base_w + ((k == 0) ? rem_w : 0u), kappa_b);
-    }
-  }
+
+  dist->prod_norm_Z = sum_prod_w;
+  guiding_pack_product_lobes(
+      mup_arr, prod_k_arr, pw_arr, sum_prod_w, dist->prod_mu_oct, dist->prod_kw);
 
   dist->alpha = alpha;
   dist->valid = true;

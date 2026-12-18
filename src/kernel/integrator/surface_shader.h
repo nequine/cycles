@@ -560,8 +560,8 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
 
   const float alpha = active_guiding ? guiding_dist->alpha : 0.0f;
   const float non_sing_prob = active_guiding ? guiding_dist->non_sing_prob : 0.0f;
-  const float inv_Z = active_guiding ? (1.0f / fmaxf(guiding_dist->prod_norm_Z, 1.0e-6f)) : 0.0f;
-  const bool has_valid_prod_Z = active_guiding && (guiding_dist->prod_norm_Z > 1.0e-12f);
+  const bool has_valid_prod_Z = active_guiding && (guiding_dist->prod_norm_Z >= 1.0e-6f);
+  const float inv_Z = has_valid_prod_Z ? (1.0f / guiding_dist->prod_norm_Z) : 0.0f;
   const float rand_g_sel = active_guiding ? rand_bsdf_guiding : 1.0f;
   const bool use_ris = active_guiding &&
                        (kernel_data.integrator.guiding_directional_sampling_type ==

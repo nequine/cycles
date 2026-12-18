@@ -1062,66 +1062,220 @@ static void run_test_surface_ris_glossy_variance_and_weight_guard()
     TEST_EXPECT_NEAR(non_sing_prob, 0.0f, 1.0e-6f);
     TEST_EXPECT_NEAR(guidable_prob, 0.0f, 1.0e-6f);
 
-    /* Also verify mixed diffuse + Huang hair reports only diffuse fraction & skips guiding on Huang. */
+    /* Mixed diffuse + Huang hair must bypass guiding for the ENTIRE ShaderData so
+     * bsdf_hair_huang_eval() dummy pdf=1.0 never pollutes _surface_shader_bsdf_eval_mis(). */
     bsdf_diffuse_setup(&sd_hair, N, one_spectrum());
     guiding_surface_bsdf_lobe(kg, &sd_hair, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
-    TEST_EXPECT_NEAR(non_sing_prob, 0.5f, 1.0e-6f);
-    TEST_EXPECT_NEAR(guidable_prob, 0.5f, 1.0e-6f);
+    TEST_EXPECT_NEAR(non_sing_prob, 0.0f, 1.0e-6f);
+    TEST_EXPECT_NEAR(guidable_prob, 0.0f, 1.0e-6f);
 
     GuidingSurfaceDist mix_dist{};
-    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+    TEST_EXPECT_TRUE(!guiding_surface_dist_init(
         kg, handle, cell_center, cell_center, mu_b, kappa_b, non_sing_prob, guidable_prob, 1.0f, &mix_dist));
+    TEST_EXPECT_TRUE(!mix_dist.valid);
     kg_val.data.integrator.guiding_directional_sampling_type = GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS;
-    RNGState rng_state{42u, 0u, PRNG_BOUNCE_NUM};
-    BsdfEval hair_eval{};
-    float3 hair_wo = zero_float3();
-    float hair_pdf = 0.0f, hair_mis = 0.0f, hair_ung = 0.0f, hair_r2 = 0.0f, hair_eta = 1.0f;
-    float2 hair_rough = zero_float2();
-    const int hair_lbl = surface_shader_bsdf_unified_sample_closure(
-        kg,
-        &sd_hair,
-        &sd_hair.closure[0],
-        make_float3(0.31f, 0.72f, 0.44f),
-        0.1f,
-        &mix_dist,
-        &hair_eval,
-        &hair_wo,
-        &hair_pdf,
-        &hair_mis,
-        &hair_ung,
-        &hair_rough,
-        &hair_eta,
-        &rng_state,
-        hair_r2);
-    if (hair_lbl != LABEL_NONE) {
-      TEST_EXPECT_NEAR(hair_pdf, hair_ung, 1.0e-6f);
-      TEST_EXPECT_NEAR(hair_mis, hair_ung, 1.0e-6f);
+    for (int ci = 0; ci < 2; ++ci) {
+      RNGState rng_state{42u + (uint32_t)ci, 0u, PRNG_BOUNCE_NUM};
+      BsdfEval mix_eval{};
+      float3 mix_wo = zero_float3();
+      float mix_pdf = 0.0f, mix_mis = 0.0f, mix_ung = 0.0f, mix_r2 = 0.0f, mix_eta = 1.0f;
+      float2 mix_rough = zero_float2();
+      const int mix_lbl = surface_shader_bsdf_unified_sample_closure(
+          kg,
+          &sd_hair,
+          &sd_hair.closure[ci],
+          make_float3(0.31f, 0.72f, 0.44f),
+          0.1f,
+          &mix_dist,
+          &mix_eval,
+          &mix_wo,
+          &mix_pdf,
+          &mix_mis,
+          &mix_ung,
+          &mix_rough,
+          &mix_eta,
+          &rng_state,
+          mix_r2);
+      if (mix_lbl != LABEL_NONE) {
+        TEST_EXPECT_NEAR(mix_pdf, mix_ung, 1.0e-6f);
+        TEST_EXPECT_NEAR(mix_mis, mix_ung, 1.0e-6f);
+      }
     }
   }
 
-  /* 4. Degenerate prod_norm_Z (< 1e-6f), invalid dist, and grazing BSDF sample safety (zero NaNs). */
+  /* 4. Degenerate prod_norm_Z (< 1e-6f) on sharp glossy GGX (kappa_b = 64) + grazing c0_pdf -> 0:
+   *    (a) Opposite (-Z) and 60-deg off-axis (Z_prod ~ 2.1e-7f) lobes fall back cleanly to pure
+   *        BSDF in guiding_surface_dist_init (!valid) with variance <= 1.35x MIS.
+   *    (b) Defense-in-depth in surface_shader_bsdf_unified_sample_closure prevents weight blow-up
+   *        if prod_norm_Z is in (1e-12f, 1e-6f) on glossy GGX.
+   *    (c) Genuine near-horizon c0_pdf -> 0 samples (cos_theta -> 0) stay finite with zero NaNs. */
   {
-    GuidingSurfaceDist deg_dist{};
-    TEST_EXPECT_TRUE(guiding_surface_dist_init(
-        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 1.0f, &deg_dist));
+    const uint32_t h_deg = guiding_resolve_cell(
+        kg, make_float3(1.25f, 0.25f, 0.25f), N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_deg != GUIDING_CELL_INVALID);
+    const uint32_t idx_deg = GUIDING_HANDLE_GET_INDEX(h_deg);
+    fread[idx_deg].flags = GUIDING_CELL_FLAG_TRAINED;
+    fread[idx_deg].sample_count = 64.0f;
+    fread[idx_deg].guiding_alpha = 0.80f;
 
+    ShaderData sd_glossy{};
+    sd_glossy.P = cell_center;
+    sd_glossy.N = N;
+    sd_glossy.Ng = N;
+    sd_glossy.wi = N;
+    sd_glossy.num_closure = 0;
+    sd_glossy.num_closure_left = MAX_CLOSURE;
+    ccl_private MicrofacetBsdf *g_bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+        &sd_glossy, sizeof(MicrofacetBsdf), one_spectrum());
+    TEST_EXPECT_TRUE(g_bsdf != nullptr);
+    g_bsdf->N = N;
+    g_bsdf->T = zero_float3();
+    g_bsdf->alpha_x = 0.0883883f;
+    g_bsdf->alpha_y = 0.0883883f;
+    g_bsdf->ior = 1.5f;
+    sd_glossy.runtime_flag |= bsdf_microfacet_ggx_setup(g_bsdf);
+    const ccl_private ShaderClosure *g_sc = &sd_glossy.closure[0];
+
+    /* (a.1) Opposite (-Z) learned lobes: guiding_surface_dist_init must return false (!valid). */
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      fread[idx_deg].lobes[k].mu_oct = guiding_oct_encode(-N);
+      fread[idx_deg].lobes[k].kappa = 128.0f;
+      fread[idx_deg].lobes[k].weight = (k == 0) ? 0.99f : 0.002f;
+      fread[idx_deg].lobes[k].inv_mean_dist = 0.0f;
+    }
+    GuidingSurfaceDist d_opp{};
+    TEST_EXPECT_TRUE(!guiding_surface_dist_init(
+        kg, h_deg, cell_center, cell_center, N, 64.0f, 1.0f, 1.0f, 1.0f, &d_opp));
+    TEST_EXPECT_TRUE(!d_opp.valid);
+
+    /* (a.2) 60-deg off-axis lobes at kappa=64 (Z_prod ~ 2.1e-7f < 1e-6f): must return false (!valid). */
+    const float3 off60 = normalize(make_float3(0.8660254f, 0.0f, 0.5f));
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      fread[idx_deg].lobes[k].mu_oct = guiding_oct_encode(off60);
+      fread[idx_deg].lobes[k].kappa = 64.0f;
+      fread[idx_deg].lobes[k].weight = (k == 0) ? 0.99f : 0.002f;
+      fread[idx_deg].lobes[k].inv_mean_dist = 0.0f;
+    }
+    GuidingSurfaceDist d_far{};
+    TEST_EXPECT_TRUE(!guiding_surface_dist_init(
+        kg, h_deg, cell_center, cell_center, N, 64.0f, 1.0f, 1.0f, 1.0f, &d_far));
+    TEST_EXPECT_TRUE(!d_far.valid);
+
+    /* (b) Defense-in-depth on synthetic GuidingSurfaceDist with prod_norm_Z ~ 2.1e-7f in (1e-12f, 1e-6f)
+     *     and valid=true (30-deg product peak where Cauchy GGX tail + inv_Z=1e6f would blow up). */
+    const float3 prod_peak30 = normalize(off60 + N);
+    GuidingSurfaceDist d_sub{};
+    d_sub.valid = true;
+    d_sub.alpha = 0.80f;
+    d_sub.non_sing_prob = 1.0f;
+    d_sub.bsdf_mu_oct = guiding_oct_encode(N);
+    d_sub.bsdf_kappa = 64.0f;
+    d_sub.prod_norm_Z = 2.1e-7f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      d_sub.prod_mu_oct[k] = guiding_oct_encode(prod_peak30);
+      d_sub.prod_kw[k] = guiding_pack_kw((k == 0) ? 65535u : 0u, 110.851f);
+    }
+
+    const float3 off_peak_opp = normalize(make_float3(-0.35f, 0.0f, 0.9367497f));
+    auto deg_radiance = [&](const float3 wo) -> float {
+      return 0.5f + 40.0f * guiding_vmf_pdf(off_peak_opp, 64.0f, wo);
+    };
+    const double exact_deg = integrate_sphere_gl2(
+        [&](const float3 wo) -> float {
+          if (dot(N, wo) <= 0.0f) {
+            return 0.0f;
+          }
+          float eval_pdf = 0.0f;
+          const Spectrum f = bsdf_eval(kg, &sd_glossy, g_sc, wo, &eval_pdf);
+          return average(f) * deg_radiance(wo);
+        },
+        180,
+        360);
+
+    /* Compare pure-BSDF fallback (!d_far.valid), defense-in-depth RIS (d_sub), and MIS (d_sub). */
+    double var_fallback = 0.0, var_sub_ris = 0.0, var_sub_mis = 0.0;
+    for (int pass = 0; pass < 3; ++pass) {
+      kg_val.data.integrator.guiding_directional_sampling_type =
+          (pass == 2) ? GUIDING_DIRECTIONAL_SAMPLING_TYPE_PRODUCT_MIS :
+                        GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS;
+      const GuidingSurfaceDist *use_d = (pass == 0) ? &d_far : &d_sub;
+      std::mt19937 rng(5000u + (uint32_t)pass * 111u);
+      std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+      constexpr int kNDeg = 40000;
+      double sum = 0.0, sum_sq = 0.0;
+      for (int s = 0; s < kNDeg; ++s) {
+        RNGState rng_state{(uint32_t)s + 1u, (uint32_t)(pass * 50000 + s), PRNG_BOUNCE_NUM};
+        BsdfEval eval{};
+        float3 wo = zero_float3();
+        float pdf = 0.0f, mis = 0.0f, ung = 0.0f, r2 = 0.0f, eta = 1.0f;
+        float2 rough = zero_float2();
+        const int lbl = surface_shader_bsdf_unified_sample_closure(
+            kg,
+            &sd_glossy,
+            g_sc,
+            make_float3(u01(rng), u01(rng), u01(rng)),
+            u01(rng),
+            use_d,
+            &eval,
+            &wo,
+            &pdf,
+            &mis,
+            &ung,
+            &rough,
+            &eta,
+            &rng_state,
+            r2);
+        if (lbl != LABEL_NONE && pdf > 0.0f) {
+          TEST_EXPECT_TRUE(isfinite_safe(pdf) && isfinite_safe(mis) && isfinite_safe(ung));
+          const double est = (double)(average(eval.sum) * deg_radiance(wo)) / (double)pdf;
+          sum += est;
+          sum_sq += est * est;
+        }
+      }
+      const double mean = sum / kNDeg;
+      const double var = std::max(0.0, sum_sq / kNDeg - mean * mean);
+      const double se = std::sqrt(var / kNDeg);
+      TEST_EXPECT_TRUE(std::fabs(mean - exact_deg) < 3.5 * se + 1.0e-3);
+      if (pass == 0) {
+        var_fallback = var;
+      }
+      else if (pass == 1) {
+        var_sub_ris = var;
+      }
+      else {
+        var_sub_mis = var;
+      }
+    }
+    /* Pure-BSDF fallback (!d_far.valid) beats collapsed mixture MIS; defense-in-depth RIS
+     * stays bounded <= 1.35 * var_sub_mis (instead of exploding in (1e-12f, 1e-6f)). */
+    TEST_EXPECT_TRUE(var_fallback <= 1.35 * var_sub_mis);
+    if (!(var_sub_ris <= 1.35 * var_sub_mis)) {
+      fprintf(stderr,
+              "DIAG sub_Z var_sub_ris=%.6g var_sub_mis=%.6g ratio=%.3fx (expected <= 1.35x)\n",
+              var_sub_ris,
+              var_sub_mis,
+              var_sub_ris / std::max(var_sub_mis, 1.0e-12));
+    }
+    TEST_EXPECT_TRUE(var_sub_ris <= 1.35 * var_sub_mis);
+
+    /* (c) Genuine near-horizon c0_pdf -> 0 samples (diffuse cos_theta -> 0 and grazing GGX). */
     ShaderData sd_graz{};
     sd_graz.P = cell_center;
     sd_graz.N = N;
     sd_graz.Ng = N;
-    sd_graz.wi = normalize(make_float3(0.9999f, 0.0f, 0.014f));
+    sd_graz.wi = normalize(make_float3(0.99999f, 0.0f, 0.00447f));
     sd_graz.num_closure = 0;
     sd_graz.num_closure_left = MAX_CLOSURE;
     bsdf_diffuse_setup(&sd_graz, N, one_spectrum());
 
-    const float test_Z[3] = {0.0f, 1.0e-9f, 0.5f};
+    GuidingSurfaceDist deg_dist{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, handle, cell_center, cell_center, N, 2.1885f, 1.0f, 1.0f, 1.0f, &deg_dist));
+
+    const float horizon_rands[4] = {1.0f - 1.0e-6f, 1.0f - 1.0e-12f, 1.0f - 1.0e-15f, 1.0f};
     kg_val.data.integrator.guiding_directional_sampling_type = GUIDING_DIRECTIONAL_SAMPLING_TYPE_RIS;
-    for (int zi = 0; zi < 3; ++zi) {
-      GuidingSurfaceDist d_test = deg_dist;
-      d_test.prod_norm_Z = test_Z[zi];
-      if (zi == 2) {
-        d_test.valid = false;
-      }
+    for (int zi = 0; zi < 4; ++zi) {
+      GuidingSurfaceDist d_test = (zi == 3) ? d_far : deg_dist;
       RNGState rng_state{101u + (uint32_t)zi, 0u, PRNG_BOUNCE_NUM};
       BsdfEval eval{};
       float3 wo = zero_float3();
@@ -1130,7 +1284,46 @@ static void run_test_surface_ris_glossy_variance_and_weight_guard()
       surface_shader_bsdf_unified_sample_closure(kg,
                                                  &sd_graz,
                                                  &sd_graz.closure[0],
-                                                 make_float3(0.9999f, 0.1f, 0.5f),
+                                                 make_float3(horizon_rands[zi], 0.1f, 0.5f),
+                                                 0.25f,
+                                                 &d_test,
+                                                 &eval,
+                                                 &wo,
+                                                 &pdf,
+                                                 &mis,
+                                                 &ung,
+                                                 &rough,
+                                                 &eta,
+                                                 &rng_state,
+                                                 r2);
+      TEST_EXPECT_TRUE(isfinite_safe(pdf) && isfinite_safe(mis) && isfinite_safe(ung));
+      TEST_EXPECT_TRUE(isfinite_safe(eval.sum));
+    }
+
+    /* Grazing GGX c0_pdf -> 0 check (near-horizon wi & extreme VNDF tail rand). */
+    ShaderData sd_ggx_graz = sd_graz;
+    sd_ggx_graz.num_closure = 0;
+    sd_ggx_graz.num_closure_left = MAX_CLOSURE;
+    ccl_private MicrofacetBsdf *gg_graz = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+        &sd_ggx_graz, sizeof(MicrofacetBsdf), one_spectrum());
+    TEST_EXPECT_TRUE(gg_graz != nullptr);
+    gg_graz->N = N;
+    gg_graz->T = zero_float3();
+    gg_graz->alpha_x = 0.0883883f;
+    gg_graz->alpha_y = 0.0883883f;
+    gg_graz->ior = 1.5f;
+    sd_ggx_graz.runtime_flag |= bsdf_microfacet_ggx_setup(gg_graz);
+    for (int zi = 0; zi < 2; ++zi) {
+      GuidingSurfaceDist d_test = (zi == 0) ? deg_dist : d_sub;
+      RNGState rng_state{202u + (uint32_t)zi, 0u, PRNG_BOUNCE_NUM};
+      BsdfEval eval{};
+      float3 wo = zero_float3();
+      float pdf = 0.0f, mis = 0.0f, ung = 0.0f, r2 = 0.0f, eta = 1.0f;
+      float2 rough = zero_float2();
+      surface_shader_bsdf_unified_sample_closure(kg,
+                                                 &sd_ggx_graz,
+                                                 &sd_ggx_graz.closure[0],
+                                                 make_float3(0.999999f, 0.999999f, 0.5f),
                                                  0.25f,
                                                  &d_test,
                                                  &eval,
