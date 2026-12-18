@@ -289,14 +289,17 @@ ccl_device_forceinline void film_write_denoising_features_volume(KernelGlobals k
     /* Assume scatter is sufficiently diffuse to stop writing denoising features. */
     INTEGRATOR_STATE_WRITE(state, path, flag) &= ~PATH_RAY_DENOISING_FEATURES;
 
-    /* Write view direction as normal. */
-    const float3 denoising_normal = make_float3(0.0f, 0.0f, -1.0f);
+    /* Write view direction as normal, weighted by denoising_feature_throughput so split
+     * specular-to-volume branches sum to unit weight instead of Kx. */
+    const float3 denoising_normal = ensure_finite(make_float3(0.0f, 0.0f, -1.0f) *
+                                                  average(denoising_feature_throughput));
     film_write_pass_float3(buffer + kernel_data.film.pass_denoising_normal, denoising_normal);
   }
 
   if (kernel_data.film.pass_denoising_albedo != PASS_UNUSED) {
-    /* Write albedo. */
-    const Spectrum denoising_albedo = ensure_finite(denoising_feature_throughput * albedo);
+    /* Write albedo clamped to [0, 1] to shield OIDN from signed non-bounding excursions. */
+    const Spectrum denoising_albedo = clamp(
+        ensure_finite(denoising_feature_throughput * albedo), zero_spectrum(), one_spectrum());
     film_write_pass_spectrum(buffer + kernel_data.film.pass_denoising_albedo, denoising_albedo);
   }
 }

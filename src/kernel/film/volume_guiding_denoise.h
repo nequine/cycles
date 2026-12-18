@@ -47,6 +47,7 @@ ccl_device void volume_guiding_filter_x(KernelGlobals kg,
 
   /* Apply Gaussian filter in x direction. */
   float3 scatter = zero_float3(), transmit = zero_float3();
+  float weight_sum = 0.0f;
   for (int dx = 0; dx < filter_width; dx++) {
     const int x = center_x + dx - radius;
     if (x < min_x || x >= max_x) {
@@ -54,15 +55,32 @@ ccl_device void volume_guiding_filter_x(KernelGlobals kg,
       continue;
     }
 
-    ccl_global float *buffer = film_pass_pixel_render_buffer(
+    ccl_global float *nbuffer = film_pass_pixel_render_buffer(
         kg, x, y, offset, stride, render_buffer);
 
-    const float weight = gaussian_params[dx] /
-                         __float_as_uint(buffer[kernel_data.film.pass_sample_count]);
+    const uint sc = __float_as_uint(nbuffer[kernel_data.film.pass_sample_count]);
+    if (sc == 0u) {
+      continue;
+    }
 
-    scatter += kernel_read_pass_float3(buffer + kernel_data.film.pass_volume_scatter) * weight;
-    transmit += kernel_read_pass_float3(buffer + kernel_data.film.pass_volume_transmit) * weight;
+    const float g = gaussian_params[dx];
+    const float weight = g / float(sc);
+    weight_sum += g;
+
+    scatter += kernel_read_pass_float3(nbuffer + kernel_data.film.pass_volume_scatter) * weight;
+    transmit += kernel_read_pass_float3(nbuffer + kernel_data.film.pass_volume_transmit) * weight;
   }
+
+  if (weight_sum > 0.0f) {
+    const float inv_weight_sum = 1.0f / weight_sum;
+    scatter *= inv_weight_sum;
+    transmit *= inv_weight_sum;
+  }
+
+  /* Clamp negative signed-estimator excursions before RGBE storage so filter_y never converts
+   * negative spikes into inflated positive blotches. */
+  scatter = max(scatter, zero_float3());
+  transmit = max(transmit, zero_float3());
 
   /* Write to the buffer. */
   film_overwrite_pass_rgbe(buffer + kernel_data.film.pass_volume_scatter_denoised, scatter);
@@ -146,9 +164,9 @@ ccl_device void volume_guiding_filter_y(KernelGlobals kg,
     ccl_global float *buffer = film_pass_pixel_render_buffer(
         kg, x, y, offset, stride, render_buffer);
     film_overwrite_pass_rgbe(buffer + kernel_data.film.pass_volume_scatter_denoised,
-                             fabs(scatter));
+                             max(scatter, zero_float3()));
     film_overwrite_pass_rgbe(buffer + kernel_data.film.pass_volume_transmit_denoised,
-                             fabs(transmit));
+                             max(transmit, zero_float3()));
   }
 }
 

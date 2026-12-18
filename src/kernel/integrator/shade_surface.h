@@ -1280,7 +1280,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
         }
 #  endif
         INTEGRATOR_STATE_WRITE(target_state, path, rng_pixel) = branch_rng.rng_pixel;
-        INTEGRATOR_STATE_WRITE(target_state, path, flag) &= ~PATH_RAY_VOLUME_PRIMARY_TRANSMIT;
+        /* Preserve PATH_RAY_VOLUME_PRIMARY_TRANSMIT on all split branches: throughput (and
+         * transparent alpha) is already scaled by 1 / actual_splits, so stripping it would drop
+         * (K-1)/K of transmitted surface energy from VSPG pass_volume_transmit and misclassify
+         * subsequent fog scatters into pass_volume_scatter. */
 #  ifdef __MNEE__
         INTEGRATOR_STATE_WRITE(target_state, path, mnee) &= ~PATH_MNEE_SAMPLED;
 #  endif

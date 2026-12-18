@@ -23,8 +23,9 @@ static_assert(sizeof(ShaderVolumeClosure) >= sizeof(DraineVolume), "DraineVolume
 ccl_device int volume_draine_setup(ccl_private DraineVolume *volume)
 {
   volume->type = CLOSURE_VOLUME_DRAINE_ID;
-  /* clamp anisotropy */
+  /* clamp anisotropy and ensure non-negative alpha (negative alpha produces NaN in sampling). */
   volume->g = signf(volume->g) * min(fabsf(volume->g), 1.0f - 1e-3f);
+  volume->alpha = fmaxf(volume->alpha, 0.0f);
 
   return SR_SCATTER;
 }

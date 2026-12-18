@@ -112,26 +112,6 @@ ccl_device bool volume_phase_equal(const ccl_private ShaderClosure *c1,
   return false;
 }
 
-/* Approximate phase functions as Henyey-Greenstein for volume guiding. */
-ccl_device float volume_phase_get_g(const ccl_private ShaderVolumeClosure *svc)
-{
-  switch (svc->type) {
-    case CLOSURE_VOLUME_FOURNIER_FORAND_ID:
-      /* TODO */
-      return 1.0f;
-    case CLOSURE_VOLUME_RAYLEIGH_ID:
-      /* Approximate as isotropic */
-      return 0.0f;
-    case CLOSURE_VOLUME_DRAINE_ID:
-      /* Approximate as HG, TODO */
-      return ((const ccl_private DraineVolume *)svc)->g;
-    case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID:
-      return ((const ccl_private HenyeyGreensteinVolume *)svc)->g;
-    default:
-      return 0.0f;
-  }
-}
-
 /* First-moment effective anisotropy <cos(theta)> bounded to [-0.95, 0.95] for vMF x phase
  * product importance sampling across HG, Draine, Mie (HG+Draine), Rayleigh, and Fournier-Forand. */
 ccl_device_inline float volume_phase_get_effective_g(const ccl_private ShaderVolumeClosure *svc)
@@ -165,6 +145,12 @@ ccl_device_inline float volume_phase_get_effective_g(const ccl_private ShaderVol
     default:
       return 0.0f;
   }
+}
+
+/* Approximate phase functions as Henyey-Greenstein effective first-moment anisotropy. */
+ccl_device float volume_phase_get_g(const ccl_private ShaderVolumeClosure *svc)
+{
+  return volume_phase_get_effective_g(svc);
 }
 
 /* Volume sampling utilities. */

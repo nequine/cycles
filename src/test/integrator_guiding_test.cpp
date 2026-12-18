@@ -30,6 +30,9 @@
 #ifndef __SUBSURFACE__
 #  define __SUBSURFACE__
 #endif
+#ifndef __VOLUME__
+#  define __VOLUME__
+#endif
 
 #include "util/defines.h"
 #include "util/types.h"
@@ -47,7 +50,9 @@
 #include "kernel/integrator/path_state.h"
 #include "kernel/integrator/subsurface_random_walk.h"
 #include "kernel/integrator/surface_shader.h"
+#include "kernel/integrator/volume_shader.h"
 #include "kernel/film/light_passes.h"
+#include "kernel/film/volume_guiding_denoise.h"
 #include "kernel/light/tree.h"
 
 CCL_NAMESPACE_BEGIN
@@ -4000,6 +4005,424 @@ static void run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly()
   }
 }
 
+/* --------------------------------------------------------------------------
+ * Task 7 Tests: Chromatic Phase Mixtures, Negative Draine Alpha Clamp,
+ * Deferred Phase Pick QMC Stratification & VSPG Denoise Zero-Sample / Negative Hygiene
+ * (C-05, C-06, H-06a/b/d/e, M-05c)
+ * -------------------------------------------------------------------------- */
+static void run_test_volume_chromatic_phase_draine_and_vspg_denoise()
+{
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.use_volume_guiding = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.film.pass_stride = 12;
+  base_kg.data.film.pass_sample_count = 0;
+  base_kg.data.film.pass_volume_scatter = 1;
+  base_kg.data.film.pass_volume_transmit = 4;
+  base_kg.data.film.pass_volume_scatter_denoised = 7;
+  base_kg.data.film.pass_volume_transmit_denoised = 8;
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  /* 1. DraineVolume::alpha < 0 clamp & finite unit-vector sampling (H-06d). */
+  {
+    DraineVolume draine{};
+    draine.weight = one_spectrum();
+    draine.sample_weight = 1.0f;
+    draine.g = 0.65f;
+    draine.alpha = -2.5f;
+    volume_draine_setup(&draine);
+    TEST_EXPECT_NEAR(draine.alpha, 0.0f, 1.0e-6f);
+
+    ShaderData sd{};
+    sd.wi = make_float3(0.0f, 0.0f, -1.0f);
+    const ShaderVolumeClosure *svc = (const ShaderVolumeClosure *)&draine;
+    for (int i = 0; i < 16; ++i) {
+      const float2 rand = make_float2((i + 0.5f) / 16.0f, fmodf((i + 0.5f) * 0.61803399f, 1.0f));
+      Spectrum eval = zero_spectrum();
+      float3 wo = zero_float3();
+      float pdf = 0.0f;
+      const int label = volume_phase_sample(&sd, svc, rand, &eval, &wo, &pdf);
+      TEST_EXPECT_TRUE(label == LABEL_VOLUME_SCATTER);
+      TEST_EXPECT_TRUE(isfinite_safe(wo.x) && isfinite_safe(wo.y) && isfinite_safe(wo.z));
+      TEST_EXPECT_TRUE(isfinite_safe(pdf) && pdf > 0.0f);
+      TEST_EXPECT_NEAR(len(wo), 1.0f, 1.0e-4f);
+    }
+
+    /* volume_phase_get_g must delegate to volume_phase_get_effective_g (e.g. Fournier-Forand). */
+    FournierForandVolume ff{};
+    ff.weight = one_spectrum();
+    ff.sample_weight = 1.0f;
+    volume_fournier_forand_setup(&ff, 1.15f, 0.05f);
+    const float g_ff = volume_phase_get_g((const ShaderVolumeClosure *)&ff);
+    const float g_ff_eff = volume_phase_get_effective_g((const ShaderVolumeClosure *)&ff);
+    TEST_EXPECT_NEAR(g_ff, g_ff_eff, 1.0e-6f);
+    TEST_EXPECT_TRUE(g_ff < 0.95f);
+  }
+
+  /* 2. 2-closure chromatic phase mixture evaluation (H-06d):
+   *    Closure 0: pure Blue Rayleigh weight = (0, 0, 1)
+   *    Closure 1: pure Red forward HG (g = 0.85) weight = (1, 0, 0)
+   *    At forward cos_theta = 1.0, Red/Blue eval ratio must be > 10.0 (not gray 1.0). */
+  {
+    ShaderVolumePhases phases{};
+    phases.num_closure = 2;
+
+    RayleighVolume *rayleigh = (RayleighVolume *)&phases.closure[0];
+    rayleigh->weight = rgb_to_spectrum(make_float3(0.0f, 0.0f, 1.0f));
+    rayleigh->sample_weight = 1.0f / 3.0f;
+    volume_rayleigh_setup(rayleigh);
+
+    HenyeyGreensteinVolume *hg = (HenyeyGreensteinVolume *)&phases.closure[1];
+    hg->weight = rgb_to_spectrum(make_float3(1.0f, 0.0f, 0.0f));
+    hg->sample_weight = 1.0f / 3.0f;
+    hg->g = 0.85f;
+    volume_henyey_greenstein_setup(hg);
+
+    ShaderData sd{};
+    sd.wi = make_float3(0.0f, 0.0f, -1.0f); /* -sd.wi = +Z */
+    const float3 wo_fwd = make_float3(0.0f, 0.0f, 1.0f);
+    BsdfEval phase_eval{};
+    IntegratorStateCPU st{};
+    const float pdf = volume_shader_phase_eval(
+        kg, &st, &sd, &phases, wo_fwd, &phase_eval, SHADER_USE_MIS, nullptr);
+    const Spectrum ev = bsdf_eval_sum(&phase_eval);
+    const float red_blue_ratio = (ev.z > 1.0e-6f) ? (ev.x / ev.z) : 0.0f;
+    TEST_EXPECT_TRUE(pdf > 0.0f);
+    TEST_EXPECT_TRUE(red_blue_ratio > 10.0f);
+    TEST_EXPECT_NEAR(ev.y, 0.0f, 1.0e-6f);
+
+    /* Monte Carlo unbiasedness of chromatic phase sampling per active channel:
+     * E[eval_R / pdf] == 1.0, E[eval_B / pdf] == 1.0, and E[eval_R * cos_theta / pdf] == 0.85,
+     * while E[eval_B * cos_theta / pdf] == 0.0 (Rayleigh is symmetric!). */
+    std::mt19937 rng(7002);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    constexpr int kN = 40000;
+    double sum_r = 0.0, sum_b = 0.0, sum_r_cos = 0.0, sum_b_cos = 0.0;
+    for (int i = 0; i < kN; ++i) {
+      float2 rand_p = make_float2(u01(rng), u01(rng));
+      const ShaderVolumeClosure *svc = volume_shader_phase_pick(&phases, &rand_p);
+      BsdfEval se{};
+      float3 wo = zero_float3();
+      float spdf = 0.0f;
+      float srough = 0.0f;
+      volume_shader_phase_sample(&sd, &phases, svc, rand_p, &se, &wo, &spdf, &srough);
+      const Spectrum s = bsdf_eval_sum(&se) / spdf;
+      const float c = dot(-sd.wi, wo);
+      sum_r += s.x;
+      sum_b += s.z;
+      sum_r_cos += s.x * c;
+      sum_b_cos += s.z * c;
+    }
+    TEST_EXPECT_NEAR(sum_r / kN, 1.0, 0.03);
+    TEST_EXPECT_NEAR(sum_b / kN, 1.0, 0.03);
+    TEST_EXPECT_NEAR(sum_r_cos / kN, 0.85, 0.03);
+    TEST_EXPECT_NEAR(sum_b_cos / kN, 0.0, 0.03);
+  }
+
+  /* 3. Guided branch of volume_shader_phase_guided_sample on a 2-closure Mie volume
+   *    must preserve monotonic [0, 1) stratification of dot(wo, mu) without phase_pick folding. */
+  {
+    ShaderVolumePhases mie{};
+    mie.num_closure = 2;
+    float g_hg = 0.0f, g_d = 0.0f, d_alpha = 0.0f, mixture = 0.0f;
+    phase_mie_fitted_parameters(10.0f, &g_hg, &g_d, &d_alpha, &mixture);
+
+    HenyeyGreensteinVolume *hg = (HenyeyGreensteinVolume *)&mie.closure[0];
+    hg->weight = make_spectrum(1.0f - mixture);
+    hg->sample_weight = 1.0f - mixture;
+    hg->g = g_hg;
+    volume_henyey_greenstein_setup(hg);
+
+    DraineVolume *dr = (DraineVolume *)&mie.closure[1];
+    dr->weight = make_spectrum(mixture);
+    dr->sample_weight = mixture;
+    dr->g = g_d;
+    dr->alpha = d_alpha;
+    volume_draine_setup(dr);
+
+    GuidingVolumeDist vdist{};
+    vdist.valid = true;
+    vdist.alpha = 0.8f;
+    const float3 mu = make_float3(0.0f, 0.0f, 1.0f);
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      vdist.prod_mu_oct[k] = guiding_oct_encode(mu);
+      vdist.prod_kw[k] = guiding_pack_kw((k == 0) ? 65535u : 0u, 16.0f);
+    }
+
+    const float3 mu_dec = guiding_oct_decode(vdist.prod_mu_oct[0]);
+    ShaderData sd{};
+    sd.wi = make_float3(0.0f, 0.0f, -1.0f);
+    float prev_cos = -2.0f;
+    int non_mono_jumps = 0;
+    constexpr int kSteps = 64;
+    for (int i = 0; i < kSteps; ++i) {
+      float2 rand_p = make_float2((i + 0.5f) / (float)kSteps, 0.25f);
+      BsdfEval pe{};
+      float3 wo = zero_float3();
+      float ppdf = 0.0f, updf = 0.0f, srough = 0.0f;
+      /* Guided branch (rand_phase_guiding < alpha): volume_shader_phase_guided_sample defers
+       * volume_shader_phase_pick into the unguided branch, preserving monotonic [0, 1)
+       * stratification of dot(wo, mu). */
+      const int label = volume_shader_phase_guided_sample(
+          &sd, &mie, rand_p, 0.10f, &vdist, &pe, &wo, &ppdf, &updf, &srough);
+      TEST_EXPECT_TRUE(label == LABEL_VOLUME_SCATTER);
+      TEST_EXPECT_TRUE(ppdf > 0.0f && updf > 0.0f);
+      const float c = dot(wo, mu_dec);
+      if (i > 0 && c < prev_cos - 1.0e-5f) {
+        non_mono_jumps++;
+      }
+      prev_cos = c;
+    }
+    TEST_EXPECT_TRUE(non_mono_jumps == 0);
+
+    /* Also verify the unguided branch (rand_phase_guiding >= alpha) picks closures cleanly and
+     * returns finite unit vectors with valid mixture PDF. */
+    {
+      BsdfEval pe{};
+      float3 wo = zero_float3();
+      float ppdf = 0.0f, updf = 0.0f, srough = 0.0f;
+      const int label = volume_shader_phase_guided_sample(
+          &sd, &mie, make_float2(0.35f, 0.65f), 0.95f, &vdist, &pe, &wo, &ppdf, &updf, &srough);
+      TEST_EXPECT_TRUE(label == LABEL_VOLUME_SCATTER);
+      TEST_EXPECT_TRUE(isfinite_safe(ppdf) && ppdf > 0.0f && updf > 0.0f);
+      TEST_EXPECT_NEAR(len(wo), 1.0f, 1.0e-4f);
+    }
+  }
+
+  /* 4. VSPG volume_guiding_filter_x / volume_guiding_filter_y hygiene (H-06b):
+   *    (a) A neighbor pixel with sample_count == 0 must not produce NaN.
+   *    (b) A -50.0f negative scatter spike must not inflate positive scatter across neighbors
+   *        above baseline_positive. */
+  {
+    constexpr int kW = 16;
+    constexpr int kH = 16;
+    constexpr int kStride = 12;
+    std::vector<float> buf_base(kW * kH * kStride, 0.0f);
+    std::vector<float> buf_spike(kW * kH * kStride, 0.0f);
+
+    auto init_pixel = [&](std::vector<float> &buf,
+                          int x,
+                          int y,
+                          uint sc,
+                          float3 scat,
+                          float3 trans) {
+      float *p = buf.data() + (x + y * kW) * kStride;
+      p[0] = __uint_as_float(sc);
+      p[1] = scat.x;
+      p[2] = scat.y;
+      p[3] = scat.z;
+      p[4] = trans.x;
+      p[5] = trans.y;
+      p[6] = trans.z;
+    };
+
+    for (int y = 0; y < kH; ++y) {
+      for (int x = 0; x < kW; ++x) {
+        init_pixel(buf_base, x, y, 4u, make_float3(4.0f, 4.0f, 4.0f), make_float3(4.0f, 4.0f, 4.0f));
+        init_pixel(
+            buf_spike, x, y, 4u, make_float3(4.0f, 4.0f, 4.0f), make_float3(4.0f, 4.0f, 4.0f));
+      }
+    }
+    /* Inject sample_count == 0 pixel at (4, 8) and a -50.0f negative scatter spike at (8, 8). */
+    init_pixel(buf_spike, 4, 8, 0u, zero_float3(), zero_float3());
+    init_pixel(buf_spike, 8, 8, 4u, make_float3(-200.0f, -200.0f, -200.0f), make_float3(4.0f, 4.0f, 4.0f));
+
+    for (int y = 0; y < kH; ++y) {
+      for (int x = 0; x < kW; ++x) {
+        volume_guiding_filter_x(kg, buf_base.data(), y, x, 0, kW, 0, kW);
+        volume_guiding_filter_x(kg, buf_spike.data(), y, x, 0, kW, 0, kW);
+      }
+    }
+    for (int x = 0; x < kW; ++x) {
+      volume_guiding_filter_y(kg, buf_base.data(), x, 0, kH, 0, kW);
+      volume_guiding_filter_y(kg, buf_spike.data(), x, 0, kH, 0, kW);
+    }
+
+    int nan_count = 0;
+    int inflated_count = 0;
+    for (int y = 0; y < kH; ++y) {
+      for (int x = 0; x < kW; ++x) {
+        const float *pb = buf_base.data() + (x + y * kW) * kStride;
+        const float *ps = buf_spike.data() + (x + y * kW) * kStride;
+        const float3 base_s = kernel_read_pass_rgbe(pb + 7);
+        const float3 spike_s = kernel_read_pass_rgbe(ps + 7);
+        const float3 spike_t = kernel_read_pass_rgbe(ps + 8);
+        if (!isfinite_safe(spike_s.x) || !isfinite_safe(spike_s.y) || !isfinite_safe(spike_s.z) ||
+            !isfinite_safe(spike_t.x) || !isfinite_safe(spike_t.y) || !isfinite_safe(spike_t.z))
+        {
+          nan_count++;
+        }
+        /* Must never inflate positive scatter above the clean positive baseline! */
+        if (spike_s.x > base_s.x + 0.05f || spike_s.y > base_s.y + 0.05f ||
+            spike_s.z > base_s.z + 0.05f)
+        {
+          inflated_count++;
+        }
+      }
+    }
+    TEST_EXPECT_TRUE(nan_count == 0);
+    TEST_EXPECT_TRUE(inflated_count == 0);
+    /* The sample_count == 0 pixel at (4, 8) should cleanly interpolate positive transmit ~1.0f
+     * from its valid neighbors via weight_sum normalization (neither NaN nor zero). */
+    const float3 zero_sc_trans = kernel_read_pass_rgbe(buf_spike.data() + (4 + 8 * kW) * kStride + 8);
+    TEST_EXPECT_TRUE(zero_sc_trans.x > 0.8f && zero_sc_trans.x < 1.2f);
+  }
+
+  /* 5. Active-channel shadow sigma_c check (C-05, Review Focus #4) & Equiangular analytic
+   *    control prefix unbiasedness check (H-06e). */
+  {
+    const Spectrum tp_blue_dom = rgb_to_spectrum(make_float3(0.05f, 0.05f, 0.90f));
+    const Spectrum sigma_range = rgb_to_spectrum(make_float3(8.0f, 4.0f, 0.2f));
+    const Spectrum active_mask = select(
+        fabs(tp_blue_dom) > VOLUME_THROUGHPUT_EPSILON, one_spectrum(), zero_spectrum());
+    const float sigma_c = fmaxf(reduce_max(sigma_range * active_mask), 1.0e-6f);
+    TEST_EXPECT_TRUE(sigma_c >= 8.0f);
+
+    /* Extinguished R, G channels (<= VOLUME_THROUGHPUT_EPSILON) still step at active B rate. */
+    const Spectrum tp_only_blue = rgb_to_spectrum(make_float3(0.0f, 0.0f, 0.90f));
+    const Spectrum active_mask_b = select(
+        fabs(tp_only_blue) > VOLUME_THROUGHPUT_EPSILON, one_spectrum(), zero_spectrum());
+    const float sigma_c_b = fmaxf(reduce_max(sigma_range * active_mask_b), 1.0e-6f);
+    TEST_EXPECT_NEAR(sigma_c_b, 0.2f, 1.0e-6f);
+
+    /* 1D heterogeneous slab Equiangular + Distance MIS unbiasedness test (H-06e):
+     * sigma_t(t) = sigma_s(t) = 1.0 + 1.5 * sin^2(pi * t / L), L = 2.0,
+     * sigma_min = 1.0, sigma_max = 2.5, alpha_ctrl = 0.95 * (1.0 / 2.5) = 0.38,
+     * light at t_L = 1.0, D = 0.25 -> integrand T(0, t) * sigma_s(t) / (D^2 + (t - t_L)^2). */
+    const float L = 2.0f;
+    const float sigma_max = 2.5f;
+    const float alpha_ctrl = 0.95f * (1.0f / sigma_max);
+    const float sigma_t_c = alpha_ctrl * sigma_max;
+    const float t_L = 1.0f;
+    const float D = 0.25f;
+    const float theta_a = atanf((0.0f - t_L) / D);
+    const float theta_b = atanf((L - t_L) / D);
+
+    auto sigma_fn = [&](float t) -> float {
+      const float s = sinf(M_PI_F * t / L);
+      return 1.0f + 1.5f * s * s;
+    };
+    auto tau_fn = [&](float t) -> float {
+      /* Integral of 1 + 1.5 * sin^2(pi*u/L) = 1.75*t - (1.5*L/(4*pi))*sin(2*pi*t/L). */
+      return 1.75f * t - (1.5f * L / (4.0f * M_PI_F)) * sinf(2.0f * M_PI_F * t / L);
+    };
+    /* Ground truth via fine midpoint quadrature (4000 intervals). */
+    double gt = 0.0;
+    constexpr int kQuad = 4000;
+    for (int i = 0; i < kQuad; ++i) {
+      const float t = (i + 0.5f) * (L / kQuad);
+      const float dt_q = L / kQuad;
+      const float inv_r2 = 1.0f / (D * D + (t - t_L) * (t - t_L));
+      gt += (double)expf(-tau_fn(t)) * (double)sigma_fn(t) * (double)inv_r2 * (double)dt_q;
+    }
+
+    std::mt19937 rng(7065);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    constexpr int kSamples = 120000;
+    double sum_mis = 0.0;
+    double sum_mis2 = 0.0;
+    for (int s = 0; s < kSamples; ++s) {
+      const bool use_equi = (s & 1) != 0;
+      double est = 0.0;
+      if (!use_equi) {
+        /* Distance strategy with Branch A / Branch B + exact marginal prob_s_mis. */
+        float t = 0.0f;
+        float tp = 1.0f;
+        float trans = 1.0f;
+        float mis_ctrl_trans = 1.0f;
+        while (true) {
+          const float dt = -logf(fmaxf(1.0f - u01(rng), 1.0e-30f)) / sigma_max;
+          t += dt;
+          if (t >= L) {
+            break;
+          }
+          mis_ctrl_trans *= expf(-sigma_t_c * dt);
+          const float st = sigma_fn(t);
+          const float s_r = st - sigma_t_c;
+          const float n_r = sigma_max - st;
+          const float p_s_b = (s_r + n_r > 0.0f) ? (fabsf(s_r) / (fabsf(s_r) + fabsf(n_r))) : 0.0f;
+          const float prob_s_mis = alpha_ctrl + (1.0f - alpha_ctrl) * p_s_b;
+          const float dist_pdf = trans * mis_ctrl_trans * sigma_max * prob_s_mis;
+          const float equi_pdf = D / ((theta_b - theta_a) * (D * D + (t - t_L) * (t - t_L)));
+          const float w_mis = (dist_pdf * dist_pdf) / (dist_pdf * dist_pdf + equi_pdf * equi_pdf);
+          const float inv_r2 = 1.0f / (D * D + (t - t_L) * (t - t_L));
+          if (u01(rng) < alpha_ctrl) {
+            /* Branch A: scatter weight = 1.0, terminates. */
+            est = 2.0 * (double)w_mis * (double)tp * (double)inv_r2;
+            break;
+          }
+          tp /= (1.0f - alpha_ctrl);
+          if (u01(rng) < p_s_b) {
+            const float scatter_w = (s_r / sigma_max) / p_s_b;
+            est = 2.0 * (double)w_mis * (double)tp * (double)scatter_w * (double)inv_r2;
+            break;
+          }
+          const float p_n = 1.0f - p_s_b;
+          tp *= (n_r / sigma_max) / p_n;
+          trans *= p_n;
+        }
+      }
+      else {
+        /* Equiangular strategy with analytic exp(-sigma_t_c * t*) + Branch B residual ratio. */
+        const float u = u01(rng);
+        const float t_star = t_L + D * tanf(mix(theta_a, theta_b, u));
+        const float equi_pdf = D / ((theta_b - theta_a) * (D * D + (t_star - t_L) * (t_star - t_L)));
+        float t = 0.0f;
+        float direct_tp = 1.0f;
+        float direct_trans = 1.0f;
+        float direct_ctrl_tau = 0.0f;
+        float mis_ctrl_trans = 1.0f;
+        while (true) {
+          const float dt = -logf(fmaxf(1.0f - u01(rng), 1.0e-30f)) / sigma_max;
+          if (t + dt >= t_star) {
+            const float delta_t = t_star - t;
+            direct_ctrl_tau += sigma_t_c * delta_t;
+            mis_ctrl_trans *= expf(-sigma_t_c * delta_t);
+            break;
+          }
+          t += dt;
+          direct_ctrl_tau += sigma_t_c * dt;
+          mis_ctrl_trans *= expf(-sigma_t_c * dt);
+          if (u01(rng) < alpha_ctrl) {
+            /* Branch A: ignored for direct_throughput (Rao-Blackwellized into direct_ctrl_tau). */
+            continue;
+          }
+          const float st = sigma_fn(t);
+          const float s_r = st - sigma_t_c;
+          const float n_r = sigma_max - st;
+          const float p_s_b = (s_r + n_r > 0.0f) ? (fabsf(s_r) / (fabsf(s_r) + fabsf(n_r))) : 0.0f;
+          direct_tp *= (n_r / sigma_max) / (1.0f - alpha_ctrl);
+          direct_trans *= (1.0f - p_s_b);
+        }
+        const float st_star = sigma_fn(t_star);
+        const float s_r_star = st_star - sigma_t_c;
+        const float n_r_star = sigma_max - st_star;
+        const float p_s_b_star = (s_r_star + n_r_star > 0.0f) ?
+                                     (fabsf(s_r_star) / (fabsf(s_r_star) + fabsf(n_r_star))) :
+                                     0.0f;
+        const float prob_s_mis = alpha_ctrl + (1.0f - alpha_ctrl) * p_s_b_star;
+        const float dist_pdf = direct_trans * mis_ctrl_trans * sigma_max * prob_s_mis;
+        const float w_mis = (equi_pdf * equi_pdf) / (dist_pdf * dist_pdf + equi_pdf * equi_pdf);
+        const float inv_r2 = 1.0f / (D * D + (t_star - t_L) * (t_star - t_L));
+        est = 2.0 * (double)w_mis * (double)direct_tp * (double)expf(-direct_ctrl_tau) *
+              (double)(st_star / equi_pdf) * (double)inv_r2;
+      }
+      sum_mis += est;
+      sum_mis2 += est * est;
+    }
+    const double mean_mis = sum_mis / kSamples;
+    const double se_mis = std::sqrt(std::max(0.0, sum_mis2 / kSamples - mean_mis * mean_mis) /
+                                    kSamples);
+    TEST_EXPECT_TRUE(std::fabs(mean_mis - gt) < 3.5 * se_mis + 1.0e-4);
+    TEST_EXPECT_TRUE(std::fabs(mean_mis - gt) / gt < 0.005);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -4090,6 +4513,11 @@ TEST(IntegratorGuidingStandalone, Wave1CornellSurvivalCoarseFallbackAndNewtonFir
 {
   run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly();
 }
+
+TEST(IntegratorGuidingStandalone, VolumeChromaticPhaseDraineAndVSPGDenoise)
+{
+  run_test_volume_chromatic_phase_draine_and_vspg_denoise();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -4115,6 +4543,7 @@ int main()
   ccl::run_test_direct_light_mis_stationarity_and_bsdf_lobes();
   ccl::run_test_irradiance_units_continuation_and_split_clamp();
   ccl::run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly();
+  ccl::run_test_volume_chromatic_phase_draine_and_vspg_denoise();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

@@ -59,10 +59,20 @@ ccl_device_inline void write_optical_depth(KernelGlobals kg,
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_VOLUME_PRIMARY_TRANSMIT) {
     kernel_assert(kernel_data.film.pass_volume_majorant != PASS_UNUSED);
 
+    float sample_weight = 1.0f;
+#  if defined(__KERNEL_GUIDING__)
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding)
+    {
+      sample_weight = INTEGRATOR_STATE(state, path, split_clamp_scale);
+    }
+#  endif
     const float optical_depth = INTEGRATOR_STATE(state, path, optical_depth);
     ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
-    film_write_pass_float(buffer + kernel_data.film.pass_volume_majorant, optical_depth);
-    film_write_pass_float(buffer + kernel_data.film.pass_volume_majorant_sample_count, 1.0f);
+    film_write_pass_float(buffer + kernel_data.film.pass_volume_majorant,
+                          optical_depth * sample_weight);
+    film_write_pass_float(buffer + kernel_data.film.pass_volume_majorant_sample_count,
+                          sample_weight);
   }
 }
 

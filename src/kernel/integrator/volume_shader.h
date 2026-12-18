@@ -162,6 +162,7 @@ ccl_device_inline float _volume_shader_phase_eval_mis(
     const float3 wo,
     const ccl_private ShaderVolumeClosure *skip_svc,
     ccl_private BsdfEval *result_eval,
+    Spectrum sum_weight,
     float sum_pdf,
     float sum_sample_weight)
 {
@@ -176,14 +177,15 @@ ccl_device_inline float _volume_shader_phase_eval_mis(
     const Spectrum eval = volume_phase_eval(sd, svc, wo, &phase_pdf);
 
     if (phase_pdf != 0.0f) {
-      bsdf_eval_accum(result_eval, eval * svc->sample_weight);
+      bsdf_eval_accum(result_eval, eval * svc->weight);
       sum_pdf += phase_pdf * svc->sample_weight;
     }
 
+    sum_weight += svc->weight;
     sum_sample_weight += svc->sample_weight;
   }
 
-  bsdf_eval_mul(result_eval, 1.0f / sum_sample_weight);
+  bsdf_eval_mul(result_eval, safe_divide_color(one_spectrum(), sum_weight, 0.0f));
   return (sum_sample_weight > 0.0f) ? sum_pdf / sum_sample_weight : 0.0f;
 }
 
@@ -203,7 +205,8 @@ ccl_device float volume_shader_phase_eval(
 {
   bsdf_eval_init(phase_eval, zero_spectrum());
 
-  float pdf = _volume_shader_phase_eval_mis(sd, phases, wo, nullptr, phase_eval, 0.0f, 0.0f);
+  float pdf = _volume_shader_phase_eval_mis(
+      sd, phases, wo, nullptr, phase_eval, zero_spectrum(), 0.0f, 0.0f);
 
 #  if defined(__KERNEL_GUIDING__)
   if (vol_dist != nullptr && vol_dist->valid) {
@@ -242,9 +245,9 @@ ccl_device int volume_shader_phase_sample(const ccl_private ShaderData *sd,
   if (*pdf != 0.0f) {
     if (phases->num_closure > 1) {
       const float sample_weight = svc->sample_weight;
-      bsdf_eval_init(phase_eval, eval * sample_weight);
+      bsdf_eval_init(phase_eval, eval * svc->weight);
       *pdf = _volume_shader_phase_eval_mis(
-          sd, phases, *wo, svc, phase_eval, *pdf * sample_weight, sample_weight);
+          sd, phases, *wo, svc, phase_eval, svc->weight, *pdf * sample_weight, sample_weight);
     }
     else {
       bsdf_eval_init(phase_eval, eval);
@@ -258,8 +261,7 @@ ccl_device int volume_shader_phase_sample(const ccl_private ShaderData *sd,
 ccl_device int volume_shader_phase_guided_sample(
     const ccl_private ShaderData *sd,
     const ccl_private ShaderVolumePhases *phases,
-    const ccl_private ShaderVolumeClosure *svc,
-    const float2 rand_phase,
+    float2 rand_phase,
     float rand_phase_guiding,
     const ccl_private GuidingVolumeDist *vol_dist,
     ccl_private BsdfEval *phase_eval,
@@ -284,19 +286,32 @@ ccl_device int volume_shader_phase_guided_sample(
   bsdf_eval_init(phase_eval, zero_spectrum());
 
   if (sample_guiding) {
-    *sampled_roughness = 1.0f - fabsf(volume_phase_get_g(svc));
+    float sum_sw = 0.0f;
+    float sum_g = 0.0f;
+    for (int i = 0; i < phases->num_closure; ++i) {
+      const ccl_private ShaderVolumeClosure *svc = &phases->closure[i];
+      const float sw = fmaxf(svc->sample_weight, 0.0f);
+      sum_sw += sw;
+      sum_g += sw * volume_phase_get_g(svc);
+    }
+    const float eff_g = (sum_sw > 0.0f) ? (sum_g / sum_sw) : 0.0f;
+    *sampled_roughness = 1.0f - fabsf(eff_g);
+
     const float guide_pdf = guiding_volume_dist_sample(
         vol_dist, make_float3(rand_phase.x, rand_phase.y, rand_phase_guiding), wo);
 
     if (guide_pdf > 0.0f) {
       *unguided_phase_pdf = _volume_shader_phase_eval_mis(
-          sd, phases, *wo, nullptr, phase_eval, 0.0f, 0.0f);
+          sd, phases, *wo, nullptr, phase_eval, zero_spectrum(), 0.0f, 0.0f);
       *phase_pdf = (guiding_sampling_prob * guide_pdf) +
                    ((1.0f - guiding_sampling_prob) * (*unguided_phase_pdf));
       label = LABEL_VOLUME_SCATTER;
     }
   }
   else {
+    /* Defer phase-closure picking into the unguided branch so guided vMF samples keep un-folded
+     * 2D QMC stratification on multi-closure media (e.g. Mie HG+Draine). */
+    const ccl_private ShaderVolumeClosure *svc = volume_shader_phase_pick(phases, &rand_phase);
     label = volume_shader_phase_sample(
         sd, phases, svc, rand_phase, phase_eval, wo, unguided_phase_pdf, sampled_roughness);
 
