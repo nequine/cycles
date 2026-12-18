@@ -1489,20 +1489,19 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   }
 
   /* Barrier-separated Pass 2 (completed_samples < 0): fine children (IS_FINE != 0) inherit
-   * unmeasured visibility lanes (raw_att == 0) + 0/10 proven-occluded seed from finalized
-   * read-only coarse parent cells (IS_FINE == 0). Because {IS_FINE != 0} and {IS_FINE == 0}
-   * are strictly disjoint and this pass runs after a full CPU/GPU barrier following Pass 1,
-   * there is zero aliasing, zero cross-cell EM race, and guiding_vis_read / light_tree_vis_mask
-   * remain 100% barrier-immutable during SHADE_SURFACE rendering. */
+   * (1) warm-start vMF lobes/irradiance/alpha when still untrained (unconditionally, even with
+   * light tree disabled), and (2) unmeasured visibility lanes (raw_att == 0) + 0/10
+   * proven-occluded seed when light tree is enabled, from finalized read-only coarse parent
+   * cells (IS_FINE == 0). Because {IS_FINE != 0} and {IS_FINE == 0} are strictly disjoint and
+   * this pass runs after a full CPU/GPU barrier following Pass 1, there is zero aliasing, zero
+   * cross-cell EM race, and guiding_cells_read / guiding_vis_read / light_tree_vis_mask remain
+   * 100% barrier-immutable during SHADE_SURFACE rendering. */
   if (completed_samples < 0) {
-    if (!kernel_data.integrator.use_light_tree) {
+    const uint32_t cell_flags = cell->flags;
+    if ((cell_flags & GUIDING_CELL_FLAG_IS_FINE) == 0u) {
       return;
     }
-    const uint32_t vis_flags = cell->flags;
-    if ((vis_flags & GUIDING_CELL_FLAG_IS_FINE) == 0u) {
-      return;
-    }
-    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(vis_flags);
+    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(cell_flags);
     if (coarse_idx >= kernel_data.integrator.guiding_coarse_capacity) {
       return;
     }
@@ -1513,6 +1512,26 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
     }
     const uint32_t fb_idx = fb_plus1 - 1u;
     if (fb_idx >= kernel_data.integrator.guiding_fine_capacity || fb_idx == fine_idx) {
+      return;
+    }
+
+    if ((cell_flags & GUIDING_CELL_FLAG_TRAINED) == 0u) {
+      const ccl_global GuidingReadCell *parent =
+          &kernel_data_array(guiding_cells_read)[fb_idx];
+      if ((parent->flags & GUIDING_CELL_FLAG_TRAINED) != 0u) {
+        for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+          cell->lobes[k] = parent->lobes[k];
+        }
+        cell->irradiance_est = parent->irradiance_est;
+        cell->indirect_irradiance_est = parent->indirect_irradiance_est;
+        cell->guiding_alpha = parent->guiding_alpha;
+        cell->sample_count = fminf(parent->sample_count * 0.25f, 8.0f);
+        cell->flags = (cell_flags | GUIDING_CELL_FLAG_TRAINED) |
+                      (parent->flags & GUIDING_CELL_FLAG_GATED_OFF);
+      }
+    }
+
+    if (!kernel_data.integrator.use_light_tree) {
       return;
     }
     const uint32_t pmask = kernel_data_array(guiding_cells_read)[fb_idx].light_tree_vis_mask;
@@ -1781,41 +1800,19 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
   const float prev_irr_est = cell->irradiance_est;
   const float prev_alpha = cell->guiding_alpha;
 
-  /* Warm-start newly split fine cells from their parent coarse fallback cell if not yet trained. */
-  if (!was_trained && wave_splats < GUIDING_MIN_TRAIN_SPLATS &&
-      (flags & GUIDING_CELL_FLAG_IS_FINE) != 0u)
-  {
-    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(flags);
-    if (coarse_idx < kernel_data.integrator.guiding_coarse_capacity) {
-      const uint32_t fb_plus1 =
-          kernel_data_array(guiding_coarse_read)[coarse_idx].fine_fallback_plus1;
-      if (fb_plus1 != 0u) {
-        const uint32_t fb_idx = fb_plus1 - 1u;
-        if (fb_idx < kernel_data.integrator.guiding_fine_capacity) {
-          const ccl_global GuidingReadCell *parent =
-              &kernel_data_array(guiding_cells_read)[fb_idx];
-          if ((parent->flags & GUIDING_CELL_FLAG_TRAINED) != 0u) {
-            for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-              cell->lobes[k] = parent->lobes[k];
-            }
-            cell->irradiance_est = parent->irradiance_est;
-            cell->indirect_irradiance_est = parent->indirect_irradiance_est;
-            cell->guiding_alpha = parent->guiding_alpha;
-            cell->sample_count = fminf(parent->sample_count * 0.25f, 8.0f);
-            cell->flags = (flags | GUIDING_CELL_FLAG_TRAINED) |
-                          (parent->flags & GUIDING_CELL_FLAG_GATED_OFF);
-          }
-        }
-      }
-    }
-    guiding_em_record_summary(kg, cell, is_sss_cell, false);
+  if (wave_splats == 0u && wave_queries == 0u) {
+    /* Idle / off-screen cell this wave: keep world-space cache warm across camera orbits without
+     * polluting the current-view EM summary (prevents off-screen exterior GATED_OFF cells from
+     * disabling guiding when panning into an interior room). Untrained fine children are
+     * warm-started from finalized parents in barrier-separated Pass 2 (completed_samples < 0). */
     return;
   }
 
-  if (wave_splats == 0u && wave_queries == 0u) {
-    const bool idle_conv = was_trained && ((flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u ||
-                                           cell->sample_count >= 32.0f);
-    guiding_em_record_summary(kg, cell, is_sss_cell, idle_conv);
+  if ((flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u) {
+    /* On-screen touched GATED_OFF cell (marked via num_queries = 1): preserve finalized cache
+     * fields and report into the active-view EM summary so scene-level auto-gating still fires
+     * on open-sky views without atomic contention or cache corruption. */
+    guiding_em_record_summary(kg, cell, is_sss_cell, was_trained);
     return;
   }
 
@@ -2478,12 +2475,15 @@ ccl_device_forceinline void guiding_record_surface_segment(
     if (fine_idx < kernel_data.integrator.guiding_fine_capacity) {
       const ccl_global GuidingReadCell *cur_cell =
           &kernel_data_array(guiding_cells_read)[fine_idx];
+      ccl_global GuidingWriteStats *wstats = &kernel_data_array(guiding_cells_write)[fine_idx];
       if ((cur_cell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
         const uint32_t q_seed = INTEGRATOR_STATE(state, path, rng_pixel) ^
                                 ((uint32_t)INTEGRATOR_STATE(state, path, sample) * 0x9E3779B9u +
                                  (uint32_t)INTEGRATOR_STATE(state, path, bounce));
-        guiding_inc_queries_thinned(
-            &kernel_data_array(guiding_cells_write)[fine_idx], fine_idx, q_seed);
+        guiding_inc_queries_thinned(wstats, fine_idx, q_seed);
+      }
+      else if (atomic_load_uint32(&wstats->num_queries) == 0u) {
+        atomic_store_uint32(&wstats->num_queries, 1u);
       }
 
       /* Multi-bounce indirect bootstrapping (zero double-counting of direct NEE):
@@ -3151,16 +3151,18 @@ ccl_device_forceinline
     if (fine_idx < kernel_data.integrator.guiding_fine_capacity) {
       const ccl_global GuidingReadCell *cur_cell =
           &kernel_data_array(guiding_cells_read)[fine_idx];
+      ccl_global GuidingWriteStats *wstats = &kernel_data_array(guiding_cells_write)[fine_idx];
       if ((cur_cell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
         const uint32_t q_seed = INTEGRATOR_STATE(state, path, rng_pixel) ^
                                 ((uint32_t)INTEGRATOR_STATE(state, path, sample) * 0x9E3779B9u +
                                  (uint32_t)INTEGRATOR_STATE(state, path, bounce));
-        guiding_inc_queries_thinned(
-            &kernel_data_array(guiding_cells_write)[fine_idx], fine_idx, q_seed);
+        guiding_inc_queries_thinned(wstats, fine_idx, q_seed);
       }
-      if (kernel_data_array(guiding_cells_write)[fine_idx].sss_queries == 0u) {
-        atomic_fetch_and_inc_uint32(
-            &kernel_data_array(guiding_cells_write)[fine_idx].sss_queries);
+      else if (atomic_load_uint32(&wstats->num_queries) == 0u) {
+        atomic_store_uint32(&wstats->num_queries, 1u);
+      }
+      if (atomic_load_uint32(&wstats->sss_queries) == 0u) {
+        atomic_store_uint32(&wstats->sss_queries, 1u);
       }
     }
     const float3 delta = P_exit - P_in;
@@ -3213,12 +3215,15 @@ ccl_device_forceinline void guiding_record_volume_segment(
     if (fine_idx < kernel_data.integrator.guiding_fine_capacity) {
       const ccl_global GuidingReadCell *cur_cell =
           &kernel_data_array(guiding_cells_read)[fine_idx];
+      ccl_global GuidingWriteStats *wstats = &kernel_data_array(guiding_cells_write)[fine_idx];
       if ((cur_cell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
         const uint32_t q_seed = INTEGRATOR_STATE(state, path, rng_pixel) ^
                                 ((uint32_t)INTEGRATOR_STATE(state, path, sample) * 0x9E3779B9u +
                                  (uint32_t)INTEGRATOR_STATE(state, path, bounce));
-        guiding_inc_queries_thinned(
-            &kernel_data_array(guiding_cells_write)[fine_idx], fine_idx, q_seed);
+        guiding_inc_queries_thinned(wstats, fine_idx, q_seed);
+      }
+      else if (atomic_load_uint32(&wstats->num_queries) == 0u) {
+        atomic_store_uint32(&wstats->num_queries, 1u);
       }
 
       /* Multi-bounce volume indirect bootstrapping: propagate trained mean spherical indirect

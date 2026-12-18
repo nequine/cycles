@@ -5147,6 +5147,419 @@ static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
   }
 }
 
+static void run_test_pass2_lobe_warmstart_race_free()
+{
+  /* Final Fix Wave Important #1:
+   * Newly split fine children (IS_FINE && !TRAINED) must NOT read parent GuidingReadCell during
+   * Pass 1 (where concurrent threads mutate unsplit parent cells in-place). Instead, Pass 1
+   * leaves untrained fine children with TRAINED == 0, and barrier-separated Pass 2
+   * (completed_samples < 0) warm-starts lobes/irradiance/alpha from finalized read-only coarse
+   * parents unconditionally (both use_light_tree == 0 and use_light_tree == 1), independent of
+   * execution order. */
+  for (int use_lt = 0; use_lt <= 1; ++use_lt) {
+    constexpr uint32_t kCoarseCap = 64u;
+    constexpr uint32_t kFineCap = 256u;
+    std::vector<GuidingCoarseCell> cread(kCoarseCap);
+    std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+    std::vector<GuidingReadCell> fread(kFineCap);
+    std::vector<GuidingWriteStats> fwrite(kFineCap);
+    std::vector<GuidingVisStats> vstats(kFineCap);
+    std::vector<GuidingVisRead> vread(kFineCap);
+    std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+    memset(cread.data(), 0, cread.size() * sizeof(GuidingCoarseCell));
+    memset(cwrite.data(), 0, cwrite.size() * sizeof(GuidingCoarseStats));
+    memset(fread.data(), 0, fread.size() * sizeof(GuidingReadCell));
+    memset(fwrite.data(), 0, fwrite.size() * sizeof(GuidingWriteStats));
+    memset(vstats.data(), 0, vstats.size() * sizeof(GuidingVisStats));
+    memset(vread.data(), 0xFF, vread.size() * sizeof(GuidingVisRead));
+
+    KernelGlobalsCPU base_kg{};
+    base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING |
+                                   (use_lt ? KERNEL_FEATURE_LIGHT_TREE : 0u);
+    base_kg.data.integrator.use_guiding = 1;
+    base_kg.data.integrator.train_guiding = 1;
+    base_kg.data.integrator.use_surface_guiding = 1;
+    base_kg.data.integrator.use_light_tree = use_lt;
+    base_kg.data.integrator.surface_guiding_probability = 0.5f;
+    base_kg.data.integrator.guiding_auto_gate_kl = GUIDING_DEFAULT_GATE_KL;
+    base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+    base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
+    base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+    base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+    base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+    base_kg.guiding_coarse_read.data = cread.data();
+    base_kg.guiding_coarse_read.width = (int)cread.size();
+    base_kg.guiding_coarse_write.data = cwrite.data();
+    base_kg.guiding_coarse_write.width = (int)cwrite.size();
+    base_kg.guiding_cells_read.data = fread.data();
+    base_kg.guiding_cells_read.width = (int)fread.size();
+    base_kg.guiding_cells_write.data = fwrite.data();
+    base_kg.guiding_cells_write.width = (int)fwrite.size();
+    base_kg.guiding_vis_stats.data = vstats.data();
+    base_kg.guiding_vis_stats.width = (int)vstats.size();
+    base_kg.guiding_vis_read.data = vread.data();
+    base_kg.guiding_vis_read.width = (int)vread.size();
+    base_kg.guiding_em_summary.data = summary.data();
+    base_kg.guiding_em_summary.width = (int)summary.size();
+
+    Profiler prof;
+    ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+    KernelGlobals kg = &kg_val;
+
+    const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+    const float3 P_oct0 = make_float3(0.25f, 0.25f, 0.25f);
+    const float3 P_oct1 = make_float3(0.75f, 0.25f, 0.25f);
+    const float3 P_oct2 = make_float3(0.25f, 0.75f, 0.25f);
+
+    /* Create and train coarse parent cell with initial direction dir_old. */
+    const uint32_t h_par = guiding_resolve_cell(kg, P_oct0, N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_par != GUIDING_CELL_INVALID && GUIDING_HANDLE_IS_UNSPLIT(h_par));
+    const uint32_t idx_par = GUIDING_HANDLE_GET_INDEX(h_par);
+    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(fread[idx_par].flags);
+
+    const float3 dir_old = normalize(make_float3(-0.6f, 0.2f, 0.7745966f));
+    const float3 dir_new = normalize(make_float3(-0.45f, 0.35f, 0.8215838f));
+    for (int i = 0; i < 48; ++i) {
+      guiding_splat_radiance(kg, h_par, guiding_oct_encode(dir_old), 4.0f, 4.0f, true);
+    }
+    fwrite[idx_par].num_queries = 48u;
+    if (use_lt) {
+      vstats[idx_par].cluster_bytes[0] = (0x0Fu) | (0xFFu << 8u);
+    }
+    integrator_guiding_update_em(kg, (int)idx_par, 4);
+    integrator_guiding_update_em(kg, (int)idx_par, -1);
+    TEST_EXPECT_TRUE((fread[idx_par].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    const float old_irr = fread[idx_par].irradiance_est;
+
+    /* Partial subdivision: octants 0, 1, 2 split while octants 3..7 stay unsplit so idx_par is
+     * actively mutated in-place during the next EM Pass 1! */
+    const uint32_t oct0 = GUIDING_HANDLE_GET_OCTANT(h_par);
+    const uint32_t h_tmp1 = guiding_resolve_cell(kg, P_oct1, N, false, false, nullptr);
+    const uint32_t h_tmp2 = guiding_resolve_cell(kg, P_oct2, N, false, false, nullptr);
+    const uint32_t oct1 = GUIDING_HANDLE_GET_OCTANT(h_tmp1);
+    const uint32_t oct2 = GUIDING_HANDLE_GET_OCTANT(h_tmp2);
+    cread[coarse_idx].fine_subdiv_mask |= (1u << oct0) | (1u << oct1) | (1u << oct2);
+
+    const uint32_t h_ch0 = guiding_resolve_cell(kg, P_oct0, N, false, true, nullptr);
+    const uint32_t h_ch1 = guiding_resolve_cell(kg, P_oct1, N, false, true, nullptr);
+    const uint32_t h_ch2 = guiding_resolve_cell(kg, P_oct2, N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_ch0 != GUIDING_CELL_INVALID && !GUIDING_HANDLE_IS_UNSPLIT(h_ch0));
+    TEST_EXPECT_TRUE(h_ch1 != GUIDING_CELL_INVALID && !GUIDING_HANDLE_IS_UNSPLIT(h_ch1));
+    TEST_EXPECT_TRUE(h_ch2 != GUIDING_CELL_INVALID && !GUIDING_HANDLE_IS_UNSPLIT(h_ch2));
+    const uint32_t idx_ch0 = GUIDING_HANDLE_GET_INDEX(h_ch0);
+    const uint32_t idx_ch1 = GUIDING_HANDLE_GET_INDEX(h_ch1);
+    const uint32_t idx_ch2 = GUIDING_HANDLE_GET_INDEX(h_ch2);
+    TEST_EXPECT_TRUE(idx_ch0 != idx_par && idx_ch1 != idx_par && idx_ch2 != idx_par);
+
+    /* Next wave:
+     *  - Parent gets bright new splats along dir_new (mutating parent in Pass 1).
+     *  - ch0 and ch1 get < GUIDING_MIN_TRAIN_SPLATS (0 splats, ch0 gets 2 queries) -> warm-start.
+     *  - ch2 gets 32 splats along +Y -> trains itself in Pass 1 and must NOT be overwritten by Pass 2. */
+    for (int i = 0; i < 64; ++i) {
+      guiding_splat_radiance(kg, h_par, guiding_oct_encode(dir_new), 2.0f, 30.0f, true);
+    }
+    fwrite[idx_par].num_queries = 64u;
+    fwrite[idx_ch0].num_queries = 2u;
+
+    const float3 dir_ch2 = normalize(make_float3(0.0f, 0.8f, 0.6f));
+    for (int i = 0; i < 32; ++i) {
+      guiding_splat_radiance(kg, h_ch2, guiding_oct_encode(dir_ch2), 3.0f, 12.0f, true);
+    }
+    fwrite[idx_ch2].num_queries = 32u;
+
+    /* Pass 1 in mixed order: ch0 BEFORE parent, ch1 AFTER parent, ch2 AFTER parent. */
+    integrator_guiding_update_em(kg, (int)idx_ch0, 8);
+    integrator_guiding_update_em(kg, (int)idx_par, 8);
+    integrator_guiding_update_em(kg, (int)idx_ch1, 8);
+    integrator_guiding_update_em(kg, (int)idx_ch2, 8);
+
+    /* CRITICAL INVARIANT: Pass 1 must NEVER read/warm-start from parent!
+     * Both untrained fine children MUST still have TRAINED == 0 before Pass 2. */
+    TEST_EXPECT_TRUE((fread[idx_ch0].flags & GUIDING_CELL_FLAG_TRAINED) == 0u);
+    TEST_EXPECT_TRUE((fread[idx_ch1].flags & GUIDING_CELL_FLAG_TRAINED) == 0u);
+    TEST_EXPECT_TRUE((fread[idx_ch2].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    TEST_EXPECT_TRUE(fread[idx_par].irradiance_est > old_irr * 2.0f);
+    const float ch2_irr_after_p1 = fread[idx_ch2].irradiance_est;
+    const uint32_t ch2_lobe0_mu_after_p1 = fread[idx_ch2].lobes[0].mu_oct;
+
+    /* Barrier-separated Pass 2 in reverse order (ch2, ch1, par, ch0). */
+    integrator_guiding_update_em(kg, (int)idx_ch2, -1);
+    integrator_guiding_update_em(kg, (int)idx_ch1, -1);
+    integrator_guiding_update_em(kg, (int)idx_par, -1);
+    integrator_guiding_update_em(kg, (int)idx_ch0, -1);
+
+    /* Both ch0 and ch1 must now be warm-started bit-identically from the FINALIZED parent! */
+    TEST_EXPECT_TRUE((fread[idx_par].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+    TEST_EXPECT_TRUE(fread[idx_par].guiding_alpha > 0.25f);
+    TEST_EXPECT_TRUE((fread[idx_ch0].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    TEST_EXPECT_TRUE((fread[idx_ch1].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    TEST_EXPECT_TRUE((fread[idx_ch0].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+    TEST_EXPECT_TRUE((fread[idx_ch1].flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u);
+    TEST_EXPECT_NEAR(fread[idx_ch0].irradiance_est, fread[idx_par].irradiance_est, 1.0e-7f);
+    TEST_EXPECT_NEAR(fread[idx_ch1].irradiance_est, fread[idx_par].irradiance_est, 1.0e-7f);
+    TEST_EXPECT_NEAR(
+        fread[idx_ch0].indirect_irradiance_est, fread[idx_par].indirect_irradiance_est, 1.0e-7f);
+    TEST_EXPECT_NEAR(
+        fread[idx_ch1].indirect_irradiance_est, fread[idx_par].indirect_irradiance_est, 1.0e-7f);
+    TEST_EXPECT_NEAR(fread[idx_ch0].guiding_alpha, fread[idx_par].guiding_alpha, 1.0e-7f);
+    TEST_EXPECT_NEAR(fread[idx_ch1].guiding_alpha, fread[idx_par].guiding_alpha, 1.0e-7f);
+    TEST_EXPECT_NEAR(
+        fread[idx_ch0].sample_count, fminf(fread[idx_par].sample_count * 0.25f, 8.0f), 1.0e-6f);
+    TEST_EXPECT_NEAR(fread[idx_ch1].sample_count, fread[idx_ch0].sample_count, 1.0e-7f);
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      TEST_EXPECT_TRUE(fread[idx_ch0].lobes[k].mu_oct == fread[idx_par].lobes[k].mu_oct);
+      TEST_EXPECT_TRUE(fread[idx_ch1].lobes[k].mu_oct == fread[idx_par].lobes[k].mu_oct);
+      TEST_EXPECT_NEAR(fread[idx_ch0].lobes[k].weight, fread[idx_par].lobes[k].weight, 1.0e-7f);
+      TEST_EXPECT_NEAR(fread[idx_ch1].lobes[k].weight, fread[idx_par].lobes[k].weight, 1.0e-7f);
+      TEST_EXPECT_NEAR(fread[idx_ch0].lobes[k].kappa, fread[idx_par].lobes[k].kappa, 1.0e-7f);
+      TEST_EXPECT_NEAR(fread[idx_ch1].lobes[k].kappa, fread[idx_par].lobes[k].kappa, 1.0e-7f);
+    }
+
+    /* Self-trained fine child ch2 must NOT have its lobes/irradiance overwritten by Pass 2. */
+    TEST_EXPECT_NEAR(fread[idx_ch2].irradiance_est, ch2_irr_after_p1, 1.0e-7f);
+    TEST_EXPECT_TRUE(fread[idx_ch2].lobes[0].mu_oct == ch2_lobe0_mu_after_p1);
+
+    /* When use_light_tree == 1, Pass 2 must also inherit visibility lanes for all fine children. */
+    if (use_lt) {
+      TEST_EXPECT_TRUE((fread[idx_ch0].light_tree_vis_mask & 1u) == 0u);
+      TEST_EXPECT_TRUE((fread[idx_ch1].light_tree_vis_mask & 1u) == 0u);
+      TEST_EXPECT_TRUE((fread[idx_ch2].light_tree_vis_mask & 1u) == 0u);
+    }
+
+    /* Also verify GATED_OFF propagation in Pass 2 when parent is GATED_OFF. */
+    const float3 P_gp = make_float3(-4.25f, 0.25f, 0.25f);
+    const uint32_t h_gp = guiding_resolve_cell(kg, P_gp, N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_gp != GUIDING_CELL_INVALID && GUIDING_HANDLE_IS_UNSPLIT(h_gp));
+    const uint32_t idx_gp = GUIDING_HANDLE_GET_INDEX(h_gp);
+    const uint32_t coarse_gp = GUIDING_FLAGS_GET_COARSE(fread[idx_gp].flags);
+    fread[idx_gp].flags |= GUIDING_CELL_FLAG_TRAINED | GUIDING_CELL_FLAG_GATED_OFF;
+    fread[idx_gp].sample_count = 40.0f;
+    fread[idx_gp].guiding_alpha = 0.0f;
+    cread[coarse_gp].fine_subdiv_mask |= (1u << GUIDING_HANDLE_GET_OCTANT(h_gp));
+    const uint32_t h_gc = guiding_resolve_cell(kg, P_gp, N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h_gc != GUIDING_CELL_INVALID && !GUIDING_HANDLE_IS_UNSPLIT(h_gc));
+    const uint32_t idx_gc = GUIDING_HANDLE_GET_INDEX(h_gc);
+    integrator_guiding_update_em(kg, (int)idx_gc, 8);
+    TEST_EXPECT_TRUE((fread[idx_gc].flags & GUIDING_CELL_FLAG_TRAINED) == 0u);
+    integrator_guiding_update_em(kg, (int)idx_gc, -1);
+    TEST_EXPECT_TRUE((fread[idx_gc].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    TEST_EXPECT_TRUE((fread[idx_gc].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
+    TEST_EXPECT_NEAR(fread[idx_gc].guiding_alpha, 0.0f, 1.0e-7f);
+  }
+}
+
+static void run_test_view_scoped_em_summary_and_gated_touch()
+{
+  /* Final Fix Wave Important #2:
+   *  1. Idle off-screen GATED_OFF cells (500 surface + 20 volume with wave_queries == 0 &&
+   *     wave_splats == 0) from a previous camera view must NOT inflate guiding_em_summary when
+   *     the camera pans into an interior room with 60 active cells.
+   *  2. On-screen touched GATED_OFF cells visited by guiding_record_surface_segment /
+   *     guiding_record_volume_segment / guiding_record_bssrdf_exit record a zero-contention
+   *     num_queries = 1 marker, DO report into guiding_em_summary, preserve GATED_OFF and all
+   *     cache fields (irradiance_est, indirect_irradiance_est, guiding_alpha, sample_count),
+   *     and clear num_queries back to 0 after the EM barrier. */
+  constexpr uint32_t kCoarseCap = 4096u;
+  constexpr uint32_t kFineCap = 8192u;
+  std::vector<GuidingCoarseCell> cread(kCoarseCap);
+  std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+  std::vector<GuidingReadCell> fread(kFineCap);
+  std::vector<GuidingWriteStats> fwrite(kFineCap);
+  std::vector<GuidingVisStats> vstats(kFineCap);
+  std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+  memset(cread.data(), 0, cread.size() * sizeof(GuidingCoarseCell));
+  memset(cwrite.data(), 0, cwrite.size() * sizeof(GuidingCoarseStats));
+  memset(fread.data(), 0, fread.size() * sizeof(GuidingReadCell));
+  memset(fwrite.data(), 0, fwrite.size() * sizeof(GuidingWriteStats));
+  memset(vstats.data(), 0, vstats.size() * sizeof(GuidingVisStats));
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.use_volume_guiding = 1;
+  base_kg.data.integrator.surface_guiding_probability = 0.5f;
+  base_kg.data.integrator.volume_guiding_probability = 0.5f;
+  base_kg.data.integrator.guiding_auto_gate_kl = GUIDING_DEFAULT_GATE_KL;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-100.0f, -100.0f, -100.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+  base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_em_summary.data = summary.data();
+  base_kg.guiding_em_summary.width = (int)summary.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+
+  /* Populate 500 off-screen GATED_OFF exterior surface cells (distinct coarse voxels). */
+  std::vector<float3> ext_surf_pts;
+  std::vector<uint32_t> ext_surf_indices;
+  ext_surf_pts.reserve(500);
+  ext_surf_indices.reserve(500);
+  for (int i = 0; i < 500; ++i) {
+    const float3 P = make_float3(-80.0f + (float)(i % 25) * 2.0f,
+                                 -80.0f + (float)(i / 25) * 2.0f,
+                                 0.25f);
+    const uint32_t h = guiding_resolve_cell(kg, P, N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h != GUIDING_CELL_INVALID);
+    if (h == GUIDING_CELL_INVALID) {
+      continue;
+    }
+    const uint32_t idx = GUIDING_HANDLE_GET_INDEX(h);
+    fread[idx].flags |= GUIDING_CELL_FLAG_TRAINED | GUIDING_CELL_FLAG_GATED_OFF;
+    fread[idx].sample_count = 48.0f;
+    fread[idx].irradiance_est = 3.5f;
+    fread[idx].indirect_irradiance_est = 1.25f;
+    fread[idx].guiding_alpha = 0.0f;
+    ext_surf_pts.push_back(P);
+    ext_surf_indices.push_back(idx);
+  }
+
+  /* Populate 20 off-screen GATED_OFF exterior volume cells. */
+  std::vector<float3> ext_vol_pts;
+  std::vector<uint32_t> ext_vol_indices;
+  for (int i = 0; i < 20; ++i) {
+    const float3 P = make_float3(40.0f + (float)i * 2.0f, -60.0f, 2.25f);
+    const uint32_t h = guiding_resolve_cell(kg, P, zero_float3(), true, true, nullptr);
+    TEST_EXPECT_TRUE(h != GUIDING_CELL_INVALID);
+    if (h == GUIDING_CELL_INVALID) {
+      continue;
+    }
+    const uint32_t idx = GUIDING_HANDLE_GET_INDEX(h);
+    fread[idx].flags |= GUIDING_CELL_FLAG_TRAINED | GUIDING_CELL_FLAG_GATED_OFF;
+    fread[idx].sample_count = 48.0f;
+    fread[idx].irradiance_est = 2.75f;
+    fread[idx].indirect_irradiance_est = 0.90f;
+    fread[idx].guiding_alpha = 0.0f;
+    ext_vol_pts.push_back(P);
+    ext_vol_indices.push_back(idx);
+  }
+
+  /* Pan into an interior room with 60 active guided surface cells (all off-screen cells stay idle). */
+  const float3 door_dir = normalize(make_float3(0.65f, -0.35f, 0.6745369f));
+  for (int i = 0; i < 60; ++i) {
+    const float3 P = make_float3(10.0f + (float)(i % 10) * 2.0f,
+                                 20.0f + (float)(i / 10) * 2.0f,
+                                 0.25f);
+    const uint32_t h = guiding_resolve_cell(kg, P, N, false, true, nullptr);
+    TEST_EXPECT_TRUE(h != GUIDING_CELL_INVALID);
+    if (h == GUIDING_CELL_INVALID) {
+      continue;
+    }
+    const uint32_t idx = GUIDING_HANDLE_GET_INDEX(h);
+    for (int s = 0; s < 24; ++s) {
+      guiding_splat_radiance(kg, h, guiding_oct_encode(door_dir), 3.0f, 12.0f, true);
+    }
+    fwrite[idx].num_queries = 24u;
+  }
+
+  /* Run EM Pass 1 + Pass 2 over entire table (simulating camera pan with warm read table). */
+  for (uint32_t i = 0; i < kFineCap; ++i) {
+    integrator_guiding_update_em(kg, (int)i, 8);
+  }
+  for (uint32_t i = 0; i < kFineCap; ++i) {
+    integrator_guiding_update_em(kg, (int)i, -1);
+  }
+
+  /* 1. Off-screen GATED_OFF exterior cells MUST NOT pollute the interior EM summary! */
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SURF_TRAINED] == 60u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SURF_GATED_OFF] == 0u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_VOL_TRAINED] == 0u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_VOL_GATED_OFF] == 0u);
+
+  /* 2. Now simulate camera looking back at on-screen GATED_OFF cells:
+   *    guiding_record_surface_segment & guiding_record_volume_segment must mark num_queries = 1,
+   *    EM must report them in summary, preserve GATED_OFF & all cache fields, and clear num_queries. */
+  std::fill(summary.begin(), summary.end(), 0u);
+
+  IntegratorStateCPU st_s{};
+  st_s.path.flag = 0u;
+  st_s.guiding.prev_cell_idx = GUIDING_CELL_INVALID;
+  st_s.guiding.prev_trans_over_pdf = 0.0f;
+  ShaderData sd_s{};
+  sd_s.P = ext_surf_pts[0];
+  sd_s.N = N;
+  sd_s.shader_flag = 0;
+  sd_s.runtime_flag = 0;
+  guiding_record_surface_segment(kg, &st_s, &sd_s);
+  const uint32_t touched_s = ext_surf_indices[0];
+  TEST_EXPECT_TRUE(fwrite[touched_s].num_queries == 1u);
+  /* Second visit to the same GATED_OFF cell must stay idempotent at 1 (zero atomic contention). */
+  guiding_record_surface_segment(kg, &st_s, &sd_s);
+  TEST_EXPECT_TRUE(fwrite[touched_s].num_queries == 1u);
+
+  IntegratorStateCPU st_v{};
+  st_v.path.flag = 0u;
+  st_v.guiding.prev_cell_idx = GUIDING_CELL_INVALID;
+  st_v.guiding.prev_trans_over_pdf = 0.0f;
+  guiding_record_volume_segment(kg, &st_v, ext_vol_pts[0], make_float3(0.0f, 0.0f, -1.0f));
+  const uint32_t touched_v = ext_vol_indices[0];
+  TEST_EXPECT_TRUE(fwrite[touched_v].num_queries == 1u);
+  guiding_record_volume_segment(kg, &st_v, ext_vol_pts[0], make_float3(0.0f, 0.0f, -1.0f));
+  TEST_EXPECT_TRUE(fwrite[touched_v].num_queries == 1u);
+
+  /* Also verify guiding_record_bssrdf_exit marks a touched GATED_OFF cell for SSS summary. */
+  IntegratorStateCPU st_sss{};
+  st_sss.path.flag = 0u;
+  st_sss.subsurface.entry_tp_avg = 1.0f;
+  guiding_record_bssrdf_exit(
+      kg, &st_sss, ext_vol_pts[1], ext_vol_pts[1] + make_float3(0.0f, 0.0f, 0.1f), N, one_spectrum());
+  const uint32_t touched_sss = ext_vol_indices[1];
+  TEST_EXPECT_TRUE(fwrite[touched_sss].num_queries == 1u);
+  TEST_EXPECT_TRUE(fwrite[touched_sss].sss_queries == 1u);
+
+  for (uint32_t i = 0; i < kFineCap; ++i) {
+    integrator_guiding_update_em(kg, (int)i, 16);
+  }
+  for (uint32_t i = 0; i < kFineCap; ++i) {
+    integrator_guiding_update_em(kg, (int)i, -1);
+  }
+
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SURF_TRAINED] == 1u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SURF_GATED_OFF] == 1u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SURF_CONVERGED] == 1u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_VOL_TRAINED] == 1u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_VOL_GATED_OFF] == 1u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_VOL_CONVERGED] == 1u);
+  TEST_EXPECT_TRUE(summary[GUIDING_EM_SUMMARY_SSS_ACTIVE] == 1u);
+
+  /* Touched GATED_OFF cells must preserve GATED_OFF, irradiance_est, alpha, sample_count,
+   * and clear num_queries back to 0. */
+  TEST_EXPECT_TRUE((fread[touched_s].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
+  TEST_EXPECT_NEAR(fread[touched_s].guiding_alpha, 0.0f, 1.0e-7f);
+  TEST_EXPECT_NEAR(fread[touched_s].irradiance_est, 3.5f, 1.0e-7f);
+  TEST_EXPECT_NEAR(fread[touched_s].indirect_irradiance_est, 1.25f, 1.0e-7f);
+  TEST_EXPECT_NEAR(fread[touched_s].sample_count, 48.0f, 1.0e-7f);
+  TEST_EXPECT_TRUE(fwrite[touched_s].num_queries == 0u);
+
+  TEST_EXPECT_TRUE((fread[touched_v].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
+  TEST_EXPECT_NEAR(fread[touched_v].guiding_alpha, 0.0f, 1.0e-7f);
+  TEST_EXPECT_NEAR(fread[touched_v].irradiance_est, 2.75f, 1.0e-7f);
+  TEST_EXPECT_NEAR(fread[touched_v].indirect_irradiance_est, 0.90f, 1.0e-7f);
+  TEST_EXPECT_NEAR(fread[touched_v].sample_count, 48.0f, 1.0e-7f);
+  TEST_EXPECT_TRUE(fwrite[touched_v].num_queries == 0u);
+
+  TEST_EXPECT_TRUE((fread[touched_sss].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
+  TEST_EXPECT_TRUE(fwrite[touched_sss].num_queries == 0u);
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -5247,6 +5660,16 @@ TEST(IntegratorGuidingStandalone, VisSplitKernelDeterminismAgingAndHairReg)
 {
   run_test_vis_split_kernel_determinism_aging_and_hair_reg();
 }
+
+TEST(IntegratorGuidingStandalone, Pass2LobeWarmstartRaceFree)
+{
+  run_test_pass2_lobe_warmstart_race_free();
+}
+
+TEST(IntegratorGuidingStandalone, ViewScopedEMSummaryAndGatedTouch)
+{
+  run_test_view_scoped_em_summary_and_gated_touch();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -5274,6 +5697,8 @@ int main()
   ccl::run_test_wave1_cornell_survival_coarse_fallback_and_newton_firefly();
   ccl::run_test_volume_chromatic_phase_draine_and_vspg_denoise();
   ccl::run_test_vis_split_kernel_determinism_aging_and_hair_reg();
+  ccl::run_test_pass2_lobe_warmstart_race_free();
+  ccl::run_test_view_scoped_em_summary_and_gated_touch();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;
