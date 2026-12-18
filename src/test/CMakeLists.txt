@@ -75,3 +75,14 @@ if(WITH_GTESTS)
   set(INC_SYS "")
   blender_add_test_suite_executable(cycles "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 endif()
+
+if(NOT WITH_GTESTS)
+  add_executable(cycles_integrator_guiding_test integrator_guiding_test.cpp)
+  target_compile_definitions(cycles_integrator_guiding_test PRIVATE CYCLES_GUIDING_STANDALONE_MAIN)
+  target_link_libraries(cycles_integrator_guiding_test PRIVATE cycles_kernel_cpu cycles_util ${TBB_LIBRARIES})
+  set_target_properties(cycles_integrator_guiding_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+  )
+  add_test(NAME cycles_integrator_guiding_test COMMAND cycles_integrator_guiding_test)
+endif()

@@ -408,7 +408,7 @@ add_subdirectory(subd)
 add_subdirectory(util)
 
 # TODO(sergey): Make this to work with standalone repository.
-if(WITH_GTESTS)
+if(WITH_GTESTS OR BUILD_TESTING)
   add_subdirectory(test)
 endif()
 
