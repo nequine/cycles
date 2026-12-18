@@ -125,7 +125,9 @@ ccl_device_inline Spectrum bsdf_eval_pass_glossy_weight(const ccl_private BsdfEv
 
 ccl_device_forceinline void film_clamp_light(KernelGlobals kg,
                                              ccl_private Spectrum *L,
-                                             const int bounce)
+                                             const int bounce,
+                                             const float split_clamp_scale = 1.0f,
+                                             const uint32_t path_flag = 0u)
 {
 #ifdef __KERNEL_DEBUG_NAN__
   if (!isfinite_safe(*L)) {
@@ -138,12 +140,22 @@ ccl_device_forceinline void film_clamp_light(KernelGlobals kg,
   *L = ensure_finite(*L);
 
 #ifdef __CLAMP_SAMPLE__
-  const float limit = (bounce > 0) ? kernel_data.integrator.sample_clamp_indirect :
-                                     kernel_data.integrator.sample_clamp_direct;
-  const float sum = reduce_add(fabs(*L));
-  if (sum > limit) {
-    *L *= limit / sum;
+  const bool is_indirect = (bounce > 0) || ((path_flag & PATH_RAY_VOLUME_PASS) != 0u);
+  const float base_limit = is_indirect ? kernel_data.integrator.sample_clamp_indirect :
+                                         kernel_data.integrator.sample_clamp_direct;
+  if (base_limit < FLT_MAX) {
+    const float scale = (split_clamp_scale > 0.0f) ? split_clamp_scale : 1.0f;
+    const float limit = base_limit * scale;
+    const float sum = reduce_add(fabs(*L));
+    if (sum > limit) {
+      *L *= limit / sum;
+    }
   }
+#else
+  (void)kg;
+  (void)bounce;
+  (void)split_clamp_scale;
+  (void)path_flag;
 #endif
 }
 
@@ -492,13 +504,31 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
 {
   /* The throughput for shadow paths already contains the light shader evaluation. */
   Spectrum contribution = INTEGRATOR_STATE(state, shadow_path, throughput);
-  film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, shadow_path, bounce));
 
   ccl_global float *buffer = film_pass_pixel_render_buffer_shadow(kg, state, render_buffer);
 
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, shadow_path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
   const int sample = INTEGRATOR_STATE(state, shadow_path, sample);
+
+  float split_clamp_scale = 1.0f;
+#if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
+    split_clamp_scale = INTEGRATOR_STATE(state, shadow_guiding, split_clamp_scale);
+  }
+#endif
+  const uint32_t clamp_flag =
+      (path_flag & PATH_RAY_SHADOW_FOR_LIGHT_LINKING) ?
+          ((path_flag & PATH_RAY_VOLUME_PASS) |
+           ((path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) ? PATH_RAY_VOLUME_PASS : 0u)) :
+          0u;
+  film_clamp_light(kg,
+                   &contribution,
+                   INTEGRATOR_STATE(state, shadow_path, bounce),
+                   split_clamp_scale,
+                   clamp_flag);
 
   /* Ambient occlusion. */
   if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
@@ -635,11 +665,27 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
                                              ccl_global float *ccl_restrict render_buffer)
 {
   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L;
-  film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
 
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+
+  float split_clamp_scale = 1.0f;
+#if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
+    split_clamp_scale = INTEGRATOR_STATE(state, path, split_clamp_scale);
+  }
+#endif
+  const uint32_t clamp_flag =
+      (path_flag & PATH_RAY_VOLUME_PASS) |
+      ((path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) ? PATH_RAY_VOLUME_PASS : 0u);
+  film_clamp_light(kg,
+                   &contribution,
+                   INTEGRATOR_STATE(state, path, bounce) - 1,
+                   split_clamp_scale,
+                   clamp_flag);
 
   if (is_transparent_background_ray) {
     film_write_transparent(kg, path_flag, transparent, buffer);
@@ -665,12 +711,28 @@ ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
                                                   const int lightgroup = LIGHTGROUP_NONE)
 {
   Spectrum contribution = L;
-  film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
 
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   const int sample = INTEGRATOR_STATE(state, path, sample);
+
+  float split_clamp_scale = 1.0f;
+#if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
+    split_clamp_scale = INTEGRATOR_STATE(state, path, split_clamp_scale);
+  }
+#endif
+  const uint32_t clamp_flag =
+      (path_flag & PATH_RAY_VOLUME_PASS) |
+      ((path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) ? PATH_RAY_VOLUME_PASS : 0u);
+  film_clamp_light(kg,
+                   &contribution,
+                   INTEGRATOR_STATE(state, path, bounce) - 1,
+                   split_clamp_scale,
+                   clamp_flag);
 
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
   film_write_emission_or_background_pass(
@@ -685,12 +747,28 @@ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
                                                    const int lightgroup = LIGHTGROUP_NONE)
 {
   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L * mis_weight;
-  film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
 
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   const int sample = INTEGRATOR_STATE(state, path, sample);
+
+  float split_clamp_scale = 1.0f;
+#if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
+    split_clamp_scale = INTEGRATOR_STATE(state, path, split_clamp_scale);
+  }
+#endif
+  const uint32_t clamp_flag =
+      (path_flag & PATH_RAY_VOLUME_PASS) |
+      ((path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) ? PATH_RAY_VOLUME_PASS : 0u);
+  film_clamp_light(kg,
+                   &contribution,
+                   INTEGRATOR_STATE(state, path, bounce) - 1,
+                   split_clamp_scale,
+                   clamp_flag);
 
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
   film_write_emission_or_background_pass(

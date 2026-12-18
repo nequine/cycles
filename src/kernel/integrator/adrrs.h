@@ -437,7 +437,7 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
     if (cell_trained && cell_samples >= ADRRS_MIN_REF_SAMPLES && has_non_delta_bsdf &&
         surf.albedo > 1.0e-4f && surf.rough_weight_frac >= 0.5f)
     {
-      const float C_est = avg_tp * fmaxf(surf.albedo, 0.10f) * cell_irr;
+      const float C_est = avg_tp * fmaxf(surf.albedo, 0.04f) * cell_irr;
       INTEGRATOR_STATE_WRITE(state, guiding, adrrs_ref_energy) = fmaxf(C_est,
                                                                        ADRRS_MIN_REF_ENERGY);
     }
@@ -471,7 +471,7 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
     return out;
   }
 
-  const float eff_albedo = fmaxf(surf.albedo, 0.10f);
+  const float eff_albedo = fmaxf(surf.albedo, 0.04f);
   /* Pre-NEE RR terminates both direct and indirect at this vertex -> use total irradiance. */
   const float C_est = avg_tp * eff_albedo * cell_irr;
   const float ratio = C_est / ref_E;
@@ -627,6 +627,7 @@ ccl_device_inline void adrrs_snapshot_cpu_state(KernelGlobals kg,
   dst->continuation_probability = state->path.continuation_probability;
   dst->throughput = state->path.throughput;
   dst->unguided_throughput = state->path.unguided_throughput;
+  dst->split_clamp_scale = state->path.split_clamp_scale;
   dst->pass_diffuse_weight = state->path.pass_diffuse_weight;
   dst->pass_glossy_weight = state->path.pass_glossy_weight;
   dst->denoising_feature_throughput = state->path.denoising_feature_throughput;
@@ -701,6 +702,7 @@ ccl_device_inline void adrrs_restore_cpu_state(KernelGlobals kg,
   state->path.continuation_probability = src->continuation_probability;
   state->path.throughput = src->throughput;
   state->path.unguided_throughput = src->unguided_throughput;
+  state->path.split_clamp_scale = src->split_clamp_scale;
   state->path.pass_diffuse_weight = src->pass_diffuse_weight;
   state->path.pass_glossy_weight = src->pass_glossy_weight;
   state->path.denoising_feature_throughput = src->denoising_feature_throughput;

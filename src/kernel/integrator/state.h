@@ -96,6 +96,7 @@ struct IntegratorSplitBranchCPU {
   float continuation_probability;
   PackedSpectrum throughput;
   float unguided_throughput;
+  float split_clamp_scale;
   PackedSpectrum pass_diffuse_weight;
   PackedSpectrum pass_glossy_weight;
   PackedSpectrum denoising_feature_throughput;

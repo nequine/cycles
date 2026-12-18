@@ -43,6 +43,7 @@
 #include "kernel/integrator/adrrs.h"
 #include "kernel/integrator/path_state.h"
 #include "kernel/integrator/surface_shader.h"
+#include "kernel/film/light_passes.h"
 #include "kernel/light/tree.h"
 
 CCL_NAMESPACE_BEGIN
@@ -3079,6 +3080,227 @@ static void run_test_tier2_precision_and_coherence()
   }
 }
 
+static void run_test_irradiance_units_continuation_and_split_clamp()
+{
+  constexpr uint32_t kCoarseCap = 64u;
+  constexpr uint32_t kFineCap = 256u;
+  std::vector<GuidingCoarseCell> cread(kCoarseCap);
+  std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+  std::vector<GuidingReadCell> fread(kFineCap);
+  std::vector<GuidingWriteStats> fwrite(kFineCap);
+  std::vector<GuidingVisStats> vstats(kFineCap);
+  std::vector<GuidingVisRead> vread(kFineCap);
+  std::vector<uint> summary(GUIDING_EM_SUMMARY_SIZE, 0u);
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.use_direct_light = 1;
+  base_kg.data.integrator.use_guiding_direct_light = 1;
+  base_kg.data.integrator.use_guiding_mis_weights = 0;
+  base_kg.data.integrator.use_guiding_adrrs = 1;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.surface_guiding_probability = 0.5f;
+  base_kg.data.integrator.guiding_auto_gate_kl = 0.42f;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+  base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+  base_kg.data.integrator.sample_clamp_direct = FLT_MAX;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_vis_read.data = vread.data();
+  base_kg.guiding_vis_read.width = (int)vread.size();
+  base_kg.guiding_em_summary.data = summary.data();
+  base_kg.guiding_em_summary.width = (int)summary.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 N_up = make_float3(0.0f, 1.0f, 0.0f);
+  const uint32_t oct_N = guiding_oct_encode(N_up);
+
+  /* 1. Dark surface (albedo = 0.10) receiving unit direct irradiance (E_dir = 5.0 ->
+   *    shadow_tp = 0.50) + indirect irradiance (E_ind = 1.0 via two 0.5 splats):
+   *    cell.irradiance_est must converge within 5% of 6.0 (not 1.5 or halved 0.75) and
+   *    adrrs_ref_energy must lock within 5% of 0.10 * 6.0 = 0.60 (not ~0.075). */
+  const uint32_t h_dark = guiding_resolve_cell(
+      kg, make_float3(0.25f, 0.25f, 0.25f), N_up, false, true, nullptr);
+  TEST_EXPECT_TRUE(h_dark != GUIDING_CELL_INVALID);
+  const uint32_t idx_dark = GUIDING_HANDLE_GET_INDEX(h_dark);
+
+  constexpr int kDarkQueries = 64;
+  for (int i = 0; i < kDarkQueries; ++i) {
+    IntegratorStateCPU st{};
+    st.path.rng_pixel = (uint32_t)(i * 97 + 11);
+    st.path.bounce = 0;
+    st.path.throughput = make_spectrum(1.0f);
+    st.guiding.current_cell_idx = h_dark;
+    st.shadow.shadow_path.bounce = 0;
+    st.shadow.shadow_path.flag = 0u;
+    st.shadow.shadow_path.rng_pixel = (uint32_t)(i * 131 + 7);
+    st.shadow.shadow_path.throughput = make_spectrum(0.50f); /* albedo 0.10 * E_dir 5.0 */
+    st.shadow.shadow_guiding.parent_cell_idx = GUIDING_CELL_INVALID;
+    st.shadow.shadow_guiding.parent_splat_scale = 0.0f;
+    st.shadow.shadow_guiding.bounce0_inv_albedo = 1.0f / fmaxf(0.10f, 0.04f);
+    guiding_record_light_tree_attempt(kg, &st, &st.shadow, 1u);
+    guiding_record_direct_light(kg, &st.shadow);
+
+    /* Two indirect splats summing to E_ind = 1.0 per query (NEE + bootstrap). */
+    guiding_splat_radiance(kg, h_dark, oct_N, 5.0f, M_PI_F * 0.5f, true);
+    guiding_splat_radiance(kg, h_dark, oct_N, 5.0f, M_PI_F * 0.5f, true);
+  }
+  fwrite[idx_dark].num_queries = (uint32_t)kDarkQueries;
+  integrator_guiding_update_em(kg, (int)idx_dark, 4);
+  TEST_EXPECT_TRUE((fread[idx_dark].flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+  TEST_EXPECT_NEAR(fread[idx_dark].irradiance_est, 6.0f, 6.0f * 0.05f);
+  TEST_EXPECT_NEAR(fread[idx_dark].indirect_irradiance_est, 1.0f, 0.05f);
+
+  ShaderData sd_dark{};
+  sd_dark.num_closure = 1;
+  sd_dark.runtime_flag = SR_BSDF | SR_BSDF_HAS_EVAL;
+  sd_dark.closure[0].type = CLOSURE_BSDF_DIFFUSE_ID;
+  sd_dark.closure[0].weight = make_spectrum(0.10f);
+  sd_dark.closure[0].sample_weight = 0.10f;
+
+  IntegratorStateCPU st_dark{};
+  RNGState rng_dark{17u, 0u, 4};
+  st_dark.path.throughput = make_spectrum(1.0f);
+  st_dark.path.unguided_throughput = 1.0f;
+  st_dark.path.bounce = 0;
+  st_dark.path.flag = 0u;
+  st_dark.guiding.current_cell_idx = h_dark;
+  st_dark.guiding.adrrs_ref_energy = 0.0f;
+  (void)adrrs_evaluate_surface_continuation(kg, &st_dark, &sd_dark, &rng_dark);
+  TEST_EXPECT_NEAR(st_dark.guiding.adrrs_ref_energy, 0.60f, 0.60f * 0.05f);
+
+  /* Verify shadow-catcher matte pass is rejected by guiding_record_direct_light. */
+  {
+    const float irr_before = fwrite[idx_dark].sum_irradiance;
+    const uint32_t splats_before = fwrite[idx_dark].num_splats;
+    IntegratorStateCPU sc_st{};
+    sc_st.shadow.shadow_path.bounce = 0;
+    sc_st.shadow.shadow_path.flag = PATH_RAY_SHADOW_CATCHER_PASS;
+    sc_st.shadow.shadow_path.throughput = make_spectrum(1000.0f);
+    sc_st.shadow.shadow_guiding.nee_cell_and_cluster = (1u << 26u) | idx_dark;
+    sc_st.shadow.shadow_guiding.bounce0_inv_albedo = 10.0f;
+    sc_st.shadow.shadow_guiding.parent_cell_idx = h_dark;
+    sc_st.shadow.shadow_guiding.parent_wi_oct = oct_N;
+    sc_st.shadow.shadow_guiding.parent_hit_dist = 2.0f;
+    sc_st.shadow.shadow_guiding.parent_splat_scale = 1.0f;
+    guiding_record_direct_light(kg, &sc_st.shadow);
+    TEST_EXPECT_NEAR(fwrite[idx_dark].sum_irradiance, irr_before, 1.0e-6f);
+    TEST_EXPECT_TRUE(fwrite[idx_dark].num_splats == splats_before);
+  }
+
+  /* 2. Dual-splat cell (100 queries, each triggering NEE splat E=2.0 + bootstrap splat E=1.0):
+   *    indirect_irradiance_est must converge to 3.0 +- 0.15 (not halved to 1.5). */
+  const uint32_t h_dual = guiding_resolve_cell(
+      kg, make_float3(2.25f, 0.25f, 0.25f), N_up, false, true, nullptr);
+  TEST_EXPECT_TRUE(h_dual != GUIDING_CELL_INVALID);
+  const uint32_t idx_dual = GUIDING_HANDLE_GET_INDEX(h_dual);
+  for (int i = 0; i < 100; ++i) {
+    guiding_splat_radiance(kg, h_dual, oct_N, 4.0f, M_PI_F * 2.0f, true);
+    guiding_splat_radiance(kg, h_dual, oct_N, 4.0f, M_PI_F * 1.0f, true);
+  }
+  fwrite[idx_dual].num_queries = 100u;
+  integrator_guiding_update_em(kg, (int)idx_dual, 4);
+  TEST_EXPECT_NEAR(fread[idx_dual].indirect_irradiance_est, 3.0f, 0.15f);
+  TEST_EXPECT_NEAR(fread[idx_dual].irradiance_est, 3.0f, 0.15f);
+
+  /* 3. 50% RR termination (p_cont = 0.5) after guiding_record_surface_bounce:
+   *    guiding_record_continuation_probability must scale surviving splats by 2.0 so
+   *    irradiance_est remains unbiased (4.0 +- 0.25, not 2.0). Also verify RR-terminated
+   *    emissive paths (PATH_RAY_TERMINATE_ON_NEXT_SURFACE) do not double-splat and volume
+   *    transmission weights > 1.0 are preserved without [0, 1] upper clamping. */
+  const uint32_t h_rr = guiding_resolve_cell(
+      kg, make_float3(4.25f, 0.25f, 0.25f), N_up, false, true, nullptr);
+  TEST_EXPECT_TRUE(h_rr != GUIDING_CELL_INVALID);
+  const uint32_t idx_rr = GUIDING_HANDLE_GET_INDEX(h_rr);
+  constexpr int kRRQueries = 200;
+  for (int i = 0; i < kRRQueries; ++i) {
+    IntegratorStateCPU st{};
+    st.path.flag = 0u;
+    st.path.continuation_probability = 0.5f;
+    st.isect.t = 3.0f;
+    st.guiding.current_cell_idx = h_rr;
+    guiding_record_surface_bounce(
+        kg, &st, one_spectrum(), 1.0f, N_up, N_up, make_float2(1.0f, 1.0f), 1.0f);
+    guiding_record_continuation_probability(kg, &st, 0.5f);
+    if ((i & 1) == 0) {
+      /* 50% survivors record radiance L = 4*pi (unit-albedo E = 4.0 un-RR'd). */
+      guiding_record_surface_emission(kg, &st, make_spectrum(4.0f * M_PI_F), 1.0f, 0.0f);
+    }
+    /* 50% terminated paths die in intersect_closest without splatting. */
+  }
+  fwrite[idx_rr].num_queries = (uint32_t)kRRQueries;
+  integrator_guiding_update_em(kg, (int)idx_rr, 4);
+  TEST_EXPECT_NEAR(fread[idx_rr].irradiance_est, 4.0f, 0.25f);
+
+  {
+    /* Verify RR-terminated emissive path (PATH_RAY_TERMINATE_ON_NEXT_SURFACE, p_cont=0.5)
+     * does not splat in guiding_record_surface_emission (preventing 2x double-splat). */
+    const uint32_t splats_before = fwrite[idx_rr].num_splats;
+    IntegratorStateCPU st_term{};
+    st_term.path.flag = PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
+    st_term.path.continuation_probability = 0.5f;
+    st_term.isect.t = 3.0f;
+    st_term.guiding.prev_cell_idx = h_rr;
+    st_term.guiding.prev_wi_oct = oct_N;
+    st_term.guiding.prev_trans_over_pdf = 2.0f;
+    guiding_record_surface_emission(kg, &st_term, make_spectrum(4.0f * M_PI_F), 1.0f, 0.0f);
+    TEST_EXPECT_TRUE(fwrite[idx_rr].num_splats == splats_before);
+  }
+
+  {
+    IntegratorStateCPU st_vol{};
+    st_vol.path.flag = 0u;
+    st_vol.guiding.prev_trans_over_pdf = 2.0f;
+    guiding_record_volume_transmission(kg, &st_vol, make_float3(2.5f, 2.5f, 2.5f));
+    TEST_EXPECT_NEAR(st_vol.guiding.prev_trans_over_pdf, 5.0f, 1.0e-5f);
+  }
+
+  /* 4. Split-invariant film_clamp_light + volume-scatter forward indirect clamping:
+   *    On a 4-way split branch (split_clamp_scale = 0.25f, sample_clamp_indirect = 30.0f),
+   *    each branch clamps at 7.5f so 4 identical bright branches sum to 30.0f (matching unsplit
+   *    baseline 30.0f, instead of 120.0f). Forward emitter hits after bounce-0 volume scatter
+   *    (bounce == 0, PATH_RAY_VOLUME_PASS) must clamp as indirect (30.0f, not FLT_MAX). */
+  kg_val.data.integrator.sample_clamp_direct = FLT_MAX;
+  kg_val.data.integrator.sample_clamp_indirect = 30.0f;
+  Spectrum split_sum = zero_spectrum();
+  for (int b = 0; b < 4; ++b) {
+    Spectrum branch_L = make_spectrum(20.0f); /* reduce_add = 60.0f */
+    film_clamp_light(kg, &branch_L, 1, 0.25f, 0u);
+    TEST_EXPECT_NEAR(reduce_add(fabs(branch_L)), 7.5f, 1.0e-5f);
+    split_sum += branch_L;
+  }
+  Spectrum unsplit_L = make_spectrum(80.0f);
+  film_clamp_light(kg, &unsplit_L, 1, 1.0f, 0u);
+  TEST_EXPECT_NEAR(reduce_add(fabs(unsplit_L)), 30.0f, 1.0e-5f);
+  TEST_EXPECT_NEAR(reduce_add(fabs(split_sum)), reduce_add(fabs(unsplit_L)), 1.0e-5f);
+
+  Spectrum vol_fwd_L = make_spectrum(20.0f);
+  film_clamp_light(kg, &vol_fwd_L, 0, 1.0f, PATH_RAY_VOLUME_PASS);
+  TEST_EXPECT_NEAR(reduce_add(fabs(vol_fwd_L)), 30.0f, 1.0e-5f);
+
+  Spectrum dir_L = make_spectrum(20.0f);
+  film_clamp_light(kg, &dir_L, 0, 1.0f, 0u);
+  TEST_EXPECT_NEAR(reduce_add(fabs(dir_L)), 60.0f, 1.0e-5f);
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -3159,6 +3381,11 @@ TEST(IntegratorGuidingStandalone, DirectLightMISStationarityAndBSDFLobes)
 {
   run_test_direct_light_mis_stationarity_and_bsdf_lobes();
 }
+
+TEST(IntegratorGuidingStandalone, IrradianceUnitsContinuationAndSplitClamp)
+{
+  run_test_irradiance_units_continuation_and_split_clamp();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -3182,6 +3409,7 @@ int main()
   ccl::run_test_tier2_precision_and_coherence();
   ccl::run_test_surface_ris_glossy_variance_and_weight_guard();
   ccl::run_test_direct_light_mis_stationarity_and_bsdf_lobes();
+  ccl::run_test_irradiance_units_continuation_and_split_clamp();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

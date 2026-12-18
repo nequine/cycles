@@ -129,4 +129,9 @@ KERNEL_STRUCT_MEMBER(shadow_guiding, float, parent_hit_dist, KERNEL_FEATURE_PATH
 KERNEL_STRUCT_MEMBER(shadow_guiding, float, parent_splat_scale, KERNEL_FEATURE_PATH_GUIDING)
 /* Packed P3.2 NEE visibility cell & cluster: bits 26..31 = cluster_code (1..63), bits 0..25 = fine_idx. */
 KERNEL_STRUCT_MEMBER(shadow_guiding, uint32_t, nee_cell_and_cluster, KERNEL_FEATURE_PATH_GUIDING)
+/* Inverse surface albedo (and unlit throughput) to demodulate bounce-0 direct NEE into
+ * unit-albedo incident irradiance units matching guiding_splat_radiance(). */
+KERNEL_STRUCT_MEMBER(shadow_guiding, float, bounce0_inv_albedo, KERNEL_FEATURE_PATH_GUIDING)
+/* Cumulative ADRRS split factor (prod 1/K_b) inherited from main path for split-invariant clamping. */
+KERNEL_STRUCT_MEMBER(shadow_guiding, float, split_clamp_scale, KERNEL_FEATURE_PATH_GUIDING)
 KERNEL_STRUCT_END(shadow_guiding)

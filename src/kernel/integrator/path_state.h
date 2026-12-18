@@ -70,6 +70,7 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
       kernel_data.integrator.use_guiding)
   {
     INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = 1.0f;
+    INTEGRATOR_STATE_WRITE(state, path, split_clamp_scale) = 1.0f;
     INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = 0xFFFFFFFFu;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = 0xFFFFFFFFu;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_wi_oct) = 0u;

@@ -306,7 +306,7 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
   {
     const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
     const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
-    const float unlit_avg = average(unlit_throughput);
+    const float unlit_avg = average(fabs(unlit_throughput));
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = prev_h;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_wi_oct) = INTEGRATOR_STATE(
         state, guiding, prev_wi_oct);
@@ -317,6 +317,9 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
             (prev_scale / unlit_avg) :
             0.0f;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
+        state, path, split_clamp_scale);
   }
 #endif
 
@@ -693,6 +696,17 @@ ccl_device
 
   if (mnee_vertex_count == 0) {
     guiding_record_light_tree_attempt(kg, state, shadow_state, ls.vis_cluster_code);
+#if defined(__KERNEL_GUIDING__)
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding && kernel_data.integrator.train_guiding &&
+        INTEGRATOR_STATE(state, path, bounce) == 0)
+    {
+      const float surf_albedo = adrrs_surface_albedo_estimate(sd);
+      const float unlit_avg = average(fabs(INTEGRATOR_STATE(state, path, throughput)));
+      const float denom = fmaxf(surf_albedo, 0.04f) * fmaxf(unlit_avg, 0.04f);
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f / denom;
+    }
+#endif
   }
 
   if (is_transmission) {
@@ -1045,6 +1059,14 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
   if (kernel_data.kernel_features & KERNEL_FEATURE_AO_ADDITIVE) {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, unshadowed_throughput) = ao_weight;
   }
+#  if defined(__KERNEL_GUIDING__)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding)
+  {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
+        state, path, split_clamp_scale);
+  }
+#  endif
 }
 #endif /* defined(__AO__) */
 
@@ -1154,6 +1176,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
     }
     if (adrrs.rr_inv_weight != 1.0f) {
       INTEGRATOR_STATE_WRITE(state, path, throughput) *= adrrs.rr_inv_weight;
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) *= adrrs.rr_inv_weight;
     }
 
     GuidingSurfaceDist guiding_dist;
@@ -1179,6 +1202,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #if defined(__KERNEL_GUIDING__)
       if (adrrs.rr_inv_weight != 1.0f) {
         INTEGRATOR_STATE_WRITE(state, path, throughput) /= adrrs.rr_inv_weight;
+        INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) /= adrrs.rr_inv_weight;
       }
 #endif
       return LABEL_CACHE_MISS;
@@ -1226,6 +1250,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
     if (actual_splits > 1) {
       const float inv_splits = 1.0f / (float)actual_splits;
       INTEGRATOR_STATE_WRITE(state, path, throughput) *= inv_splits;
+      INTEGRATOR_STATE_WRITE(state, path, split_clamp_scale) *= inv_splits;
 #  ifdef __DENOISING_FEATURES__
       if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DENOISING_FEATURES) {
         const Spectrum dft = INTEGRATOR_STATE(state, path, denoising_feature_throughput);

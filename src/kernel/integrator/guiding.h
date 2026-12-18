@@ -1642,9 +1642,11 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
     return;
   }
 
-  /* Update irradiance estimates (ADRRS + multi-bounce bootstrap). */
+  /* Update irradiance estimates (ADRRS + multi-bounce bootstrap).
+   * Normalize per-query (not per-splat) whenever wave_queries > 0 so dual NEE + bootstrap splats
+   * from a single path vertex do not halve irradiance_est and indirect_irradiance_est. */
   const float old_n = cell->sample_count;
-  const float new_n = fmaxf((float)wave_queries, (float)wave_splats);
+  const float new_n = (wave_queries > 0u) ? fmaxf((float)wave_queries, 1.0f) : (float)wave_splats;
   const float forget = (old_n > 0.0f) ?
                            powf(old_n / fmaxf(old_n + new_n, 1.0f), GUIDING_EM_FORGET_POWER - 1.0f) :
                            0.0f;
@@ -2206,7 +2208,9 @@ ccl_device_forceinline void guiding_record_surface_segment(
   if (!kernel_data.integrator.use_guiding) {
     return;
   }
-  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+  if ((INTEGRATOR_STATE(state, path, flag) &
+       (PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) != 0u)
+  {
     INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
     return;
   }
@@ -2377,8 +2381,17 @@ ccl_device_forceinline void guiding_record_surface_emission(
   if (!kernel_data.integrator.train_guiding || !kernel_data.integrator.use_guiding_direct_light) {
     return;
   }
-  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  if ((path_flag & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
     return;
+  }
+  /* If RR terminated this path on an emissive surface (0 < p_cont < 1), surviving paths already
+   * carry 1/p_cont in prev_trans_over_pdf -> skip terminated paths so emission is not over-counted. */
+  if ((path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) != 0u) {
+    const float p_cont = float(INTEGRATOR_STATE(state, path, continuation_probability));
+    if (p_cont > 0.0f && p_cont < 1.0f) {
+      return;
+    }
   }
   const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
   const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
@@ -2443,7 +2456,7 @@ ccl_device_forceinline void guiding_record_direct_light(
     return;
   }
   const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
-  if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
+  if (path_flag & (PATH_RAY_SHADOW_FOR_AO | PATH_RAY_SHADOW_CATCHER_PASS)) {
     return;
   }
 
@@ -2468,7 +2481,12 @@ ccl_device_forceinline void guiding_record_direct_light(
       if (INTEGRATOR_STATE(state, shadow_path, bounce) == 0) {
         const ccl_global GuidingReadCell *dcell = &kernel_data_array(guiding_cells_read)[cell_idx];
         if ((dcell->flags & GUIDING_CELL_FLAG_GATED_OFF) == 0u) {
-          const float dir_lum = average(shadow_tp);
+          /* Demodulate bounce-0 shadow throughput by surface albedo (and unlit throughput) so
+           * sum_irradiance stays in unit-albedo incident irradiance units (E_dir + E_ind)
+           * matching guiding_splat_radiance() and keeping adrrs_ref_energy linear in rho_0. */
+          const float inv_albedo = INTEGRATOR_STATE(state, shadow_guiding, bounce0_inv_albedo);
+          const float eff_inv_albedo = (inv_albedo > 0.0f) ? inv_albedo : 1.0f;
+          const float dir_lum = average(shadow_tp) * eff_inv_albedo;
           if (isfinite_safe(dir_lum) && dir_lum > 1.0e-8f) {
             ccl_global GuidingWriteStats *dwstats =
                 &kernel_data_array(guiding_cells_write)[cell_idx];
@@ -3036,8 +3054,11 @@ ccl_device_forceinline void guiding_record_volume_transmission(
   }
   const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
   if (prev_scale > 0.0f) {
-    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) =
-        prev_scale * clamp(average(transmittance_weight), 0.0f, 1.0f);
+    /* Preserve unbiased volume transmission / ratio-tracking weights > 1.0 (no [0, 1] upper cap). */
+    const float tw = fmaxf(average(transmittance_weight), 0.0f);
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = isfinite_safe(tw) ?
+                                                                      (prev_scale * tw) :
+                                                                      0.0f;
   }
 #endif
 }
@@ -3054,8 +3075,15 @@ ccl_device_forceinline void guiding_record_volume_emission(
   {
     return;
   }
-  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  if ((path_flag & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
     return;
+  }
+  if ((path_flag & PATH_RAY_TERMINATE_IN_NEXT_VOLUME) != 0u) {
+    const float p_cont = float(INTEGRATOR_STATE(state, path, continuation_probability));
+    if (p_cont > 0.0f && p_cont < 1.0f) {
+      return;
+    }
   }
   const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
   const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
@@ -3076,6 +3104,23 @@ ccl_device_forceinline void guiding_record_continuation_probability(
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const float continuation_probability)
 {
+#if defined(__KERNEL_GUIDING__)
+  if (!(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
+      !kernel_data.integrator.train_guiding)
+  {
+    return;
+  }
+  if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
+    return;
+  }
+  if (continuation_probability > 0.0f && continuation_probability < 1.0f) {
+    const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+    if (prev_scale > 0.0f) {
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) =
+          prev_scale * (1.0f / fmaxf(continuation_probability, 0.05f));
+    }
+  }
+#endif
 }
 
 ccl_device_forceinline void guiding_write_debug_passes(

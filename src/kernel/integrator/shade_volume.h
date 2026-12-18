@@ -3529,7 +3529,7 @@ ccl_device_forceinline void integrate_volume_direct_light(
   {
     const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
     const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
-    const float unlit_avg = average(unlit_throughput);
+    const float unlit_avg = average(fabs(unlit_throughput));
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = prev_h;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_wi_oct) = INTEGRATOR_STATE(
         state, guiding, prev_wi_oct);
@@ -3541,6 +3541,9 @@ ccl_device_forceinline void integrate_volume_direct_light(
             0.0f;
     /* Keep volume cells at 0xFFFFFFFFu visibility mask so volume Light-Tree MIS stays exact. */
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
+        state, path, split_clamp_scale);
   }
 #  endif
 
