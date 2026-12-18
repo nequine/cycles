@@ -1408,6 +1408,11 @@ void PathTraceWorkGPU::guiding_run_em_step(const int completed_samples, uint32_t
   if (dispatch_fine > 0) {
     const DeviceKernelArguments args(&dispatch_fine, &completed_samples);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM, dispatch_fine, args);
+    /* Barrier-separated Pass 2: newly split fine children inherit unmeasured parent visibility
+     * lanes from finalized read-only coarse parents without cross-cell EM races. */
+    const int inherit_pass = -1;
+    const DeviceKernelArguments inherit_args(&dispatch_fine, &inherit_pass);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_GUIDING_UPDATE_EM, dispatch_fine, inherit_args);
   }
   if (out_summary && have_summary) {
     vector<uint8_t> summary_storage;

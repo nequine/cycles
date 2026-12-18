@@ -421,8 +421,7 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
                                               const uint32_t kl,
                                               const uint32_t kh,
                                               const uint32_t init_flags,
-                                              const bool allow_insert,
-                                              const uint32_t parent_fb_idx = GUIDING_CELL_INVALID)
+                                              const bool allow_insert)
 {
 #if defined(__KERNEL_GUIDING__)
   const uint32_t cap = kernel_data.integrator.guiding_fine_capacity;
@@ -459,56 +458,7 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
           &cell->key_lo, GUIDING_KEY_EMPTY, GUIDING_KEY_LOCKED);
       if (prev == GUIDING_KEY_EMPTY) {
         cell->flags = init_flags;
-        uint32_t init_vis_mask = 0xFFFFFFFFu;
-        /* Inherit barrier-immutable parent visibility at split creation (under exclusive
-         * GUIDING_KEY_LOCKED before release-publish), eliminating cross-cell EM races while
-         * preserving parent occlusion on Wave 1 of a newly split fine child. */
-        if (parent_fb_idx != GUIDING_CELL_INVALID && parent_fb_idx < cap &&
-            parent_fb_idx != idx && kernel_data.integrator.use_light_tree)
-        {
-          const uint32_t pmask = table[parent_fb_idx].light_tree_vis_mask;
-          if (pmask != 0xFFFFFFFFu) {
-            init_vis_mask = pmask;
-            ccl_global GuidingVisStats *cvstats = &kernel_data_array(guiding_vis_stats)[idx];
-#  ifndef __KERNEL_GPU__
-            if (kg->guiding_vis_read.data != nullptr)
-#  endif
-            {
-              const GuidingVisRead pvis = kernel_data_array(guiding_vis_read)[parent_fb_idx];
-              kernel_data_array(guiding_vis_read)[idx] = pvis;
-              for (uint32_t w = 0u; w < 8u; ++w) {
-                const uint32_t rw = w >> 1u;
-                const uint32_t nib4 = (pvis.words[rw] >> ((w & 1u) * 16u)) & 0xFFFFu;
-                uint32_t seed_w = 0u;
-                for (uint32_t lane = 0u; lane < 4u; ++lane) {
-                  if (((nib4 >> (lane * 4u)) & 0xFu) == 0u) {
-                    seed_w |= (GUIDING_VIS_MIN_MISSES << (lane * 8u));
-                  }
-                }
-                if (seed_w != 0u) {
-                  atomic_store_uint32(&cvstats->cluster_bytes[w], seed_w);
-                }
-              }
-            }
-#  ifndef __KERNEL_GPU__
-            else {
-              for (uint32_t w = 0u; w < 8u; ++w) {
-                const uint32_t nib = (~pmask >> (w * 4u)) & 0xFu;
-                if (nib != 0u) {
-                  uint32_t seed_w = 0u;
-                  for (uint32_t lane = 0u; lane < 4u; ++lane) {
-                    if ((nib & (1u << lane)) != 0u) {
-                      seed_w |= (GUIDING_VIS_MIN_MISSES << (lane * 8u));
-                    }
-                  }
-                  atomic_store_uint32(&cvstats->cluster_bytes[w], seed_w);
-                }
-              }
-            }
-#  endif
-          }
-        }
-        cell->light_tree_vis_mask = init_vis_mask;
+        cell->light_tree_vis_mask = 0xFFFFFFFFu;
         cell->irradiance_est = 0.0f;
         cell->sample_count = 0.0f;
         cell->guiding_alpha = 0.0f;
@@ -593,10 +543,7 @@ ccl_device_noinline uint32_t guiding_resolve_cell(KernelGlobals kg,
     uint32_t f_lo, f_hi;
     guiding_pack_key(fx, fy, fz, lod, n_oct6, is_volume, true, &f_lo, &f_hi);
     const uint32_t init_flags = GUIDING_FLAGS_PACK(is_volume, true, lod, coarse_idx);
-    const uint32_t fb_plus1 = atomic_load_uint32(&coarse->fine_fallback_plus1);
-    const uint32_t parent_fb_idx = (fb_plus1 != 0u) ? (fb_plus1 - 1u) : GUIDING_CELL_INVALID;
-    const uint32_t fine_idx = guiding_probe_fine(
-        kg, f_lo, f_hi, init_flags, allow_insert, parent_fb_idx);
+    const uint32_t fine_idx = guiding_probe_fine(kg, f_lo, f_hi, init_flags, allow_insert);
     if (fine_idx != GUIDING_CELL_INVALID) {
       if (out_center) {
         *out_center = grid_min + make_float3((float)fx + 0.5f, (float)fy + 0.5f, (float)fz + 0.5f) *
@@ -1541,6 +1488,119 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
     return;
   }
 
+  /* Barrier-separated Pass 2 (completed_samples < 0): fine children (IS_FINE != 0) inherit
+   * unmeasured visibility lanes (raw_att == 0) + 0/10 proven-occluded seed from finalized
+   * read-only coarse parent cells (IS_FINE == 0). Because {IS_FINE != 0} and {IS_FINE == 0}
+   * are strictly disjoint and this pass runs after a full CPU/GPU barrier following Pass 1,
+   * there is zero aliasing, zero cross-cell EM race, and guiding_vis_read / light_tree_vis_mask
+   * remain 100% barrier-immutable during SHADE_SURFACE rendering. */
+  if (completed_samples < 0) {
+    if (!kernel_data.integrator.use_light_tree) {
+      return;
+    }
+    const uint32_t vis_flags = cell->flags;
+    if ((vis_flags & GUIDING_CELL_FLAG_IS_FINE) == 0u) {
+      return;
+    }
+    const uint32_t coarse_idx = GUIDING_FLAGS_GET_COARSE(vis_flags);
+    if (coarse_idx >= kernel_data.integrator.guiding_coarse_capacity) {
+      return;
+    }
+    const uint32_t fb_plus1 =
+        kernel_data_array(guiding_coarse_read)[coarse_idx].fine_fallback_plus1;
+    if (fb_plus1 == 0u) {
+      return;
+    }
+    const uint32_t fb_idx = fb_plus1 - 1u;
+    if (fb_idx >= kernel_data.integrator.guiding_fine_capacity || fb_idx == fine_idx) {
+      return;
+    }
+    const uint32_t pmask = kernel_data_array(guiding_cells_read)[fb_idx].light_tree_vis_mask;
+    if (pmask == 0xFFFFFFFFu) {
+      return;
+    }
+
+    GuidingVisRead pvis = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+    bool have_vis_read = true;
+#  ifndef __KERNEL_GPU__
+    if (kg->guiding_vis_read.data == nullptr) {
+      have_vis_read = false;
+      for (uint32_t c = 0u; c < 32u; ++c) {
+        if ((pmask & (1u << c)) == 0u) {
+          pvis.words[c >> 3u] &= ~(0xFu << ((c & 7u) * 4u));
+        }
+      }
+    }
+    else
+#  endif
+    {
+      pvis = kernel_data_array(guiding_vis_read)[fb_idx];
+    }
+
+    uint32_t cmask = cell->light_tree_vis_mask;
+    GuidingVisRead cvis = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+    if (cmask != 0xFFFFFFFFu) {
+      if (have_vis_read) {
+        cvis = kernel_data_array(guiding_vis_read)[fine_idx];
+      }
+      else {
+        for (uint32_t c = 0u; c < 32u; ++c) {
+          if ((cmask & (1u << c)) == 0u) {
+            cvis.words[c >> 3u] &= ~(0xFu << ((c & 7u) * 4u));
+          }
+        }
+      }
+    }
+
+    ccl_global GuidingVisStats *vstats = &kernel_data_array(guiding_vis_stats)[fine_idx];
+    bool any_inherited = false;
+    for (uint32_t w = 0u; w < 8u; ++w) {
+      uint32_t word = vstats->cluster_bytes[w];
+      bool word_modified = false;
+      const uint32_t rw = w >> 1u;
+      const uint32_t rshift_base = (w & 1u) * 16u;
+      for (uint32_t lane = 0u; lane < 4u; ++lane) {
+        const uint32_t raw_att = (word >> (lane * 8u)) & 0x0Fu;
+        if (raw_att != 0u) {
+          continue;
+        }
+        const uint32_t nshift = rshift_base + lane * 4u;
+        const uint32_t pq = (pvis.words[rw] >> nshift) & 0xFu;
+        if (pq < 15u) {
+          const uint32_t c = w * 4u + lane;
+          cvis.words[rw] = (cvis.words[rw] & ~(0xFu << nshift)) | (pq << nshift);
+          cmask &= ~(1u << c);
+          any_inherited = true;
+          if (pq == 0u) {
+            word = (word & ~(0xFFu << (lane * 8u))) | (GUIDING_VIS_MIN_MISSES << (lane * 8u));
+            word_modified = true;
+          }
+        }
+      }
+      if (word_modified) {
+        vstats->cluster_bytes[w] = word;
+      }
+    }
+
+    if (any_inherited) {
+      uint32_t min_q = 15u;
+      uint32_t max_q = 0u;
+      for (uint32_t c = 0u; c < 32u; ++c) {
+        const uint32_t q = (cvis.words[c >> 3u] >> ((c & 7u) * 4u)) & 0xFu;
+        min_q = min(min_q, q);
+        max_q = max(max_q, q);
+      }
+      if (min_q == max_q) {
+        cmask = 0xFFFFFFFFu;
+      }
+      else if (have_vis_read) {
+        kernel_data_array(guiding_vis_read)[fine_idx] = cvis;
+      }
+      cell->light_tree_vis_mask = cmask;
+    }
+    return;
+  }
+
   /* P3.2 / Tier 2.3 4-Bit Fractional Light-Tree Visibility Sketch M-Step:
    * Update immutable read-table bitmask + 32x4-bit fractional visibility nibbles BEFORE any early
    * returns for vMF splats, so bounce-0 direct-light and KL-gated cells still prune occluded and
@@ -1556,8 +1616,8 @@ ccl_device void integrator_guiding_update_em(KernelGlobals kg,
      * sqrt(p_i)/sqrt(p_j) allocation between partially- and fully-visible clusters while
      * maintaining the full 20:1 pruning contrast against proven-occluded (0/10+) clusters
      * even when a visible light shares a light-tree leaf with occluded neighbors.
-     * Strictly per-cell (no cross-cell reads/writes): parent occlusion is inherited from
-     * barrier-immutable GuidingVisRead at fine-child creation inside guiding_probe_fine(). */
+     * Strictly per-cell (no cross-cell reads/writes); fine children inherit unmeasured parent
+     * lanes in barrier-separated Pass 2 (completed_samples < 0). */
     float raw_w[32];
     uint8_t raw_state[32]; /* 0 = untested (q=15), 1 = proven occluded (q=0), 2 = pas>0, 3 = 0-pass soft */
     float max_vis_w = 0.0f;
@@ -2287,7 +2347,8 @@ ccl_device_forceinline bool guiding_is_single_vis_cluster(
     return (kernel_data.integrator.num_distant_lights == 0 && !kernel_data.background.use_mis);
   }
   if (cluster_code == 63u && kernel_data.integrator.num_distant_lights > 0 &&
-      !kernel_data.background.use_mis)
+      !kernel_data.background.use_mis &&
+      !(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING))
   {
 #  ifndef __KERNEL_GPU__
     if (kg->light_tree_nodes.data != nullptr && kg->light_tree_nodes.width > 0) {

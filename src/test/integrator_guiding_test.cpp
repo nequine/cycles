@@ -4941,7 +4941,8 @@ static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
   guiding_record_light_tree_attempt(kg, &st_sm, &st_sm.shadow, 63u);
   TEST_EXPECT_TRUE(((vstats[idx_sun_mesh].cluster_bytes[7] >> 24u) & 0xFFu) == 1u);
 
-  /* 1 Sun ONLY (empty local subtree: root.vis_mask == 0x80000000): code=63 bypasses cleanly. */
+  /* 1 Sun ONLY (empty local subtree: root.vis_mask == 0x80000000): code=63 bypasses cleanly
+   * when light linking is inactive, and does NOT bypass when KERNEL_FEATURE_LIGHT_LINKING is set. */
   const uint32_t h_sun_only = guiding_resolve_cell(
       kg, make_float3(8.5f, 2.5f, 0.5f), make_float3(0.0f, 0.0f, 1.0f), false, true, nullptr);
   TEST_EXPECT_TRUE(h_sun_only != GUIDING_CELL_INVALID);
@@ -4953,6 +4954,13 @@ static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
   TEST_EXPECT_TRUE(vstats[idx_sun_only].cluster_bytes[7] == 0u);
   TEST_EXPECT_TRUE((st_so.shadow.shadow_guiding.nee_cell_and_cluster &
                     GUIDING_VIS_ATTEMPT_RECORDED_BIT) == 0u);
+
+  kg_inst.data.kernel_features |= KERNEL_FEATURE_LIGHT_LINKING;
+  guiding_record_light_tree_attempt(kg, &st_so, &st_so.shadow, 63u);
+  TEST_EXPECT_TRUE(((vstats[idx_sun_only].cluster_bytes[7] >> 24u) & 0xFFu) == 1u);
+  TEST_EXPECT_TRUE((st_so.shadow.shadow_guiding.nee_cell_and_cluster &
+                    GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u);
+  kg_inst.data.kernel_features &= ~KERNEL_FEATURE_LIGHT_LINKING;
 
   kg_inst.light_tree_nodes.data = nullptr;
   kg_inst.light_tree_nodes.width = 0;
@@ -5018,10 +5026,14 @@ static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
   /* 3d. Rightmost local subtree cap when has_distant == true: code 31 -> bit 30 (0x40000000u). */
   TEST_EXPECT_TRUE(guiding_cluster_code_to_mask(31u, true) == 0x40000000u);
 
-  /* 3e. Parallel-safe parent visibility inheritance (Important #2):
-   *     A newly split fine child inherits barrier-immutable parent light_tree_vis_mask +
-   *     GuidingVisRead + 0/10 vstats seed at creation (Wave 1), and EM execution is strictly
-   *     per-cell (order-independent whether parent runs before or after child, or concurrently). */
+  /* 3e. Barrier-separated parallel-safe parent visibility inheritance (Fix Round 2 Critical):
+   *     - Mid-wave guiding_probe_fine() MUST keep light_tree_vis_mask == 0xFFFFFFFFu and leave
+   *       guiding_vis_read[idx] and vstats[idx] completely untouched (100% barrier-immutable
+   *       during SHADE_SURFACE rendering across Metal/CUDA relaxed atomics).
+   *     - At the EM barrier, Pass 1 (completed_samples > 0) updates every cell strictly per-cell
+   *       in any order, followed after a full barrier by Pass 2 (completed_samples == -1) where
+   *       disjoint fine children (IS_FINE != 0) inherit unmeasured parent lanes (raw_att == 0)
+   *       and 0/10 proven-occluded seed from finalized read-only coarse parents (IS_FINE == 0). */
   const float3 P_parent = make_float3(-6.25f, 2.25f, 0.5f);
   const float3 N_parent = make_float3(0.0f, 0.0f, 1.0f);
   const uint32_t h_par = guiding_resolve_cell(kg, P_parent, N_parent, false, true, nullptr);
@@ -5030,9 +5042,10 @@ static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
   const uint32_t coarse_par = GUIDING_FLAGS_GET_COARSE(fread[idx_par].flags);
   vstats[idx_par].cluster_bytes[0] = (0x0Fu) | (0xFFu << 8u);
   integrator_guiding_update_em(kg, (int)idx_par, 4);
+  integrator_guiding_update_em(kg, (int)idx_par, -1);
   TEST_EXPECT_TRUE((fread[idx_par].light_tree_vis_mask & 1u) == 0u);
 
-  /* Trigger subdivision on two distinct octants so we can run EM in opposite orders. */
+  /* Trigger subdivision on two distinct octants. */
   const float3 P_ch0 = make_float3(-6.25f, 2.25f, 0.5f);
   const float3 P_ch1 = make_float3(-7.25f, 2.25f, 0.5f);
   cread[coarse_par].fine_subdiv_mask |= 0xFFu;
@@ -5043,24 +5056,34 @@ static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
   const uint32_t idx_ch0 = GUIDING_HANDLE_GET_INDEX(h_ch0);
   const uint32_t idx_ch1 = GUIDING_HANDLE_GET_INDEX(h_ch1);
   TEST_EXPECT_TRUE(idx_ch0 != idx_par && idx_ch1 != idx_par && idx_ch0 != idx_ch1);
-  /* Immediate Wave-1 inheritance at split creation: mask, nibble q=0, and 0/10 seed. */
-  TEST_EXPECT_TRUE(fread[idx_ch0].light_tree_vis_mask == fread[idx_par].light_tree_vis_mask);
-  TEST_EXPECT_TRUE((vread[idx_ch0].words[0] & 0xFu) == 0u);
-  TEST_EXPECT_TRUE((vstats[idx_ch0].cluster_bytes[0] & 0xFFu) == GUIDING_VIS_MIN_MISSES);
-  TEST_EXPECT_TRUE(fread[idx_ch1].light_tree_vis_mask == fread[idx_par].light_tree_vis_mask);
-  TEST_EXPECT_TRUE((vstats[idx_ch1].cluster_bytes[0] & 0xFFu) == GUIDING_VIS_MIN_MISSES);
+  /* Mid-wave creation MUST keep vis_mask == 0xFFFFFFFFu, vis_read untouched, and vstats == 0. */
+  TEST_EXPECT_TRUE(fread[idx_ch0].light_tree_vis_mask == 0xFFFFFFFFu);
+  TEST_EXPECT_TRUE(vread[idx_ch0].words[0] == 0xFFFFFFFFu);
+  TEST_EXPECT_TRUE(vstats[idx_ch0].cluster_bytes[0] == 0u);
+  TEST_EXPECT_TRUE(fread[idx_ch1].light_tree_vis_mask == 0xFFFFFFFFu);
+  TEST_EXPECT_TRUE(vread[idx_ch1].words[0] == 0xFFFFFFFFu);
+  TEST_EXPECT_TRUE(vstats[idx_ch1].cluster_bytes[0] == 0u);
 
-  /* Mutate parent vstats before ch1's EM, whereas ch0 runs BEFORE parent EM -> identical output. */
+  /* Pass 1 runs in mixed order (ch0 before parent, ch1 after parent), then barrier, then Pass 2
+   * in opposite order (ch1, par, ch0) -> both children inherit identical parent q=0 and 0/10 seed. */
   integrator_guiding_update_em(kg, (int)idx_ch0, 8);
-  vstats[idx_par].cluster_bytes[0] = (0xFFu) | (0xFFu << 8u);
   integrator_guiding_update_em(kg, (int)idx_par, 8);
   integrator_guiding_update_em(kg, (int)idx_ch1, 8);
+  /* --- Full CPU/GPU barrier between Pass 1 and Pass 2 --- */
+  integrator_guiding_update_em(kg, (int)idx_ch1, -1);
+  integrator_guiding_update_em(kg, (int)idx_par, -1);
+  integrator_guiding_update_em(kg, (int)idx_ch0, -1);
+
   TEST_EXPECT_TRUE(fread[idx_ch0].light_tree_vis_mask == fread[idx_ch1].light_tree_vis_mask);
+  TEST_EXPECT_TRUE(fread[idx_ch0].light_tree_vis_mask == fread[idx_par].light_tree_vis_mask);
   TEST_EXPECT_TRUE((fread[idx_ch0].light_tree_vis_mask & 1u) == 0u);
   TEST_EXPECT_TRUE((vread[idx_ch0].words[0] & 0xFu) == 0u);
   TEST_EXPECT_TRUE((vread[idx_ch1].words[0] & 0xFu) == 0u);
+  TEST_EXPECT_TRUE((vstats[idx_ch0].cluster_bytes[0] & 0xFFu) == GUIDING_VIS_MIN_MISSES);
+  TEST_EXPECT_TRUE((vstats[idx_ch1].cluster_bytes[0] & 0xFFu) == GUIDING_VIS_MIN_MISSES);
 
-  /* Fine child on visible side of doorway overrides inherited 0/10 occlusion in 1 wave (5/15). */
+  /* Fine child on visible side of doorway overrides inherited 0/10 occlusion in 1 wave (5/15),
+   * and subsequent Pass 2 does NOT overwrite the child's measured lane (raw_att != 0). */
   for (int i = 0; i < 5; ++i) {
     const uint32_t fc = guiding_record_light_tree_attempt_cell(kg, idx_ch0, 32u | 0u);
     TEST_EXPECT_TRUE((fc & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u);
@@ -5068,6 +5091,7 @@ static void run_test_vis_split_kernel_determinism_aging_and_hair_reg()
   }
   vstats[idx_ch0].cluster_bytes[0] |= (0xFFu << 8u);
   integrator_guiding_update_em(kg, (int)idx_ch0, 12);
+  integrator_guiding_update_em(kg, (int)idx_ch0, -1);
   const GuidingVisRead vr_ch0_open = guiding_get_light_tree_vis_nibbles(
       kg, h_ch0, fread[idx_ch0].light_tree_vis_mask);
   TEST_EXPECT_TRUE((vr_ch0_open.words[0] & 0xFu) >= 8u);

@@ -423,6 +423,12 @@ void PathTraceWorkCPU::guiding_run_em_step(const int completed_samples, uint32_t
         kernels_.integrator_guiding_update_em(
             kernel_globals, r.begin(), r.end(), completed_samples);
       });
+      /* Barrier-separated Pass 2: newly split fine children inherit unmeasured parent visibility
+       * lanes from finalized read-only coarse parents without cross-cell EM races. */
+      parallel_for(blocked_range<int>(0, dispatch_fine, 256), [&](const blocked_range<int> &r) {
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_->data();
+        kernels_.integrator_guiding_update_em(kernel_globals, r.begin(), r.end(), -1);
+      });
     }
   });
 
