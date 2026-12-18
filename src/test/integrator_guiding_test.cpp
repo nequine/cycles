@@ -4608,53 +4608,66 @@ static void run_test_volume_chromatic_phase_draine_and_vspg_denoise()
   /* 7. Russian Roulette zero-threshold / zero-rand NaN & Inf safety (Important #2) and
    *    Branch A VOLUME_SAMPLE_DISTANCE immediate loop termination (Important #3). */
   {
-    /* (a) Decoupled direct RR with thresh_dir == 0.0f (expf(-1000.0f) underflow) and
-     *     reservoir.rand == 0.0f must terminate cleanly with zero NaN/Inf. */
-    float res_rand = 0.0f;
-    float direct_rr_scale = 1.0f;
-    Spectrum direct_tp = one_spectrum();
-    bool direct_scatter = false;
-    const float direct_control_tau = 1000.0f;
-    const float thresh_dir = reduce_max(fabs(direct_tp)) * expf(-direct_control_tau) *
-                             direct_rr_scale;
-    TEST_EXPECT_NEAR(thresh_dir, 0.0f, 1.0e-30f);
-    bool stopped = false;
-    if (!(thresh_dir > 0.0f) || res_rand >= thresh_dir) {
-      direct_scatter = true;
-      direct_tp = zero_spectrum();
-      res_rand = (thresh_dir > 0.0f && thresh_dir < 1.0f) ?
-                     saturatef((res_rand - thresh_dir) / (1.0f - thresh_dir)) :
-                     0.0f;
-      stopped = true;
+    /* (a) Decoupled direct RR with thresh_dir == 0.0f (expf(-1000.0f) underflow):
+     *     - For reservoir.rand == 0.0f: terminates cleanly with zero NaN/Inf.
+     *     - For reservoir.rand == 0.37f: conditioning on probability-1 event {U >= 0} must
+     *       preserve reservoir.rand unchanged (0.37f, never clobbered to 0.0f). */
+    const float init_rands[2] = {0.0f, 0.37f};
+    for (int ri = 0; ri < 2; ++ri) {
+      float res_rand = init_rands[ri];
+      float direct_rr_scale = 1.0f;
+      Spectrum direct_tp = one_spectrum();
+      bool direct_scatter = false;
+      const float direct_control_tau = 1000.0f;
+      const float thresh_dir = reduce_max(fabs(direct_tp)) * expf(-direct_control_tau) *
+                               direct_rr_scale;
+      TEST_EXPECT_NEAR(thresh_dir, 0.0f, 1.0e-30f);
+      bool stopped = false;
+      if (!(thresh_dir > 0.0f) || res_rand >= thresh_dir) {
+        direct_scatter = true;
+        direct_tp = zero_spectrum();
+        res_rand = (thresh_dir > 0.0f && thresh_dir < 1.0f) ?
+                       saturatef((res_rand - thresh_dir) / (1.0f - thresh_dir)) :
+                       res_rand;
+        stopped = true;
+      }
+      else {
+        res_rand = saturatef(res_rand / thresh_dir);
+        direct_rr_scale /= thresh_dir;
+      }
+      TEST_EXPECT_TRUE(stopped);
+      TEST_EXPECT_TRUE(direct_scatter);
+      TEST_EXPECT_TRUE(is_zero(direct_tp));
+      TEST_EXPECT_TRUE(isfinite_safe(res_rand) && isfinite_safe(direct_rr_scale));
+      TEST_EXPECT_NEAR(res_rand, init_rands[ri], 1.0e-6f);
     }
-    else {
-      res_rand = saturatef(res_rand / thresh_dir);
-      direct_rr_scale /= thresh_dir;
-    }
-    TEST_EXPECT_TRUE(stopped);
-    TEST_EXPECT_TRUE(direct_scatter);
-    TEST_EXPECT_TRUE(is_zero(direct_tp));
-    TEST_EXPECT_TRUE(isfinite_safe(res_rand) && isfinite_safe(direct_rr_scale));
 
-    /* (b) Indirect RR with thresh == 0.0f and reservoir.rand == 0.0f must terminate cleanly
-     *     without 0.0f / 0.0f NaN. */
-    float ind_rand = 0.0f;
-    Spectrum ind_tp = zero_spectrum();
-    const float thresh_ind = reduce_max(fabs(ind_tp));
-    bool ind_stopped = false;
-    if (!(thresh_ind > 0.0f) || ind_rand >= thresh_ind) {
-      ind_tp = zero_spectrum();
-      ind_rand = (thresh_ind > 0.0f) ? saturatef((ind_rand - thresh_ind) / (1.0f - thresh_ind)) :
-                                       0.0f;
-      ind_stopped = true;
+    /* (b) Indirect RR with thresh == 0.0f:
+     *     - For reservoir.rand == 0.0f: terminates cleanly without 0.0f / 0.0f NaN.
+     *     - For reservoir.rand == 0.37f: preserves reservoir.rand unchanged (0.37f) so a
+     *       continuing decoupled direct prefix sees an unbiased Uniform[0, 1) sample. */
+    for (int ri = 0; ri < 2; ++ri) {
+      float ind_rand = init_rands[ri];
+      Spectrum ind_tp = zero_spectrum();
+      const float thresh_ind = reduce_max(fabs(ind_tp));
+      bool ind_stopped = false;
+      if (!(thresh_ind > 0.0f) || ind_rand >= thresh_ind) {
+        ind_tp = zero_spectrum();
+        ind_rand = (thresh_ind > 0.0f) ?
+                       saturatef((ind_rand - thresh_ind) / (1.0f - thresh_ind)) :
+                       ind_rand;
+        ind_stopped = true;
+      }
+      else {
+        ind_rand = saturatef(ind_rand / thresh_ind);
+        ind_tp /= thresh_ind;
+      }
+      TEST_EXPECT_TRUE(ind_stopped);
+      TEST_EXPECT_TRUE(isfinite_safe(ind_rand));
+      TEST_EXPECT_NEAR(ind_rand, init_rands[ri], 1.0e-6f);
+      TEST_EXPECT_TRUE(isfinite_safe(ind_tp.x) && isfinite_safe(ind_tp.y) &&
+                       isfinite_safe(ind_tp.z));
     }
-    else {
-      ind_rand = saturatef(ind_rand / thresh_ind);
-      ind_tp /= thresh_ind;
-    }
-    TEST_EXPECT_TRUE(ind_stopped);
-    TEST_EXPECT_TRUE(isfinite_safe(ind_rand));
-    TEST_EXPECT_TRUE(isfinite_safe(ind_tp.x) && isfinite_safe(ind_tp.y) && isfinite_safe(ind_tp.z));
 
     /* (c) Branch A zero_null_ctrl on VOLUME_SAMPLE_DISTANCE (vspg == true or pure absorption)
      *     zeroes both indirect_throughput and direct_throughput so should_stop returns true

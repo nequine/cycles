@@ -1861,7 +1861,7 @@ ccl_device_inline bool volume_russian_roulette_termination(
       result.direct_throughput = zero_spectrum();
       reservoir.rand = (thresh_dir > 0.0f && thresh_dir < 1.0f) ?
                            saturatef((reservoir.rand - thresh_dir) / (1.0f - thresh_dir)) :
-                           0.0f;
+                           reservoir.rand;
       return true;
     }
     reservoir.rand = saturatef(reservoir.rand / thresh_dir);
@@ -1888,7 +1888,7 @@ ccl_device_inline bool volume_russian_roulette_termination(
         /* Decoupled direct prefix continues independently via analytic control + residual. */
         reservoir.rand = (thresh > 0.0f) ?
                              saturatef((reservoir.rand - thresh) / (1.0f - thresh)) :
-                             0.0f;
+                             reservoir.rand;
         return false;
       }
       if (equiangular || (vstate.direct_sample_method == VOLUME_SAMPLE_DISTANCE)) {
@@ -1914,7 +1914,7 @@ ccl_device_inline bool volume_russian_roulette_termination(
         result.direct_throughput = zero_spectrum();
         reservoir.rand = (thresh_dir > 0.0f) ?
                              ((reservoir.rand - thresh_dir) / (1.0f - thresh_dir)) :
-                             0.0f;
+                             reservoir.rand;
       }
       else {
         reservoir.rand /= thresh_dir;
