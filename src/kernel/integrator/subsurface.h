@@ -146,6 +146,8 @@ ccl_device int subsurface_bounce(KernelGlobals kg,
                                                               bssrdf->anisotropy :
                                                               bssrdf->anisotropy + 2.0f;
   INTEGRATOR_STATE_WRITE(state, subsurface, walk_state) = 0;
+  INTEGRATOR_STATE_WRITE(state, subsurface, entry_tp_avg) = fmaxf(
+      average(fabs(INTEGRATOR_STATE(state, path, throughput))), 1.0e-8f);
 
   /* Path guiding. */
   guiding_record_bssrdf_weight(kg, state, weight, bssrdf->albedo);

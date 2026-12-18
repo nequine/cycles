@@ -132,10 +132,13 @@ KERNEL_STRUCT_MEMBER_PACKED(subsurface, packed_float3, walk_P, KERNEL_FEATURE_SU
 KERNEL_STRUCT_MEMBER_PACKED(subsurface, packed_float3, walk_D, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_MEMBER_PACKED(subsurface, float, opposite_distance, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_MEMBER_PACKED(subsurface, uint32_t, walk_state, KERNEL_FEATURE_SUBSURFACE)
-/* Separate SoA member (keeps packed_subsurface at an exact 64B cache line; never touched when
- * kernel_data.bvh.have_sss_groups == 0): persists the 4-entry priority stack across P2.3 GPU
- * step-capped passes for nested multi-object SSS groups. */
+/* Separate SoA members (keep packed_subsurface at an exact 64B cache line):
+ * - walk_stack persists the 4-entry priority stack across P2.3 GPU step-capped passes for nested
+ *   multi-object SSS groups (never touched when kernel_data.bvh.have_sss_groups == 0);
+ * - entry_tp_avg records average(|throughput|) at walk entry so guiding_record_bssrdf_exit
+ *   computes exact bounded local walk transmittance across CPU and GPU passes. */
 KERNEL_STRUCT_MEMBER(subsurface, uint4, walk_stack, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_MEMBER(subsurface, float, entry_tp_avg, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_END(subsurface)
 
 /********************************** Volume Stack ******************************/

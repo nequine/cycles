@@ -2880,7 +2880,13 @@ ccl_device_noinline void guiding_subsurface_dwivedi_params(
   const float3 D_illum = mean_dir / R;
   const float conf = clamp((cell->sample_count - 8.0f) / 24.0f, 0.0f, 1.0f);
   const float dir_strength = conf * clamp((R - 0.15f) / 0.55f, 0.0f, 0.85f);
-  const float3 D_align = (dot(D_illum, N) >= 0.0f) ? D_illum : -D_illum;
+  /* Smoothly align illumination axis into the +N hemisphere across grazing rim angles
+   * (|dot(D_illum, N)| < 0.25) so N_guide and back_bias remain C^1 continuous at dot == 0
+   * instead of flipping sign discontinuously across the grazing silhouette. */
+  const float d_dot_n = dot(D_illum, N);
+  const float rim_t = smoothstep(0.0f, 0.25f, fabsf(d_dot_n));
+  const float3 D_hem = (d_dot_n >= 0.0f) ? D_illum : -D_illum;
+  const float3 D_align = safe_normalize(mix(N, D_hem, rim_t));
   const float3 N_guide = safe_normalize(mix(N, D_align, dir_strength * 0.85f));
 
   /* Exact single-pass projection: sum_k w_k * (0.5 +/- 0.5 * a3_k * dot(mu_k, N_guide))
@@ -2996,8 +3002,11 @@ ccl_device_forceinline
     const float3 drift_dir = safe_normalize(N_exit + 0.5f * d_hat);
     INTEGRATOR_STATE_WRITE(state, guiding, prev_wi_oct) = guiding_oct_encode(drift_dir);
     INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) = dist;
-    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = clamp(
-        average(walk_throughput), 0.01f, 4.0f);
+    const float entry_tp_avg = fmaxf(INTEGRATOR_STATE(state, subsurface, entry_tp_avg), 1.0e-8f);
+    const float local_trans = average(fabs(walk_throughput)) / entry_tp_avg;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = isfinite_safe(local_trans) ?
+                                                                      fminf(local_trans, 4.0f) :
+                                                                      0.0f;
   }
   else {
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;

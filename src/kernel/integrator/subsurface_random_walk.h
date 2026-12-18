@@ -284,18 +284,15 @@ ccl_device_forceinline void subsurface_stack4_push(ccl_private SubsurfacePriorit
     st.s3 = entry;
   }
   else {
-    /* Replace lowest-priority slot if incoming medium has higher/equal priority. */
-    const uint32_t p0 = subsurface_stack_prio(st.s0);
+    /* Replace lowest-priority slot among s1..s3 if incoming medium has higher/equal priority.
+     * Never evict s0 (the outermost enclosing boundary medium) so >4 nested translucent overlaps
+     * cannot prematurely trigger pop_res == 2 (exit-to-air) on an internal interface. */
     const uint32_t p1 = subsurface_stack_prio(st.s1);
     const uint32_t p2 = subsurface_stack_prio(st.s2);
     const uint32_t p3 = subsurface_stack_prio(st.s3);
     const uint32_t pn = subsurface_stack_prio(entry);
-    uint32_t pmin = p0;
-    int min_slot = 0;
-    if (p1 < pmin) {
-      pmin = p1;
-      min_slot = 1;
-    }
+    uint32_t pmin = p1;
+    int min_slot = 1;
     if (p2 < pmin) {
       pmin = p2;
       min_slot = 2;
@@ -305,10 +302,7 @@ ccl_device_forceinline void subsurface_stack4_push(ccl_private SubsurfacePriorit
       min_slot = 3;
     }
     if (pn >= pmin) {
-      if (min_slot == 0) {
-        st.s0 = entry;
-      }
-      else if (min_slot == 1) {
+      if (min_slot == 1) {
         st.s1 = entry;
       }
       else if (min_slot == 2) {
@@ -428,6 +422,22 @@ ccl_device_inline void subsurface_load_medium(KernelGlobals kg,
   guided_fraction_out = 1.0f - fmaxf(0.5f, powf(fabsf(anisotropy_out), 0.125f));
 }
 
+ccl_device_forceinline float subsurface_dwivedi_guided_fraction(const float cur_guided_fraction,
+                                                                const float cur_anisotropy,
+                                                                const float dwivedi_back_bias)
+{
+  /* Similarity-scaled anisotropic Dwivedi guiding fraction: when illumination steering identifies
+   * a strong lighting gradient across isotropic or moderately anisotropic SSS (|g| < 0.85, e.g.
+   * g = 0.4 skin or g = 0.5 jade), raise early-bounce Dwivedi usage smoothly to 50%-75% while
+   * tapering off over |g| in [0.55, 0.85]. Shared identically in sampling & one-sample MIS PDF. */
+  if (fabsf(dwivedi_back_bias) > 0.5f && fabsf(cur_anisotropy) < 0.85f) {
+    const float aniso_taper = 1.0f - smoothstep(0.55f, 0.85f, fabsf(cur_anisotropy));
+    const float min_guided = 0.50f + 0.25f * saturatef(0.5f * (dwivedi_back_bias - 1.0f));
+    return fmaxf(cur_guided_fraction, min_guided * aniso_taper);
+  }
+  return cur_guided_fraction;
+}
+
 ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
                                                               IntegratorState state,
                                                               RNGState rng_state,
@@ -510,6 +520,10 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
                                         &alpha,
                                         &throughput);
     anisotropy_org = anisotropy;
+  }
+  if (start_bounce == 0) {
+    INTEGRATOR_STATE_WRITE(state, subsurface, entry_tp_avg) = fmaxf(
+        average(fabs(throughput)), 1.0e-8f);
   }
   Spectrum sigma_s_org = sigma_t_org * alpha;
 
@@ -665,15 +679,8 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
 
     const bool sample_scatter_dir = !skip_scatter_dir;
     const bool use_two_way = have_opposite_interface || steered_two_way;
-    /* When illumination steering identifies a strong lighting gradient in isotropic / similarity
-     * SSS (|cur_anisotropy| < 0.05), raise early-bounce Dwivedi usage smoothly up to 0.75 without
-     * ever inflating isotropic Dwivedi on strongly anisotropic early bounces (where eval_dwivedi /
-     * hg_pdf could otherwise spike). Shared identically in sampling & MIS PDF! */
-    float eff_guided_fraction = cur_guided_fraction;
-    if (fabsf(dwivedi_back_bias) > 0.5f && fabsf(cur_anisotropy) < 0.05f) {
-      const float bias_t = clamp((fabsf(dwivedi_back_bias) - 0.5f) / 2.0f, 0.0f, 1.0f);
-      eff_guided_fraction = fminf(cur_guided_fraction + 0.25f * bias_t, 0.75f);
-    }
+    const float eff_guided_fraction = subsurface_dwivedi_guided_fraction(
+        cur_guided_fraction, cur_anisotropy, dwivedi_back_bias);
     if (sample_scatter_dir) {
       const bool guided = (path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_GUIDE_STRATEGY) <
                            eff_guided_fraction);
@@ -699,7 +706,14 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       const float2 rand_scatter = path_state_rng_2D(kg, &rng_state, PRNG_SUBSURFACE_BSDF);
       float cos_theta;
       float hg_pdf;
-      if (guided) {
+      /* For anisotropic early bounces (|g| >= 0.05) with steered Dwivedi guiding, keep exact
+       * Henyey-Greenstein directional sampling and apply two-way Dwivedi stretching to
+       * free-flight distance only: eliminates compounding (1 / (1 - eff_guided_fraction))^k
+       * directional MIS variance against the forward HG cone while preserving exact one-sample
+       * MIS (forward_pdf_factor = backward_pdf_factor = 1.0f). */
+      const bool aniso_dist_only = (fabsf(cur_anisotropy) >= 0.05f) &&
+                                   (eff_guided_fraction > cur_guided_fraction);
+      if (guided && !aniso_dist_only) {
         cos_theta = sample_phase_dwivedi(diffusion_length, phase_log, rand_scatter.x);
         if (guide_backward) {
           cos_theta = -cos_theta;
@@ -715,10 +729,16 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
         ray.D = newD;
       }
 
-      forward_pdf_factor = M_1_2PI_F * eval_phase_dwivedi(diffusion_length, phase_log, cos_theta) /
-                           hg_pdf;
-      backward_pdf_factor = M_1_2PI_F *
-                            eval_phase_dwivedi(diffusion_length, phase_log, -cos_theta) / hg_pdf;
+      if (aniso_dist_only) {
+        forward_pdf_factor = 1.0f;
+        backward_pdf_factor = 1.0f;
+      }
+      else {
+        forward_pdf_factor = M_1_2PI_F *
+                             eval_phase_dwivedi(diffusion_length, phase_log, cos_theta) / hg_pdf;
+        backward_pdf_factor = M_1_2PI_F *
+                              eval_phase_dwivedi(diffusion_length, phase_log, -cos_theta) / hg_pdf;
+      }
 
       forward_stretching = (1.0f - cos_theta / diffusion_length);
       backward_stretching = (1.0f + cos_theta / diffusion_length);

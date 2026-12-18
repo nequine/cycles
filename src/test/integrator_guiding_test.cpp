@@ -27,6 +27,9 @@
 #ifndef __LIGHT_TREE__
 #  define __LIGHT_TREE__
 #endif
+#ifndef __SUBSURFACE__
+#  define __SUBSURFACE__
+#endif
 
 #include "util/defines.h"
 #include "util/types.h"
@@ -42,6 +45,7 @@
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/adrrs.h"
 #include "kernel/integrator/path_state.h"
+#include "kernel/integrator/subsurface_random_walk.h"
 #include "kernel/integrator/surface_shader.h"
 #include "kernel/film/light_passes.h"
 #include "kernel/light/tree.h"
@@ -2433,6 +2437,360 @@ static void run_test_dwivedi_sss_illumination_steering_unbiasedness()
     const double var = std::max(0.0, sum_sq / kTrials - mean * mean);
     const double se = std::sqrt(var / kTrials);
     TEST_EXPECT_TRUE(std::fabs(mean - exact_T) < 3.5 * se + 1.0e-3);
+  }
+
+  /* 5. Grazing rim continuity (M-06): across dot(D_illum, N) in [-0.02, +0.02], steered_N must
+   *    vary continuously without a hemisphere sign-flip jump (> 1.1f). */
+  {
+    const float3 d_pos = normalize(make_float3(1.0f, 0.0f, 0.02f));
+    const float3 d_neg = normalize(make_float3(1.0f, 0.0f, -0.02f));
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      cell.lobes[k].mu_oct = guiding_oct_encode(d_pos);
+      cell.lobes[k].kappa = 20.0f;
+      cell.lobes[k].weight = (k == 0) ? 0.96f : 0.008f;
+      cell.lobes[k].inv_mean_dist = 0.0f;
+    }
+    float3 steered_N_pos = N;
+    float bias_pos = 0.0f, bfrac_pos = 0.0f;
+    bool two_way_pos = false;
+    guiding_subsurface_dwivedi_params(
+        kg, P, N, &steered_N_pos, &bias_pos, &two_way_pos, &bfrac_pos);
+
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      cell.lobes[k].mu_oct = guiding_oct_encode(d_neg);
+    }
+    float3 steered_N_neg = N;
+    float bias_neg = 0.0f, bfrac_neg = 0.0f;
+    bool two_way_neg = false;
+    guiding_subsurface_dwivedi_params(
+        kg, P, N, &steered_N_neg, &bias_neg, &two_way_neg, &bfrac_neg);
+
+    TEST_EXPECT_NEAR(len(steered_N_pos), 1.0f, 1.0e-5f);
+    TEST_EXPECT_NEAR(len(steered_N_neg), 1.0f, 1.0e-5f);
+    TEST_EXPECT_TRUE(len(steered_N_pos - steered_N_neg) < 0.08f);
+  }
+
+  /* 6. Local walk transmittance in guiding_record_bssrdf_exit (H-04):
+   *    For an extinguished wrong-way SSS walk (entry_tp = 1.0, exit_tp = 1.0e-5),
+   *    prev_trans_over_pdf / exit_tp must be <= 4.0f (no 0.01f lower floor causing 1000x
+   *    splat explosion!), and non-unit camera-path entry_tp must divide out cleanly into
+   *    dimensionless local_trans = min(exit_tp / entry_tp, 4.0f). */
+  {
+    kg_val.data.integrator.train_guiding = 1;
+    IntegratorStateCPU st{};
+    st.path.flag = 0u;
+    st.path.throughput = make_spectrum(1.0e-5f);
+    st.subsurface.entry_tp_avg = 1.0f;
+    guiding_record_bssrdf_exit(kg,
+                               &st,
+                               P,
+                               P + make_float3(0.0f, 0.0f, -0.25f),
+                               make_float3(0.0f, 0.0f, -1.0f),
+                               make_spectrum(1.0e-5f));
+    TEST_EXPECT_TRUE(st.guiding.prev_trans_over_pdf > 0.0f);
+    TEST_EXPECT_NEAR(st.guiding.prev_trans_over_pdf, 1.0e-5f, 1.0e-9f);
+    TEST_EXPECT_TRUE(st.guiding.prev_trans_over_pdf / 1.0e-5f <= 4.0f);
+
+    /* Non-unit entry throughput (e.g. secondary bounce entry_tp = 0.25): local_trans is
+     * dimensionless (exit / entry = 4e-5) so shade_surface parent_splat_scale = prev / exit
+     * evaluates (prev / exit) * (exit * L_exit) = local_trans * L_exit independent of entry_tp. */
+    st.subsurface.entry_tp_avg = 0.25f;
+    guiding_record_bssrdf_exit(kg,
+                               &st,
+                               P,
+                               P + make_float3(0.0f, 0.0f, -0.25f),
+                               make_float3(0.0f, 0.0f, -1.0f),
+                               make_spectrum(1.0e-5f));
+    TEST_EXPECT_NEAR(st.guiding.prev_trans_over_pdf, 4.0e-5f, 1.0e-8f);
+
+    /* Upper amplification cap at 4.0f for outlier high-weight walks (exit / entry = 8.0 -> 4.0). */
+    guiding_record_bssrdf_exit(kg,
+                               &st,
+                               P,
+                               P + make_float3(0.0f, 0.0f, -0.25f),
+                               make_float3(0.0f, 0.0f, -1.0f),
+                               make_spectrum(2.0f));
+    TEST_EXPECT_NEAR(st.guiding.prev_trans_over_pdf, 4.0f, 1.0e-6f);
+  }
+
+  /* 6b. Similarity-scaled anisotropic Dwivedi guided_fraction (H-04):
+   *     Raises early-bounce Dwivedi usage on backlit g = 0.4 skin & g = 0.5 jade to 50%-75%
+   *     while tapering cleanly to stock for |g| >= 0.85 and preserving 0.75 on deep bounces. */
+  {
+    const float stock_g04 = 1.0f - fmaxf(0.5f, powf(0.40f, 0.125f));
+    const float stock_g05 = 1.0f - fmaxf(0.5f, powf(0.50f, 0.125f));
+    const float stock_g09 = 1.0f - fmaxf(0.5f, powf(0.90f, 0.125f));
+    const float gf_skin = subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 2.2f);
+    const float gf_jade = subsurface_dwivedi_guided_fraction(stock_g05, 0.50f, 2.2f);
+    const float gf_strong = subsurface_dwivedi_guided_fraction(stock_g05, 0.50f, 3.0f);
+    const float gf_extreme = subsurface_dwivedi_guided_fraction(stock_g09, 0.90f, 3.0f);
+    const float gf_untrained = subsurface_dwivedi_guided_fraction(stock_g05, 0.50f, 0.0f);
+    const float gf_deep = subsurface_dwivedi_guided_fraction(0.75f, 0.0f, 1.0f);
+
+    TEST_EXPECT_NEAR(gf_skin, 0.65f, 1.0e-5f);
+    TEST_EXPECT_NEAR(gf_jade, 0.65f, 1.0e-5f);
+    TEST_EXPECT_NEAR(gf_strong, 0.75f, 1.0e-5f);
+    TEST_EXPECT_NEAR(gf_extreme, stock_g09, 1.0e-5f);
+    TEST_EXPECT_NEAR(gf_untrained, stock_g05, 1.0e-5f);
+    TEST_EXPECT_NEAR(gf_deep, 0.75f, 1.0e-5f);
+  }
+
+  /* 7. Anisotropic two-way tilted Dwivedi step estimator at g = 0.50 (jade_dragon_sss):
+   *    guided_frac = 0.65f must be unbiased within 3*SE AND achieve >= 2.5x lower transmittance
+   *    variance than stock guided_frac = 1 - 0.5^0.125 (~0.083f) on a backlit planar slab
+   *    (t_wall = 0.45f, sigma_t = 6.0f). */
+  {
+    const float sigma_t = 6.0f;
+    const float alpha_ss = 0.92f;
+    const float v = diffusion_length_dwivedi(alpha_ss);
+    const float phase_log = logf((v + 1.0f) / (v - 1.0f));
+    const float g = 0.50f;
+    const float back_frac = 0.88f;
+    const float t_wall = 0.45f;
+    const float3 N_axis = normalize(make_float3(0.15f, -0.10f, 0.9836f));
+    const float3 D_in = normalize(make_float3(0.75f, 0.0f, 0.66f));
+    const double exact_T = integrate_sphere_gl2([&](const float3 w) -> double {
+      const float cos_t = dot(w, N_axis);
+      if (cos_t >= -1.0e-6f) {
+        return 0.0;
+      }
+      const double t_hit = (double)t_wall / (double)(-cos_t);
+      const double hp = (double)phase_henyey_greenstein(dot(D_in, w), g);
+      return hp * std::exp(-(double)sigma_t * t_hit);
+    });
+
+    auto eval_slab_estimator = [&](const float guided_frac, double &out_mean, double &out_var) {
+      std::mt19937 rng(6401);
+      std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+      constexpr int kTrials = 100000;
+      double sum_e = 0.0;
+      double sum_e2 = 0.0;
+      for (int i = 0; i < kTrials; ++i) {
+        const bool guided = (u01(rng) < guided_frac);
+        const bool guide_back = (u01(rng) < back_frac);
+        const float2 u_dir = make_float2(u01(rng), u01(rng));
+        const float u_t = u01(rng);
+
+        float cos_theta;
+        float hg_pdf;
+        float3 newD;
+        if (guided) {
+          cos_theta = sample_phase_dwivedi(v, phase_log, u_dir.x);
+          if (guide_back) {
+            cos_theta = -cos_theta;
+          }
+          newD = direction_from_cosine(N_axis, cos_theta, u_dir.y);
+          hg_pdf = phase_henyey_greenstein(dot(D_in, newD), g);
+        }
+        else {
+          newD = phase_henyey_greenstein_sample(D_in, g, u_dir, &hg_pdf);
+          cos_theta = dot(newD, N_axis);
+        }
+
+        if (cos_theta >= -1.0e-6f) {
+          continue;
+        }
+        const float t_hit = t_wall / (-cos_theta);
+        const float fwd_pf = M_1_2PI_F * eval_phase_dwivedi(v, phase_log, cos_theta) / hg_pdf;
+        const float bwd_pf = M_1_2PI_F * eval_phase_dwivedi(v, phase_log, -cos_theta) / hg_pdf;
+        const float fwd_str = 1.0f - cos_theta / v;
+        const float bwd_str = 1.0f + cos_theta / v;
+        float sample_st = sigma_t;
+        if (guided) {
+          sample_st *= guide_back ? bwd_str : fwd_str;
+        }
+
+        const float t_sample = -logf(1.0f - u_t) / sample_st;
+        if (t_sample >= t_hit) {
+          const float T_val = expf(-sigma_t * t_hit);
+          const float p_class = T_val;
+          const float p_fwd = expf(-(fwd_str * sigma_t) * t_hit) * fwd_pf;
+          const float p_bwd = expf(-(bwd_str * sigma_t) * t_hit) * bwd_pf;
+          const float p_guided = (1.0f - back_frac) * p_fwd + back_frac * p_bwd;
+          const float p_mix = (1.0f - guided_frac) * p_class + guided_frac * p_guided;
+          const double est = (double)T_val / (double)p_mix;
+          sum_e += est;
+          sum_e2 += est * est;
+        }
+      }
+      out_mean = sum_e / kTrials;
+      out_var = std::max(0.0, sum_e2 / kTrials - out_mean * out_mean);
+    };
+
+    const float stock_gf = 1.0f - fmaxf(0.5f, powf(g, 0.125f));
+    double mean_stock = 0.0, var_stock = 0.0;
+    double mean_steered = 0.0, var_steered = 0.0;
+    eval_slab_estimator(stock_gf, mean_stock, var_stock);
+    eval_slab_estimator(0.65f, mean_steered, var_steered);
+
+    const double se_steered = std::sqrt(var_steered / 100000.0);
+    TEST_EXPECT_TRUE(std::fabs(mean_steered - exact_T) < 3.0 * se_steered + 1.0e-5);
+    TEST_EXPECT_TRUE(var_stock >= 2.5 * var_steered);
+  }
+
+  /* 7b. Multi-bounce anisotropic HG-direction + two-way Dwivedi distance stretching (H-04):
+   *     Verifies unbiasedness, lower variance, and bounded path weights across multi-bounce
+   *     random walks at g = 0.50 (jade_dragon_sss), avoiding the compounding (1/(1-gf))^k
+   *     directional MIS blowup of isotropic Dwivedi direction sampling against forward HG. */
+  {
+    const float g = 0.50f;
+    const float alpha_ss = 0.94f;
+    const float sigma_t = 11.1f;
+    const float sigma_s = sigma_t * alpha_ss;
+    const float sigma_s_star = sigma_s * (1.0f - g);
+    const float sigma_t_star = sigma_t - sigma_s + sigma_s_star;
+    const float thickness = 0.35f;
+    const float back_bias = 2.5f;
+    const float v = diffusion_length_dwivedi(alpha_ss);
+    const float phase_log = logf((v + 1.0f) / (v - 1.0f));
+    const float stock_gf = 1.0f - fmaxf(0.5f, powf(g, 0.125f));
+    const float steered_gf = subsurface_dwivedi_guided_fraction(stock_gf, g, back_bias);
+
+    auto sim_multibounce = [&](const float gf_early,
+                               const bool dist_only,
+                               double &out_mean,
+                               double &out_var,
+                               double &out_max_w) {
+      std::mt19937 rng(9107);
+      std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+      constexpr int kWalks = 25000;
+      double sum_w = 0.0;
+      double sum_w2 = 0.0;
+      double max_w = 0.0;
+      for (int i = 0; i < kWalks; ++i) {
+        float z = 0.0f;
+        float3 D = make_float3(0.0f, 0.0f, -1.0f);
+        float tp = 1.0f;
+        for (int b = 0; b < 64; ++b) {
+          const bool early = (b <= SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL);
+          const float cur_g = early ? g : 0.0f;
+          const float cur_st = early ? sigma_t : sigma_t_star;
+          const float cur_ss = early ? sigma_s : sigma_s_star;
+          const float gf = early ? gf_early : 0.75f;
+          const float u_t = u01(rng);
+
+          float fwd_pf = 1.0f, bwd_pf = 1.0f;
+          float fwd_str = 1.0f, bwd_str = 1.0f;
+          float bf = 0.0f;
+          float sample_st = cur_st;
+          if (b > 0) {
+            const float x = clamp(-z, 0.0f, thickness);
+            bf = clamp(1.0f / (1.0f + expf((thickness - 2.0f * x) / v - back_bias)), 0.05f, 0.95f);
+            const bool guided = (u01(rng) < gf);
+            const bool guide_back = (u01(rng) < bf);
+            const float2 u_dir = make_float2(u01(rng), u01(rng));
+            float cos_t;
+            float hg_pdf;
+            const bool use_dist_only = dist_only && (fabsf(cur_g) >= 0.05f);
+            if (guided && !use_dist_only) {
+              cos_t = sample_phase_dwivedi(v, phase_log, u_dir.x);
+              if (guide_back) {
+                cos_t = -cos_t;
+              }
+              const float3 newD = direction_from_cosine(make_float3(0.0f, 0.0f, 1.0f), cos_t, u_dir.y);
+              hg_pdf = phase_henyey_greenstein(dot(D, newD), cur_g);
+              D = newD;
+            }
+            else {
+              D = phase_henyey_greenstein_sample(D, cur_g, u_dir, &hg_pdf);
+              cos_t = D.z;
+            }
+            if (!use_dist_only) {
+              fwd_pf = M_1_2PI_F * eval_phase_dwivedi(v, phase_log, cos_t) / hg_pdf;
+              bwd_pf = M_1_2PI_F * eval_phase_dwivedi(v, phase_log, -cos_t) / hg_pdf;
+            }
+            fwd_str = 1.0f - cos_t / v;
+            bwd_str = 1.0f + cos_t / v;
+            if (guided) {
+              sample_st *= guide_back ? bwd_str : fwd_str;
+            }
+          }
+
+          float t = -logf(fmaxf(1.0f - u_t, 1.0e-30f)) / sample_st;
+          float t_hit = 1.0e30f;
+          bool hit_back = false;
+          if (D.z < -1.0e-7f) {
+            const float tb = (-thickness - z) / D.z;
+            if (tb >= 0.0f) {
+              t_hit = tb;
+              hit_back = true;
+            }
+          }
+          else if (D.z > 1.0e-7f && b > 0) {
+            const float tf = -z / D.z;
+            if (tf >= 0.0f) {
+              t_hit = tf;
+              hit_back = false;
+            }
+          }
+          const bool hit = (t_hit < t);
+          if (hit) {
+            t = t_hit;
+          }
+          z += t * D.z;
+          const float T = expf(-cur_st * t);
+          float pdf = hit ? T : cur_st * T;
+          if (b > 0) {
+            const float Tf = expf(-(fwd_str * cur_st) * t);
+            const float pf = (hit ? Tf : fwd_str * cur_st * Tf) * fwd_pf;
+            const float Tb = expf(-(bwd_str * cur_st) * t);
+            const float pb = (hit ? Tb : bwd_str * cur_st * Tb) * bwd_pf;
+            const float pg = mix(pf, pb, bf);
+            pdf = mix(pdf, pg, gf);
+          }
+          tp *= (hit ? T : cur_ss * T) / pdf;
+          if (hit) {
+            const double val = (double)tp * (hit_back ? 1.0 : 0.05);
+            sum_w += val;
+            sum_w2 += val * val;
+            if (val > max_w) {
+              max_w = val;
+            }
+            break;
+          }
+          if (tp < 1.0e-6f) {
+            break;
+          }
+        }
+      }
+      out_mean = sum_w / kWalks;
+      out_var = std::max(0.0, sum_w2 / kWalks - out_mean * out_mean);
+      out_max_w = max_w;
+    };
+
+    double m_stock = 0.0, v_stock = 0.0, mw_stock = 0.0;
+    double m_dist = 0.0, v_dist = 0.0, mw_dist = 0.0;
+    sim_multibounce(stock_gf, false, m_stock, v_stock, mw_stock);
+    sim_multibounce(steered_gf, true, m_dist, v_dist, mw_dist);
+
+    const double se_diff = std::sqrt((v_stock + v_dist) / 25000.0);
+    TEST_EXPECT_TRUE(std::fabs(m_dist - m_stock) < 3.0 * se_diff + 1.0e-4);
+    TEST_EXPECT_TRUE(v_dist < 0.88 * v_stock);
+    TEST_EXPECT_TRUE(mw_dist < 4.0);
+  }
+
+  /* 8. Outer-medium protection in SubsurfacePriorityStack4 (M-06):
+   *    Pushing 5 nested SSS objects must never evict s0 (outermost enclosing boundary medium),
+   *    so internal pops never trigger exit-to-air (2) until s0 itself is popped. */
+  {
+    SubsurfacePriorityStack4 st;
+    st.s0 = subsurface_stack_pack(10, 0);
+    st.s1 = SUBSURFACE_STACK_EMPTY;
+    st.s2 = SUBSURFACE_STACK_EMPTY;
+    st.s3 = SUBSURFACE_STACK_EMPTY;
+
+    subsurface_stack4_push(st, 11, 1);
+    subsurface_stack4_push(st, 12, 2);
+    subsurface_stack4_push(st, 13, 3);
+    subsurface_stack4_push(st, 14, 4);
+
+    TEST_EXPECT_TRUE(subsurface_stack_obj(st.s0) == 10);
+    TEST_EXPECT_TRUE(subsurface_stack4_active_object(st) == 14);
+    TEST_EXPECT_TRUE(subsurface_stack4_pop(st, 14) == 1);
+    TEST_EXPECT_TRUE(subsurface_stack4_pop(st, 13) == 1);
+    TEST_EXPECT_TRUE(subsurface_stack4_pop(st, 12) == 1);
+    TEST_EXPECT_TRUE(subsurface_stack_obj(st.s0) == 10);
+    TEST_EXPECT_TRUE(subsurface_stack4_pop(st, 10) == 2);
   }
 }
 
