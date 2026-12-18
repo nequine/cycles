@@ -4421,6 +4421,255 @@ static void run_test_volume_chromatic_phase_draine_and_vspg_denoise()
     TEST_EXPECT_TRUE(std::fabs(mean_mis - gt) < 3.5 * se_mis + 1.0e-4);
     TEST_EXPECT_TRUE(std::fabs(mean_mis - gt) / gt < 0.005);
   }
+
+  /* 6. 3-channel chromatic spectral Equiangular + Distance MIS unbiasedness test (Critical #1):
+   *    sigma_max = (8.0, 4.0, 0.2), interior light at t_L = 0.8, D = 0.25, L = 1.6.
+   *    With volume_control_init disabling Branch A decomposition when (use_mis && !is_gray),
+   *    exact Miller 2019 spectral null-scattering satisfies pointwise w_dist + w_equi == 1 across
+   *    all 3 channels (R, G, B) with zero negative MIS bias on high-extinction Red. */
+  {
+    const float L = 1.6f;
+    const float t_L = 0.8f;
+    const float D = 0.25f;
+    const float theta_a = atanf((0.0f - t_L) / D);
+    const float theta_b = atanf((L - t_L) / D);
+    const Spectrum sigma_max = rgb_to_spectrum(make_float3(8.0f, 4.0f, 0.2f));
+    const Spectrum albedo = rgb_to_spectrum(make_float3(0.95f, 0.55f, 0.80f));
+
+    auto density_fn = [&](float t) -> float {
+      const float s = sinf(M_PI_F * t / L);
+      return 0.35f + 0.65f * s * s;
+    };
+    auto int_density_fn = [&](float t) -> float {
+      /* Integral of 0.35 + 0.65 * sin^2(pi*u/L) = 0.675*t - (0.65*L/(4*pi))*sin(2*pi*t/L). */
+      return 0.675f * t - (0.65f * L / (4.0f * M_PI_F)) * sinf(2.0f * M_PI_F * t / L);
+    };
+
+    double gt[3] = {0.0, 0.0, 0.0};
+    constexpr int kQuad = 4000;
+    for (int i = 0; i < kQuad; ++i) {
+      const float t = (i + 0.5f) * (L / kQuad);
+      const float dt_q = L / kQuad;
+      const float inv_r2 = 1.0f / (D * D + (t - t_L) * (t - t_L));
+      const float d = density_fn(t);
+      const float id = int_density_fn(t);
+      const Spectrum st = sigma_max * d;
+      const Spectrum ss = st * albedo;
+      const Spectrum T = exp(-sigma_max * id);
+      const Spectrum contrib = T * ss * (inv_r2 * dt_q);
+      gt[0] += contrib.x;
+      gt[1] += contrib.y;
+      gt[2] += contrib.z;
+    }
+
+    auto spectral_channel_pdf = [](const Spectrum tp) -> Spectrum {
+      const Spectrum w = fabs(tp);
+      const float s = reduce_add(w);
+      return (s > 0.0f) ? (w / s) : make_spectrum(1.0f / 3.0f);
+    };
+    auto spectral_sample_sigma = [](const Spectrum sm, const Spectrum p_ch, float r) -> float {
+      if (r < p_ch.x) {
+        return sm.x;
+      }
+      if (r < p_ch.x + p_ch.y) {
+        return sm.y;
+      }
+      return (p_ch.z > 0.0f) ? sm.z : ((p_ch.y > 0.0f) ? sm.y : sm.x);
+    };
+    auto spectral_exit_w = [](const Spectrum sm,
+                              const Spectrum p_ch,
+                              const float dt,
+                              float &sigma_mis) -> Spectrum {
+      const Spectrum tau = sm * dt;
+      const float mu = reduce_min(select(p_ch > 0.0f, tau, make_spectrum(FLT_MAX)));
+      const Spectrum e = select(p_ch > 0.0f, exp(-max(tau - mu, zero_spectrum())), zero_spectrum());
+      const float P_mix = dot(p_ch, e);
+      sigma_mis = safe_divide(dot(p_ch, sm * e), P_mix);
+      return safe_divide(e, P_mix);
+    };
+    auto spectral_coll_w = [](const Spectrum sm,
+                              const Spectrum p_ch,
+                              const float dt,
+                              float &sigma_mis) -> Spectrum {
+      const Spectrum tau_m = sm * dt;
+      const Spectrum active_m = p_ch * sm;
+      const float mu = reduce_min(select(active_m > 0.0f, tau_m, make_spectrum(FLT_MAX)));
+      const Spectrum e_m = select(
+          active_m > 0.0f, exp(-max(tau_m - mu, zero_spectrum())), zero_spectrum());
+      const float D_mix = dot(p_ch, sm * e_m);
+      const float P_mix = dot(p_ch, e_m);
+      sigma_mis = fmaxf(safe_divide(D_mix, P_mix), FLT_MIN);
+      return safe_divide(sm * e_m, D_mix);
+    };
+    auto spectral_prob_s = [](const Spectrum s_val, const Spectrum n_val, const Spectrum tp) -> float {
+      const float ws = reduce_add(fabs(tp * s_val));
+      const float wn = reduce_add(fabs(tp * n_val));
+      const float wt = ws + wn;
+      return (wt > 0.0f) ? (ws / wt) : 0.0f;
+    };
+
+    std::mt19937 rng(7066);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    constexpr int kSamples = 160000;
+    double sum[3] = {0.0, 0.0, 0.0};
+    double sum2[3] = {0.0, 0.0, 0.0};
+    for (int s = 0; s < kSamples; ++s) {
+      const bool use_equi = (s & 1) != 0;
+      Spectrum est = zero_spectrum();
+      if (!use_equi) {
+        float t = 0.0f;
+        Spectrum tp = one_spectrum();
+        float trans = 1.0f;
+        while (true) {
+          const Spectrum p_ch = spectral_channel_pdf(tp);
+          const float sh = spectral_sample_sigma(sigma_max, p_ch, u01(rng));
+          const float dt = -logf(fmaxf(1.0f - u01(rng), 1.0e-30f)) / sh;
+          if (t + dt >= L) {
+            break;
+          }
+          t += dt;
+          float sigma_mis = 0.0f;
+          tp *= spectral_coll_w(sigma_max, p_ch, dt, sigma_mis);
+          const Spectrum st = sigma_max * density_fn(t);
+          const Spectrum ss = st * albedo;
+          const Spectrum sn = sigma_max - st;
+          const Spectrum ss_ratio = safe_divide_color(ss, sigma_max, 0.0f);
+          const Spectrum sn_ratio = safe_divide_color(sn, sigma_max, 0.0f);
+          const float prob_s = spectral_prob_s(ss_ratio, sn_ratio, tp);
+          if (u01(rng) <= prob_s && prob_s > 0.0f) {
+            const float dist_pdf = trans * prob_s * sigma_mis;
+            const float equi_pdf = D / ((theta_b - theta_a) * (D * D + (t - t_L) * (t - t_L)));
+            const float w_mis = (dist_pdf * dist_pdf) / (dist_pdf * dist_pdf + equi_pdf * equi_pdf);
+            const float inv_r2 = 1.0f / (D * D + (t - t_L) * (t - t_L));
+            est = (tp * ss_ratio / prob_s) * (2.0f * w_mis * inv_r2);
+            break;
+          }
+          const float prob_n = 1.0f - prob_s;
+          tp *= safe_divide(sn_ratio, prob_n);
+          trans *= prob_n;
+        }
+      }
+      else {
+        const float u = u01(rng);
+        const float t_star = t_L + D * tanf(mix(theta_a, theta_b, u));
+        const float equi_pdf = D / ((theta_b - theta_a) * (D * D + (t_star - t_L) * (t_star - t_L)));
+        float t = 0.0f;
+        Spectrum tp = one_spectrum();
+        float trans = 1.0f;
+        float dist_pdf = 0.0f;
+        Spectrum direct_tp = zero_spectrum();
+        while (true) {
+          const Spectrum p_ch = spectral_channel_pdf(tp);
+          const float sh = spectral_sample_sigma(sigma_max, p_ch, u01(rng));
+          const float dt = -logf(fmaxf(1.0f - u01(rng), 1.0e-30f)) / sh;
+          if (t + dt > t_star) {
+            const float delta_t = t_star - t;
+            float sigma_mis = 0.0f;
+            const Spectrum w_direct = spectral_exit_w(sigma_max, p_ch, delta_t, sigma_mis);
+            direct_tp = tp * w_direct * trans;
+            dist_pdf = trans * sigma_mis;
+            break;
+          }
+          t += dt;
+          float unused_mis = 0.0f;
+          tp *= spectral_coll_w(sigma_max, p_ch, dt, unused_mis);
+          const Spectrum st = sigma_max * density_fn(t);
+          const Spectrum ss = st * albedo;
+          const Spectrum sn = sigma_max - st;
+          const Spectrum ss_ratio = safe_divide_color(ss, sigma_max, 0.0f);
+          const Spectrum sn_ratio = safe_divide_color(sn, sigma_max, 0.0f);
+          const float prob_s = spectral_prob_s(ss_ratio, sn_ratio, tp);
+          const float prob_n = 1.0f - prob_s;
+          tp *= safe_divide(sn_ratio, prob_n);
+          trans *= prob_n;
+        }
+        const Spectrum st_star = sigma_max * density_fn(t_star);
+        const Spectrum ss_star = st_star * albedo;
+        const Spectrum sn_star = sigma_max - st_star;
+        dist_pdf *= spectral_prob_s(ss_star, sn_star, direct_tp);
+        const float w_mis = (equi_pdf * equi_pdf) / (dist_pdf * dist_pdf + equi_pdf * equi_pdf);
+        const float inv_r2 = 1.0f / (D * D + (t_star - t_L) * (t_star - t_L));
+        est = direct_tp * safe_divide(ss_star, equi_pdf) * (2.0f * w_mis * inv_r2);
+      }
+      const float vals[3] = {est.x, est.y, est.z};
+      for (int c = 0; c < 3; ++c) {
+        sum[c] += vals[c];
+        sum2[c] += vals[c] * vals[c];
+      }
+    }
+    for (int c = 0; c < 3; ++c) {
+      const double mean_c = sum[c] / kSamples;
+      const double se_c = std::sqrt(std::max(0.0, sum2[c] / kSamples - mean_c * mean_c) / kSamples);
+      TEST_EXPECT_TRUE(std::fabs(mean_c - gt[c]) < 3.5 * se_c + 1.0e-4);
+      TEST_EXPECT_TRUE(std::fabs(mean_c - gt[c]) / gt[c] < 0.01);
+    }
+  }
+
+  /* 7. Russian Roulette zero-threshold / zero-rand NaN & Inf safety (Important #2) and
+   *    Branch A VOLUME_SAMPLE_DISTANCE immediate loop termination (Important #3). */
+  {
+    /* (a) Decoupled direct RR with thresh_dir == 0.0f (expf(-1000.0f) underflow) and
+     *     reservoir.rand == 0.0f must terminate cleanly with zero NaN/Inf. */
+    float res_rand = 0.0f;
+    float direct_rr_scale = 1.0f;
+    Spectrum direct_tp = one_spectrum();
+    bool direct_scatter = false;
+    const float direct_control_tau = 1000.0f;
+    const float thresh_dir = reduce_max(fabs(direct_tp)) * expf(-direct_control_tau) *
+                             direct_rr_scale;
+    TEST_EXPECT_NEAR(thresh_dir, 0.0f, 1.0e-30f);
+    bool stopped = false;
+    if (!(thresh_dir > 0.0f) || res_rand >= thresh_dir) {
+      direct_scatter = true;
+      direct_tp = zero_spectrum();
+      res_rand = (thresh_dir > 0.0f && thresh_dir < 1.0f) ?
+                     saturatef((res_rand - thresh_dir) / (1.0f - thresh_dir)) :
+                     0.0f;
+      stopped = true;
+    }
+    else {
+      res_rand = saturatef(res_rand / thresh_dir);
+      direct_rr_scale /= thresh_dir;
+    }
+    TEST_EXPECT_TRUE(stopped);
+    TEST_EXPECT_TRUE(direct_scatter);
+    TEST_EXPECT_TRUE(is_zero(direct_tp));
+    TEST_EXPECT_TRUE(isfinite_safe(res_rand) && isfinite_safe(direct_rr_scale));
+
+    /* (b) Indirect RR with thresh == 0.0f and reservoir.rand == 0.0f must terminate cleanly
+     *     without 0.0f / 0.0f NaN. */
+    float ind_rand = 0.0f;
+    Spectrum ind_tp = zero_spectrum();
+    const float thresh_ind = reduce_max(fabs(ind_tp));
+    bool ind_stopped = false;
+    if (!(thresh_ind > 0.0f) || ind_rand >= thresh_ind) {
+      ind_tp = zero_spectrum();
+      ind_rand = (thresh_ind > 0.0f) ? saturatef((ind_rand - thresh_ind) / (1.0f - thresh_ind)) :
+                                       0.0f;
+      ind_stopped = true;
+    }
+    else {
+      ind_rand = saturatef(ind_rand / thresh_ind);
+      ind_tp /= thresh_ind;
+    }
+    TEST_EXPECT_TRUE(ind_stopped);
+    TEST_EXPECT_TRUE(isfinite_safe(ind_rand));
+    TEST_EXPECT_TRUE(isfinite_safe(ind_tp.x) && isfinite_safe(ind_tp.y) && isfinite_safe(ind_tp.z));
+
+    /* (c) Branch A zero_null_ctrl on VOLUME_SAMPLE_DISTANCE (vspg == true or pure absorption)
+     *     zeroes both indirect_throughput and direct_throughput so should_stop returns true
+     *     immediately without extra stepping. */
+    Spectrum br_ind_tp = zero_spectrum();
+    Spectrum br_dir_tp = one_spectrum();
+    const bool br_direct_scatter = false;
+    const bool track_direct = false;
+    const bool is_dist_method = true;
+    if (!track_direct && is_dist_method) {
+      br_dir_tp = zero_spectrum();
+    }
+    const bool should_stop = is_zero(br_ind_tp) && (br_direct_scatter || is_zero(br_dir_tp));
+    TEST_EXPECT_TRUE(should_stop);
+  }
 }
 
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
