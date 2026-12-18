@@ -148,10 +148,11 @@ ccl_device_inline ShaderEvalResult integrate_background(
     }
 
     /* Background MIS weights. */
+    float nee_pdf = 0.0f;
     const float mis_weight = light_sample_mis_weight_forward_background(
-        kg, state, path_visibility, path_flag);
+        kg, state, path_visibility, path_flag, &nee_pdf);
 
-    guiding_record_background(kg, state, L, mis_weight);
+    guiding_record_background(kg, state, L, mis_weight, nee_pdf);
     L *= mis_weight;
   }
 
@@ -234,11 +235,12 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
     }
 
     /* MIS weighting. */
+    float nee_pdf = 0.0f;
     const float mis_weight = light_sample_mis_weight_forward_distant(
-        kg, state, path_visibility, path_flag, klight->object_id, light_eval.pdf);
+        kg, state, path_visibility, path_flag, klight->object_id, light_eval.pdf, &nee_pdf);
 
     /* Write to render buffer. */
-    guiding_record_background(kg, state, eval, mis_weight);
+    guiding_record_background(kg, state, eval, mis_weight, nee_pdf);
     film_write_surface_emission(
         kg, state, eval, mis_weight, render_buffer, object_lightgroup(kg, klight->object_id));
   }

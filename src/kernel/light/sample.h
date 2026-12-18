@@ -471,7 +471,8 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
     IntegratorState state,
     const PathRayVisibility path_visibility,
     const uint32_t path_flag,
-    const ccl_private ShaderData *sd)
+    const ccl_private ShaderData *sd,
+    ccl_private float *r_nee_pdf = nullptr)
 {
   bool has_mis = !(path_flag & PATH_RAY_MIS_SKIP) &&
                  (sd->shader_flag &
@@ -482,6 +483,9 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
 #endif
 
   if (!has_mis) {
+    if (r_nee_pdf != nullptr) {
+      *r_nee_pdf = 0.0f;
+    }
     return 1.0f;
   }
 
@@ -534,6 +538,9 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
     /* Handled in triangle_light_pdf for efficiency. */
   }
 
+  if (r_nee_pdf != nullptr) {
+    *r_nee_pdf = pdf;
+  }
   return light_sample_mis_weight_forward(kg, bsdf_pdf, pdf);
 }
 
@@ -544,9 +551,13 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
     const uint32_t path_flag,
     const int object_id,
     const float light_sample_pdf,
-    const float3 P)
+    const float3 P,
+    ccl_private float *r_nee_pdf = nullptr)
 {
   if (path_flag & PATH_RAY_MIS_SKIP) {
+    if (r_nee_pdf != nullptr) {
+      *r_nee_pdf = 0.0f;
+    }
     return 1.0f;
   }
 
@@ -591,6 +602,9 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
     pdf *= light_distribution_pdf_lamp(kg);
   }
 
+  if (r_nee_pdf != nullptr) {
+    *r_nee_pdf = pdf;
+  }
   return light_sample_mis_weight_forward(kg, mis_ray_pdf, pdf);
 }
 
@@ -600,21 +614,26 @@ ccl_device_inline float light_sample_mis_weight_forward_distant(
     const PathRayVisibility path_visibility,
     const uint32_t path_flag,
     const int object_id,
-    const float light_sample_pdf)
+    const float light_sample_pdf,
+    ccl_private float *r_nee_pdf = nullptr)
 {
   const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
   return light_sample_mis_weight_forward_lamp(
-      kg, state, path_visibility, path_flag, object_id, light_sample_pdf, ray_P);
+      kg, state, path_visibility, path_flag, object_id, light_sample_pdf, ray_P, r_nee_pdf);
 }
 
 ccl_device_inline float light_sample_mis_weight_forward_background(
     KernelGlobals kg,
     IntegratorState state,
     const PathRayVisibility path_visibility,
-    const uint32_t path_flag)
+    const uint32_t path_flag,
+    ccl_private float *r_nee_pdf = nullptr)
 {
   /* Check if background light exists or if we should skip PDF. */
   if (!kernel_data.background.use_mis || (path_flag & PATH_RAY_MIS_SKIP)) {
+    if (r_nee_pdf != nullptr) {
+      *r_nee_pdf = 0.0f;
+    }
     return 1.0f;
   }
 
@@ -663,6 +682,9 @@ ccl_device_inline float light_sample_mis_weight_forward_background(
     pdf *= light_distribution_pdf_lamp(kg);
   }
 
+  if (r_nee_pdf != nullptr) {
+    *r_nee_pdf = pdf;
+  }
   return light_sample_mis_weight_forward(kg, mis_ray_pdf, pdf);
 }
 

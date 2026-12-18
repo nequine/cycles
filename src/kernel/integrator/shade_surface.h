@@ -152,10 +152,11 @@ ccl_device_forceinline void integrate_surface_emission(KernelGlobals kg,
   /* Evaluate emissive closure. */
   const Spectrum L = surface_shader_emission(sd);
 
+  float nee_pdf = 0.0f;
   const float mis_weight = light_sample_mis_weight_forward_surface(
-      kg, state, path_visibility, path_flag, sd);
+      kg, state, path_visibility, path_flag, sd, &nee_pdf);
 
-  guiding_record_surface_emission(kg, state, L, mis_weight);
+  guiding_record_surface_emission(kg, state, L, mis_weight, nee_pdf);
   film_write_surface_emission(
       kg, state, L, mis_weight, render_buffer, object_lightgroup(kg, sd->object));
 }
@@ -889,6 +890,13 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = mis_pdf;
     INTEGRATOR_STATE_WRITE(state, path, mis_origin_n) = sd->N;
     INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = fminf(unguided_bsdf_pdf, min_ray_pdf);
+#if defined(__KERNEL_GUIDING__)
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding)
+    {
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = unguided_bsdf_pdf;
+    }
+#endif
 
 #ifdef __LIGHT_LINKING__
     if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {

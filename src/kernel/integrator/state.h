@@ -122,6 +122,7 @@ struct IntegratorSplitBranchCPU {
   uint32_t guiding_prev_wi_oct;
   float guiding_prev_hit_dist;
   float guiding_prev_trans_over_pdf;
+  float guiding_prev_unguided_pdf;
   float guiding_adrrs_ref_energy;
 
   /* Shadow linking state */

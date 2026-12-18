@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <algorithm>
+
 #include "device/device.h"
 
 #include "scene/background.h"
@@ -356,10 +358,19 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     const uint32_t coarse_cap = 1u << 16u; /* 65,536 coarse cells (2MB + 4MB) */
     const uint32_t fine_cap = 1u << 18u;   /* 262,144 fine cells (32MB + 40MB) */
 
-    /* Compute frustum-clamped finite scene bounds ignoring giant sky/ground planes. */
+    /* Compute frustum-clamped finite scene bounds and percentile-trimmed subject bounds
+     * (excluding giant backdrop meshes and flat outlier ground planes so 12m-16m studio floors
+     * do not bloat subject spatial cells to 0.50m-0.71m). */
     const Transform cam_tfm = scene->camera->get_matrix();
     const float3 cam_pos = make_float3(cam_tfm.x.w, cam_tfm.y.w, cam_tfm.z.w);
 
+    struct GuidingObjBound {
+      BoundBox bounds;
+      float area;
+      bool is_flat;
+    };
+    vector<GuidingObjBound> finite_objs;
+    vector<float> finite_areas;
     BoundBox geom_bbox = BoundBox::empty;
     float nearest_obj_dist = FLT_MAX;
     for (Object *ob : scene->objects) {
@@ -367,10 +378,26 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
         continue;
       }
       const float3 ext = ob->bounds.size();
-      const float max_ext = max(ext.x, max(ext.y, ext.z));
+      float e0 = ext.x;
+      float e1 = ext.y;
+      float e2 = ext.z;
+      if (e0 > e1) {
+        std::swap(e0, e1);
+      }
+      if (e1 > e2) {
+        std::swap(e1, e2);
+      }
+      if (e0 > e1) {
+        std::swap(e0, e1);
+      }
+      const float max_ext = e2;
       /* Ignore extreme > 500m backdrops when estimating local working scale. */
       if (max_ext < 500.0f) {
         geom_bbox.grow(ob->bounds);
+        const float footprint_area = e1 * e2;
+        const bool is_flat = (max_ext > 1.0e-5f) && (e0 <= 0.05f * max_ext);
+        finite_objs.push_back({ob->bounds, footprint_area, is_flat});
+        finite_areas.push_back(footprint_area);
       }
       const float d = len(ob->bounds.center() - cam_pos);
       if (d > 1.0e-3f && d < nearest_obj_dist) {
@@ -385,7 +412,31 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       }
     }
 
-    float ref_dist = (nearest_obj_dist < 1.0e5f) ? nearest_obj_dist : 5.0f;
+    BoundBox subject_bbox = BoundBox::empty;
+    float nearest_subject_dist = FLT_MAX;
+    if (finite_objs.size() >= 2) {
+      std::sort(finite_areas.begin(), finite_areas.end());
+      const float median_area = finite_areas[(finite_areas.size() - 1) / 2];
+      const float outlier_area_thresh = 8.0f * max(median_area, 1.0e-4f);
+      for (const GuidingObjBound &item : finite_objs) {
+        if (item.is_flat && item.area > outlier_area_thresh) {
+          continue;
+        }
+        subject_bbox.grow(item.bounds);
+        const float d = len(item.bounds.center() - cam_pos);
+        if (d > 1.0e-3f && d < nearest_subject_dist) {
+          nearest_subject_dist = d;
+        }
+      }
+    }
+    if (!subject_bbox.valid()) {
+      subject_bbox = geom_bbox;
+      nearest_subject_dist = nearest_obj_dist;
+    }
+
+    const float ref_near = (nearest_subject_dist < 1.0e5f) ? nearest_subject_dist :
+                                                             nearest_obj_dist;
+    float ref_dist = (ref_near < 1.0e5f) ? ref_near : 5.0f;
     if (geom_bbox.valid()) {
       const float diag = len(geom_bbox.size());
       if (diag > 1.0e-3f) {
@@ -405,13 +456,32 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       active_box = reach_box;
     }
 
-    const float active_extent = max(len(active_box.size()), 0.5f);
+    const float scene_diag = max(len(active_box.size()), 0.5f);
+    const float subject_diag = subject_bbox.valid() ? max(len(subject_bbox.size()), 0.25f) :
+                                                      scene_diag;
     const int full_w = max(scene->camera->get_full_width(), 64);
     const float fov = clamp(scene->camera->get_fov(), 0.1f, 2.5f);
-    const float px_tan = (2.0f * tanf(0.5f * fov)) / (float)full_w;
+    const float tan_half_fov = tanf(0.5f * fov);
+    const float px_tan = (2.0f * tan_half_fov) / (float)full_w;
     /* Target ~24 pixels per fine cell at reference distance (48 px coarse cell before split). */
     const float lod_tan = clamp(24.0f * px_tan, 0.005f, 0.25f);
-    const float raw_cell = clamp(active_extent / 48.0f, 0.02f, 4.0f);
+
+    float focus_dist = subject_bbox.valid() ? len(subject_bbox.center() - cam_pos) : ref_dist;
+    if (focus_dist <= 1.0e-3f) {
+      focus_dist = ref_dist;
+    }
+    if (scene->camera->get_aperturesize() > 0.0f && scene->camera->get_focaldistance() > 1.0e-3f) {
+      focus_dist = scene->camera->get_focaldistance();
+    }
+    focus_dist = clamp(focus_dist, 0.1f, reach);
+    const float focus_span =
+        (scene->camera->get_camera_type() == CAMERA_ORTHOGRAPHIC) ?
+            max(scene->camera->viewplane.right - scene->camera->viewplane.left, 0.5f) :
+            (2.0f * focus_dist * tan_half_fov);
+
+    const float target_cell = min(scene_diag / 32.0f,
+                                  max(focus_span / 32.0f, subject_diag / 24.0f));
+    const float raw_cell = clamp(target_cell, 0.02f, 4.0f);
     /* Snap base cell size to nearest power of two for stable spatial hashing. */
     const float base_cell = ldexpf(1.0f, (int)roundf(log2f(raw_cell)));
 
@@ -795,8 +865,10 @@ GuidingParams Integrator::get_guiding_params(const Device *device) const
   guiding_params.training_samples = guiding_training_samples;
   guiding_params.deterministic = deterministic_guiding;
   guiding_params.sampling_type = guiding_directional_sampling_type;
-  // In Blender/Cycles the user set roughness is squared to behave more linear.
-  guiding_params.roughness_threshold = guiding_roughness_threshold * guiding_roughness_threshold;
+  /* In Blender/Cycles, perceptual roughness r maps to GGX alpha = r^2, and
+   * bsdf_get_specular_roughness_squared() returns alpha_x * alpha_y = r^4. */
+  const float r2 = sqr(guiding_roughness_threshold);
+  guiding_params.roughness_threshold = r2 * r2;
   return guiding_params;
 }
 CCL_NAMESPACE_END

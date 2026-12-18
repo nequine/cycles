@@ -1341,6 +1341,392 @@ static void run_test_surface_ris_glossy_variance_and_weight_guard()
   }
 }
 
+static void run_test_direct_light_mis_stationarity_and_bsdf_lobes()
+{
+  /* Verify C-02 & M-02:
+   *  1. use_guiding_direct_light == 0 disables direct-emission splats in both
+   *     guiding_record_surface_emission() and guiding_record_background().
+   *  2. Across 4 training waves against an open area light (L_e = 28.0, p_NEE = 4.0,
+   *     p_bsdf_unguided = 0.20) + an un-NEE'd indirect backlit slab (L_ind = 0.45),
+   *     stationary unguided MIS keeps the learned vMF peak aligned with the indirect slab
+   *     (dot(mu_best, slab_dir) > 0.98) instead of collapsing onto the direct area light.
+   *  3. guiding_surface_bsdf_lobe() & guiding_surface_dist_init():
+   *     - Dielectric GlossyFloorMat (diffuse sw=0.08, GGX glossy sw=0.08, alpha=0.0064)
+   *       aligns mu_b with mirror reflection R (kappa_b > 32.0f), not +N.
+   *     - CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID & CLOSURE_BSDF_TRANSLUCENT_ID set
+   *       mu_b = -N (dot(mu_b, N) < -0.99f) and keep product weight in -N.
+   *     - Bidirectional CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID (and mixed front+back closures)
+   *       uses kappa_b = 0.0f so guiding_surface_dist_init() preserves back-hemisphere weight
+   *       > 0.40 without NaN in guiding_surface_dist_rad_pdf(). */
+  constexpr uint32_t kCoarseCap = 64u;
+  constexpr uint32_t kFineCap = 256u;
+  std::vector<GuidingCoarseCell> cread(kCoarseCap);
+  std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+  std::vector<GuidingReadCell> fread(kFineCap);
+  std::vector<GuidingWriteStats> fwrite(kFineCap);
+  std::vector<GuidingVisStats> vstats(kFineCap);
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_surface_guiding = 1;
+  base_kg.data.integrator.use_direct_light = 1;
+  base_kg.data.integrator.direct_light_sampling_type = DIRECT_LIGHT_SAMPLING_MIS;
+  base_kg.data.integrator.use_guiding_direct_light = 0;
+  base_kg.data.integrator.use_guiding_mis_weights = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+  base_kg.data.integrator.surface_guiding_probability = 0.5f;
+  base_kg.data.integrator.sample_clamp_indirect = FLT_MAX;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-8.0f, -8.0f, -8.0f, 1.0f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 10.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = (int)kCoarseCap;
+  base_kg.data.integrator.guiding_fine_capacity = (int)kFineCap;
+  base_kg.data.integrator.guiding_auto_gate_kl = 0.15f;
+  /* Fourth-power roughness threshold matching Integrator::get_guiding_params (0.05^4 = 6.25e-6). */
+  const float rt2 = 0.05f * 0.05f;
+  base_kg.data.integrator.guiding_roughness_threshold = rt2 * rt2;
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+  const float3 light_dir = normalize(make_float3(0.0f, -0.7780f, 0.6283f)); /* cos/pi = 0.20 */
+  const float3 slab_dir = normalize(make_float3(0.0f, 0.7780f, 0.6283f));   /* cos/pi = 0.20 */
+
+  /* 1. use_guiding_direct_light == 0 must record 0 splats for surface emission & background. */
+  {
+    float3 c_off = zero_float3();
+    const uint32_t h_off = guiding_resolve_cell(
+        kg, make_float3(0.5f, 0.5f, 0.5f), N, false, true, &c_off);
+    TEST_EXPECT_TRUE(h_off != GUIDING_CELL_INVALID);
+    const uint32_t idx_off = GUIDING_HANDLE_GET_INDEX(h_off);
+
+    IntegratorStateCPU st{};
+    st.path.flag = 0u;
+    st.isect.t = 2.0f;
+    st.guiding.prev_cell_idx = h_off;
+    st.guiding.prev_wi_oct = guiding_oct_encode(light_dir);
+    st.guiding.prev_hit_dist = 0.0f;
+    st.guiding.prev_trans_over_pdf = 1.0f;
+    st.guiding.prev_unguided_pdf = 0.20f;
+
+    guiding_record_surface_emission(kg, &st, make_spectrum(28.0f), 1.0f, 4.0f);
+    guiding_record_background(kg, &st, make_spectrum(10.0f), 1.0f, 4.0f);
+    TEST_EXPECT_TRUE(fwrite[idx_off].num_splats == 0u);
+    TEST_EXPECT_NEAR(fwrite[idx_off].sum_irradiance, 0.0f, 1.0e-6f);
+  }
+
+  /* 2. 4-wave stationary direct-light MIS training vs indirect backlit slab. */
+  {
+    kg_val.data.integrator.use_guiding_direct_light = 1;
+    float3 c_stat = zero_float3();
+    const uint32_t h_stat = guiding_resolve_cell(
+        kg, make_float3(2.5f, 0.5f, 0.5f), N, false, true, &c_stat);
+    TEST_EXPECT_TRUE(h_stat != GUIDING_CELL_INVALID);
+    const uint32_t idx_stat = GUIDING_HANDLE_GET_INDEX(h_stat);
+
+    const float p_nee = 4.0f;
+    const float p_bsdf_unguided = 0.20f;
+    const float L_e = 28.0f;
+    const float L_ind = 0.45f;
+    /* Area light & indirect slab subtend 0.08 sr (e.g. 1.6x1.4m emitter at ~4m in a multi-light
+     * scene where p_NEE = p_select / omega = 4.0 sr^-1). Under stationary unguided MIS, the slab
+     * carries 6.4x more weighted energy; under guided q_mix MIS, Wave 1-3 positive feedback
+     * amplifies w_MIS by 50x-200x and collapses the vMF peak onto the direct area light. */
+    const float omega = 0.08f;
+    const float cos_min = 1.0f - omega / M_2PI_F;
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    for (int wave = 0; wave < 4; ++wave) {
+      GuidingSurfaceDist sdist{};
+      const bool have_dist = guiding_surface_dist_init(
+          kg, h_stat, c_stat, c_stat, N, 2.1885f, 1.0f, 1.0f, 1.0f, &sdist);
+      const float alpha = have_dist ? sdist.alpha : 0.0f;
+
+      const int n_rays = 4000 << wave; /* Exponential Cycles training waves (1x, 2x, 4x, 8x). */
+      for (int s = 0; s < n_rays; ++s) {
+        float3 wo;
+        if (have_dist && u01(rng) < alpha) {
+          guiding_surface_dist_sample(&sdist, make_float3(u01(rng), u01(rng), u01(rng)), &wo);
+          if (wo.z <= 0.0f) {
+            continue;
+          }
+        }
+        else {
+          const float r1 = u01(rng);
+          const float r2 = u01(rng);
+          const float r = std::sqrt(r1);
+          const float phi = M_2PI_F * r2;
+          wo = make_float3(r * std::cos(phi), r * std::sin(phi), std::sqrt(1.0f - r1));
+        }
+
+        const float p_b = fmaxf(wo.z * M_1_PI_F, 1.0e-6f);
+        const float p_g = have_dist ? guiding_surface_dist_pdf(&sdist, wo) : 0.0f;
+        const float q_mix = (1.0f - alpha) * p_b + alpha * p_g;
+
+        IntegratorStateCPU st{};
+        st.path.flag = 0u;
+        st.path.mis_ray_pdf = q_mix;
+        st.isect.t = 2.0f;
+        st.guiding.prev_cell_idx = h_stat;
+        st.guiding.prev_wi_oct = guiding_oct_encode(wo);
+        st.guiding.prev_hit_dist = 0.0f;
+        st.guiding.prev_trans_over_pdf = 1.0f / fmaxf(q_mix, M_1_4PI_F);
+        st.guiding.prev_unguided_pdf = p_bsdf_unguided;
+
+        if (dot(wo, light_dir) >= cos_min) {
+          const float guided_mis_weight = (q_mix * q_mix) / (q_mix * q_mix + p_nee * p_nee);
+          guiding_record_surface_emission(kg, &st, make_spectrum(L_e), guided_mis_weight, p_nee);
+        }
+        else if (dot(wo, slab_dir) >= cos_min) {
+          guiding_splat_radiance(
+              kg, h_stat, st.guiding.prev_wi_oct, 2.0f, L_ind * st.guiding.prev_trans_over_pdf, true);
+        }
+      }
+
+      for (int i = 0; i < (int)cread.size(); ++i) {
+        integrator_guiding_update_coarse(kg, i, 0.45f);
+      }
+      for (int i = 0; i < (int)fread.size(); ++i) {
+        integrator_guiding_update_em(kg, i, 1 << (wave + 1));
+      }
+    }
+
+    const GuidingReadCell &rc = fread[idx_stat];
+    TEST_EXPECT_TRUE((rc.flags & GUIDING_CELL_FLAG_TRAINED) != 0u);
+    int best_k = 0;
+    for (int k = 1; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      if (rc.lobes[k].weight > rc.lobes[best_k].weight) {
+        best_k = k;
+      }
+    }
+    const float3 mu_best = guiding_oct_decode(rc.lobes[best_k].mu_oct);
+    const float dot_slab = dot(mu_best, slab_dir);
+    const float dot_light = dot(mu_best, light_dir);
+    if (!(dot_slab > 0.98f)) {
+      fprintf(stderr,
+              "DIAG stationarity wave3 best_k=%d w=%.4f dot_slab=%.4f dot_light=%.4f\n",
+              best_k,
+              rc.lobes[best_k].weight,
+              dot_slab,
+              dot_light);
+    }
+    TEST_EXPECT_TRUE(dot_slab > 0.98f);
+  }
+
+  /* 3. guiding_surface_bsdf_lobe & guiding_surface_dist_init for glossy, refraction/translucent,
+   *    and bidirectional glass closures. */
+  {
+    const float3 wi = normalize(make_float3(0.0f, -0.6f, 0.8f));
+    const float3 R = normalize(2.0f * dot(N, wi) * N - wi);
+
+    /* (a) Dielectric GlossyFloorMat: diffuse sw=0.08 + GGX glossy sw=0.08, alpha=0.0064. */
+    ShaderData sd_floor{};
+    sd_floor.P = zero_float3();
+    sd_floor.N = N;
+    sd_floor.Ng = N;
+    sd_floor.wi = wi;
+    sd_floor.num_closure = 0;
+    sd_floor.num_closure_left = MAX_CLOSURE;
+
+    bsdf_diffuse_setup(&sd_floor, N, make_spectrum(0.08f));
+    sd_floor.closure[0].sample_weight = 0.08f;
+
+    ccl_private MicrofacetBsdf *ggx_floor = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+        &sd_floor, sizeof(MicrofacetBsdf), make_spectrum(0.08f));
+    TEST_EXPECT_TRUE(ggx_floor != nullptr);
+    ggx_floor->N = N;
+    ggx_floor->T = make_float3(1.0f, 0.0f, 0.0f);
+    ggx_floor->alpha_x = 0.0064f;
+    ggx_floor->alpha_y = 0.0064f;
+    ggx_floor->ior = 1.5f;
+    sd_floor.runtime_flag |= bsdf_microfacet_ggx_setup(ggx_floor);
+    ggx_floor->sample_weight = 0.08f;
+
+    float3 mu_b = zero_float3();
+    float kappa_b = 0.0f;
+    float non_sing_prob = 0.0f;
+    float guidable_prob = 0.0f;
+    guiding_surface_bsdf_lobe(kg, &sd_floor, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_TRUE(dot(mu_b, R) > 0.99f);
+    TEST_EXPECT_TRUE(kappa_b > 32.0f);
+    TEST_EXPECT_NEAR(non_sing_prob, 1.0f, 1.0e-5f);
+    TEST_EXPECT_NEAR(guidable_prob, 1.0f, 1.0e-5f);
+
+    /* Normal-incidence Fresnel on dark dielectric (diffuse sw=0.08, glossy sw=0.04, alpha=0.0064):
+     * glossy >= 0.15 * diffuse and mean_r2 < 0.04 => still aligns with R! */
+    ggx_floor->sample_weight = 0.04f;
+    guiding_surface_bsdf_lobe(kg, &sd_floor, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_TRUE(dot(mu_b, R) > 0.99f);
+    TEST_EXPECT_TRUE(kappa_b > 32.0f);
+
+    /* Create a symmetric trained cell (50% +N, 50% -N, kappa=16) for transmission/glass checks. */
+    float3 c_sym = zero_float3();
+    const uint32_t h_sym = guiding_resolve_cell(
+        kg, make_float3(4.5f, 0.5f, 0.5f), N, false, true, &c_sym);
+    TEST_EXPECT_TRUE(h_sym != GUIDING_CELL_INVALID);
+    const uint32_t idx_sym = GUIDING_HANDLE_GET_INDEX(h_sym);
+    fread[idx_sym].flags = GUIDING_CELL_FLAG_TRAINED;
+    fread[idx_sym].sample_count = 64.0f;
+    fread[idx_sym].guiding_alpha = 0.70f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      fread[idx_sym].lobes[k].mu_oct = guiding_oct_encode((k == 0) ? N : -N);
+      fread[idx_sym].lobes[k].kappa = 16.0f;
+      fread[idx_sym].lobes[k].weight = (k < 2) ? 0.5f : 0.0f;
+      fread[idx_sym].lobes[k].inv_mean_dist = 0.0f;
+    }
+
+    /* (b1) Pure GGX refraction: mu_b = -N and product lobes stay in -N hemisphere. */
+    ShaderData sd_refract{};
+    sd_refract.P = c_sym;
+    sd_refract.N = N;
+    sd_refract.Ng = N;
+    sd_refract.wi = wi;
+    sd_refract.num_closure = 0;
+    sd_refract.num_closure_left = MAX_CLOSURE;
+    ccl_private MicrofacetBsdf *ggx_refract = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+        &sd_refract, sizeof(MicrofacetBsdf), one_spectrum());
+    TEST_EXPECT_TRUE(ggx_refract != nullptr);
+    ggx_refract->N = N;
+    ggx_refract->T = make_float3(1.0f, 0.0f, 0.0f);
+    ggx_refract->alpha_x = 0.25f;
+    ggx_refract->alpha_y = 0.25f;
+    ggx_refract->ior = 1.5f;
+    sd_refract.runtime_flag |= bsdf_microfacet_ggx_refraction_setup(ggx_refract);
+    ggx_refract->sample_weight = 1.0f;
+
+    guiding_surface_bsdf_lobe(kg, &sd_refract, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_TRUE(dot(mu_b, N) < -0.99f);
+    TEST_EXPECT_NEAR(non_sing_prob, 1.0f, 1.0e-5f);
+    TEST_EXPECT_NEAR(guidable_prob, 1.0f, 1.0e-5f);
+
+    GuidingSurfaceDist d_refract{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, h_sym, c_sym, c_sym, mu_b, kappa_b, non_sing_prob, guidable_prob, 1.0f, &d_refract));
+    float refract_back_w = 0.0f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      if (dot(guiding_oct_decode(d_refract.prod_mu_oct[k]), N) < 0.0f) {
+        refract_back_w += guiding_unpack_weight(d_refract.prod_kw[k]);
+      }
+    }
+    TEST_EXPECT_TRUE(refract_back_w > 0.90f);
+
+    /* (b2) Pure translucent BSDF: mu_b = -N. */
+    ShaderData sd_translucent{};
+    sd_translucent.P = c_sym;
+    sd_translucent.N = N;
+    sd_translucent.Ng = N;
+    sd_translucent.wi = wi;
+    sd_translucent.num_closure = 0;
+    sd_translucent.num_closure_left = MAX_CLOSURE;
+    bsdf_translucent_setup(&sd_translucent, N, one_spectrum());
+    sd_translucent.closure[0].sample_weight = 1.0f;
+
+    guiding_surface_bsdf_lobe(
+        kg, &sd_translucent, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_TRUE(dot(mu_b, N) < -0.99f);
+    TEST_EXPECT_NEAR(non_sing_prob, 1.0f, 1.0e-5f);
+    TEST_EXPECT_NEAR(guidable_prob, 1.0f, 1.0e-5f);
+
+    /* (c) Bidirectional GGX glass: kappa_b == 0.0f, preserves back-hemisphere weight > 0.40
+     *     (and front-hemisphere weight > 0.40), zero NaNs in rad_pdf. */
+    ShaderData sd_glass{};
+    sd_glass.P = c_sym;
+    sd_glass.N = N;
+    sd_glass.Ng = N;
+    sd_glass.wi = wi;
+    sd_glass.num_closure = 0;
+    sd_glass.num_closure_left = MAX_CLOSURE;
+    ccl_private MicrofacetBsdf *ggx_glass = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+        &sd_glass, sizeof(MicrofacetBsdf), one_spectrum());
+    TEST_EXPECT_TRUE(ggx_glass != nullptr);
+    ggx_glass->N = N;
+    ggx_glass->T = make_float3(1.0f, 0.0f, 0.0f);
+    ggx_glass->alpha_x = 0.25f;
+    ggx_glass->alpha_y = 0.25f;
+    ggx_glass->ior = 1.52f;
+    sd_glass.runtime_flag |= bsdf_microfacet_ggx_glass_setup(ggx_glass);
+    ggx_glass->sample_weight = 1.0f;
+
+    guiding_surface_bsdf_lobe(kg, &sd_glass, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_NEAR(kappa_b, 0.0f, 1.0e-5f);
+    TEST_EXPECT_NEAR(non_sing_prob, 1.0f, 1.0e-5f);
+    TEST_EXPECT_NEAR(guidable_prob, 1.0f, 1.0e-5f);
+
+    GuidingSurfaceDist d_glass{};
+    TEST_EXPECT_TRUE(guiding_surface_dist_init(
+        kg, h_sym, c_sym, c_sym, mu_b, kappa_b, non_sing_prob, guidable_prob, 1.0f, &d_glass));
+    float glass_front_w = 0.0f;
+    float glass_back_w = 0.0f;
+    for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
+      const float w = guiding_unpack_weight(d_glass.prod_kw[k]);
+      if (dot(guiding_oct_decode(d_glass.prod_mu_oct[k]), N) < 0.0f) {
+        glass_back_w += w;
+      }
+      else {
+        glass_front_w += w;
+      }
+    }
+    TEST_EXPECT_TRUE(glass_back_w > 0.40f);
+    TEST_EXPECT_TRUE(glass_front_w > 0.40f);
+    TEST_EXPECT_NEAR(d_glass.prod_norm_Z, M_1_4PI_F, 1.0e-5f);
+
+    const float rad_pos = guiding_surface_dist_rad_pdf(kg, &d_glass, N);
+    const float rad_neg = guiding_surface_dist_rad_pdf(kg, &d_glass, -N);
+    const float prod_pos = guiding_surface_dist_pdf(&d_glass, N);
+    const float prod_neg = guiding_surface_dist_pdf(&d_glass, -N);
+    TEST_EXPECT_TRUE(isfinite_safe(rad_pos) && isfinite_safe(rad_neg));
+    TEST_EXPECT_NEAR(rad_pos, prod_pos, 1.0e-4f);
+    TEST_EXPECT_NEAR(rad_neg, prod_neg, 1.0e-4f);
+    const double glass_int = integrate_sphere_gl2(
+        [&](const float3 wo) { return guiding_surface_dist_rad_pdf(kg, &d_glass, wo); }, 120, 240);
+    TEST_EXPECT_NEAR(glass_int, 1.0, 5.0e-4);
+
+    /* Mixed Diffuse + Translucent (bidirectional front+back) also sets kappa_b == 0.0f. */
+    bsdf_diffuse_setup(&sd_translucent, N, one_spectrum());
+    sd_translucent.closure[1].sample_weight = 1.0f;
+    guiding_surface_bsdf_lobe(
+        kg, &sd_translucent, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_NEAR(kappa_b, 0.0f, 1.0e-5f);
+
+    /* Mixed GGX Glass + Huang hair preserves Task 2's whole-shader Huang hair bypass. */
+    ccl_private HuangHairBSDF *hbsdf = (ccl_private HuangHairBSDF *)bsdf_alloc(
+        &sd_glass, sizeof(HuangHairBSDF), one_spectrum());
+    TEST_EXPECT_TRUE(hbsdf != nullptr);
+    ccl_private HuangHairExtra *hextra = (ccl_private HuangHairExtra *)closure_alloc_extra(
+        &sd_glass, sizeof(HuangHairExtra));
+    TEST_EXPECT_TRUE(hextra != nullptr);
+    hbsdf->extra = hextra;
+    hbsdf->extra->R = 1.0f;
+    hbsdf->extra->TT = 1.0f;
+    hbsdf->extra->TRT = 1.0f;
+    hbsdf->extra->pixel_coverage = 1.0f;
+    hbsdf->roughness = 0.25f;
+    hbsdf->aspect_ratio = 1.0f;
+    hbsdf->tilt = 0.0f;
+    hbsdf->eta = 1.55f;
+    hbsdf->sigma = make_spectrum(0.3f);
+    sd_glass.runtime_flag |= bsdf_hair_huang_setup(&sd_glass, hbsdf, 0u);
+    guiding_surface_bsdf_lobe(kg, &sd_glass, &mu_b, &kappa_b, &non_sing_prob, &guidable_prob);
+    TEST_EXPECT_NEAR(non_sing_prob, 0.0f, 1.0e-6f);
+    TEST_EXPECT_NEAR(guidable_prob, 0.0f, 1.0e-6f);
+  }
+}
+
 static void run_test_adrrs_gpu_pool_saturation_and_rollback()
 {
   /* 8-thread contention hammer on adrrs_alloc_from_path_pool_atomic:
@@ -2768,6 +3154,11 @@ TEST(IntegratorGuidingStandalone, SurfaceRISGlossyVarianceAndWeightGuard)
 {
   run_test_surface_ris_glossy_variance_and_weight_guard();
 }
+
+TEST(IntegratorGuidingStandalone, DirectLightMISStationarityAndBSDFLobes)
+{
+  run_test_direct_light_mis_stationarity_and_bsdf_lobes();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -2790,6 +3181,7 @@ int main()
   ccl::run_test_tier1_overhead_elimination();
   ccl::run_test_tier2_precision_and_coherence();
   ccl::run_test_surface_ris_glossy_variance_and_weight_guard();
+  ccl::run_test_direct_light_mis_stationarity_and_bsdf_lobes();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

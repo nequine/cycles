@@ -669,7 +669,11 @@ struct GuidingSurfaceDist {
   bool valid;
 };
 
-/* Determine representative BSDF vMF lobe (mu_b, kappa_b) for analytical product IS. */
+/* Determine representative BSDF vMF lobe (mu_b, kappa_b) for analytical product IS.
+ * Preserves sharp/dominant glossy reflection lobes around R, flips pure transmission/translucent
+ * closures onto -N, and falls back to an isotropic sphere lobe (kappa_b == 0.0f) when both front
+ * and back hemispheres are active (glass or mixed reflection + transmission) so neither
+ * hemisphere is attenuated. */
 ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
                                                       const ccl_private ShaderData *sd,
                                                       ccl_private float3 *out_mu_b,
@@ -684,6 +688,8 @@ ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
   float sum_diffuse = 0.0f;
   float sum_glossy = 0.0f;
   float sum_glossy_rough2 = 0.0f;
+  float sum_trans = 0.0f;
+  float sum_glass = 0.0f;
   float3 N_avg = zero_float3();
 
   for (int i = 0; i < sd->num_closure; ++i) {
@@ -718,7 +724,16 @@ ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
     if (r2 >= rough_thresh) {
       sum_guidable += sw;
     }
-    if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
+    if (CLOSURE_IS_GLASS(sc->type) || sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
+      sum_glass += sw;
+    }
+    else if (sc->type == CLOSURE_BSDF_TRANSLUCENT_ID ||
+             sc->type == CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID ||
+             CLOSURE_IS_BSDF_TRANSMISSION(sc->type))
+    {
+      sum_trans += sw;
+    }
+    else if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
       sum_diffuse += sw;
     }
     else if (CLOSURE_IS_BSDF_GLOSSY(sc->type)) {
@@ -731,17 +746,40 @@ ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
   *out_guidable_prob = (sum_all > 0.0f) ? (sum_guidable / sum_all) : 0.0f;
 
   const float3 N_use = is_zero(N_avg) ? sd->N : safe_normalize(N_avg);
-  if (sum_diffuse >= sum_glossy * 0.25f || sum_glossy <= 0.0f) {
+  const float sum_front = sum_diffuse + sum_glossy;
+  const float sum_back = sum_trans;
+  const float hemi_eps = 1.0e-6f * sum_non_sing;
+
+  if (sum_glass > hemi_eps || (sum_front > hemi_eps && sum_back > hemi_eps)) {
+    /* Bidirectional reflection + transmission (glass or mixed front/back closures): use uniform
+     * sphere v_b = 1/(4*pi) so neither hemisphere is attenuated. */
+    *out_mu_b = N_use;
+    *out_kappa_b = 0.0f;
+  }
+  else if (sum_back > hemi_eps) {
+    /* Pure transmission or translucent closure (f(wo) == 0 on +N): flip cosine lobe to -N. */
+    *out_mu_b = -N_use;
+    *out_kappa_b = 2.1885f;
+  }
+  else if (sum_glossy > 0.0f) {
+    const float mean_r2 = sum_glossy_rough2 / fmaxf(sum_glossy, 1.0e-8f);
+    if (sum_glossy >= sum_diffuse || (mean_r2 < 0.04f && sum_glossy >= 0.15f * sum_diffuse)) {
+      /* Dominant or sharp glossy reflection lobe (including dielectric glossy floors):
+       * align product lobe around mirror reflection vector R. */
+      const float3 R = safe_normalize(2.0f * dot(N_use, sd->wi) * N_use - sd->wi);
+      *out_mu_b = is_zero(R) ? N_use : R;
+      *out_kappa_b = clamp(1.0f / fmaxf(mean_r2, 1.0e-4f), 2.1885f, 256.0f);
+    }
+    else {
+      /* Diffuse-dominated broad surface: cosine hemisphere approximation around +N. */
+      *out_mu_b = N_use;
+      *out_kappa_b = 2.1885f;
+    }
+  }
+  else {
     /* Cosine hemisphere approximation (exact 1st-moment vMF match to clamped cosine). */
     *out_mu_b = N_use;
     *out_kappa_b = 2.1885f;
-  }
-  else {
-    /* Pure rough glossy surface: align product lobe around reflection vector R. */
-    const float mean_r2 = sum_glossy_rough2 / fmaxf(sum_glossy, 1.0e-8f);
-    const float3 R = safe_normalize(2.0f * dot(N_use, sd->wi) * N_use - sd->wi);
-    *out_mu_b = R;
-    *out_kappa_b = clamp(0.5f / fmaxf(mean_r2, 0.01f), 2.1885f, 64.0f);
   }
 }
 
@@ -775,7 +813,7 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   const bool has_clamp = (kernel_data.integrator.sample_clamp_indirect < 1.0e8f);
   const float ung_lo = has_clamp ? 0.60f : 0.30f;
   const float ung_hi = has_clamp ? 0.90f : 0.70f;
-  if (unguided_throughput <= ung_lo) {
+  if (!(unguided_throughput > ung_lo)) {
     return false;
   }
 
@@ -830,12 +868,24 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
       }
     }
 
-    /* Closed-form analytical vMF x BSDF product lobe. */
-    const float3 vp = mu * kappa + mu_b * kappa_b;
-    const float kp = len(vp);
-    const float3 mup = (kp > 1.0e-5f) ? (vp / kp) : mu_b;
-    const float prod_k = clamp(kp, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
-    const float prod_i = guiding_vmf_product_integral(kappa, kappa_b, kp);
+    float3 mup;
+    float prod_k;
+    float prod_i;
+    if (kappa_b < 1.0e-4f) {
+      /* Isotropic / bidirectional BSDF (v_b = 1/(4*pi) across S^2): preserve parallax-shifted
+       * incident radiance lobes on both hemispheres without attenuation. */
+      mup = mu;
+      prod_k = kappa;
+      prod_i = M_1_4PI_F;
+    }
+    else {
+      /* Closed-form analytical vMF x BSDF product lobe. */
+      const float3 vp = mu * kappa + mu_b * kappa_b;
+      const float kp = len(vp);
+      mup = (kp > 1.0e-5f) ? (vp / kp) : mu_b;
+      prod_k = clamp(kp, GUIDING_KAPPA_MIN, GUIDING_KAPPA_MAX);
+      prod_i = guiding_vmf_product_integral(kappa, kappa_b, kp);
+    }
     const float pw = w * prod_i;
 
     mup_arr[k] = mup;
@@ -898,6 +948,10 @@ ccl_device_forceinline float guiding_surface_dist_rad_pdf_from_prod(
 {
   if (dist->prod_norm_Z <= 1.0e-12f) {
     return M_1_4PI_F;
+  }
+  if (dist->bsdf_kappa < 1.0e-4f) {
+    /* Isotropic BSDF lobe (v_b = 1/(4*pi) == prod_norm_Z): p_rad(wo) == prod_pdf directly. */
+    return fminf(prod_pdf, GUIDING_KAPPA_MAX * M_1_2PI_F);
   }
   const float v_b = guiding_vmf_pdf(guiding_oct_decode(dist->bsdf_mu_oct), dist->bsdf_kappa, wo);
   return fminf((dist->prod_norm_Z * prod_pdf) / fmaxf(v_b, 1.0e-4f), GUIDING_KAPPA_MAX * M_1_2PI_F);
@@ -2245,6 +2299,7 @@ ccl_device_forceinline void guiding_record_surface_bounce(
     if (!(label & LABEL_TRANSPARENT)) {
       INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
       INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
     }
     return;
   }
@@ -2287,14 +2342,39 @@ ccl_device_forceinline void guiding_record_surface_bounce(
 #endif
 }
 
+/* Stationary direct-emitter training MIS weight: evaluates the power heuristic against the
+ * previous bounce's unguided BSDF/phase PDF instead of guided q_mix so guiding cannot steal
+ * NEE's MIS share in a self-reinforcing positive feedback loop across training waves. */
+ccl_device_forceinline float guiding_direct_light_train_mis_weight(
+    ccl_attr_maybe_unused KernelGlobals kg,
+    ccl_attr_maybe_unused ConstIntegratorState state,
+    const float mis_weight,
+    ccl_attr_maybe_unused const float nee_pdf)
+{
+#if defined(__KERNEL_GUIDING__)
+  if (kernel_data.integrator.use_direct_light && nee_pdf > 0.0f &&
+      kernel_data.integrator.direct_light_sampling_type == DIRECT_LIGHT_SAMPLING_MIS)
+  {
+    const float prev_ung = INTEGRATOR_STATE(state, guiding, prev_unguided_pdf);
+    if (!(prev_ung > 0.0f)) {
+      return 0.0f;
+    }
+    const float r = nee_pdf / prev_ung;
+    return 1.0f / (1.0f + r * r);
+  }
+#endif
+  return mis_weight;
+}
+
 ccl_device_forceinline void guiding_record_surface_emission(
     ccl_attr_maybe_unused KernelGlobals kg,
     ccl_attr_maybe_unused IntegratorState state,
     ccl_attr_maybe_unused const Spectrum Le,
-    ccl_attr_maybe_unused const float mis_weight)
+    ccl_attr_maybe_unused const float mis_weight,
+    ccl_attr_maybe_unused const float nee_pdf = 0.0f)
 {
 #if defined(__KERNEL_GUIDING__)
-  if (!kernel_data.integrator.train_guiding) {
+  if (!kernel_data.integrator.train_guiding || !kernel_data.integrator.use_guiding_direct_light) {
     return;
   }
   if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
@@ -2305,7 +2385,8 @@ ccl_device_forceinline void guiding_record_surface_emission(
   if (prev_h == GUIDING_CELL_INVALID || prev_scale <= 0.0f) {
     return;
   }
-  const float eff_mis = kernel_data.integrator.use_guiding_mis_weights ? mis_weight : 1.0f;
+  const float train_mis = guiding_direct_light_train_mis_weight(kg, state, mis_weight, nee_pdf);
+  const float eff_mis = kernel_data.integrator.use_guiding_mis_weights ? train_mis : 1.0f;
   const float lum = average(Le) * eff_mis;
   if (lum > 1.0e-8f) {
     const float hit_t = INTEGRATOR_STATE(state, isect, t);
@@ -2324,13 +2405,15 @@ ccl_device_forceinline void guiding_record_light_surface_segment(
   /* Virtual light emission is splatted into prev_cell_idx by guiding_record_surface_emission. */
 }
 
-ccl_device_forceinline void guiding_record_background(ccl_attr_maybe_unused KernelGlobals kg,
-                                                      ccl_attr_maybe_unused IntegratorState state,
-                                                      ccl_attr_maybe_unused const Spectrum L,
-                                                      ccl_attr_maybe_unused const float mis_weight)
+ccl_device_forceinline void guiding_record_background(
+    ccl_attr_maybe_unused KernelGlobals kg,
+    ccl_attr_maybe_unused IntegratorState state,
+    ccl_attr_maybe_unused const Spectrum L,
+    ccl_attr_maybe_unused const float mis_weight,
+    ccl_attr_maybe_unused const float nee_pdf = 0.0f)
 {
 #if defined(__KERNEL_GUIDING__)
-  if (!kernel_data.integrator.train_guiding) {
+  if (!kernel_data.integrator.train_guiding || !kernel_data.integrator.use_guiding_direct_light) {
     return;
   }
   if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
@@ -2341,7 +2424,8 @@ ccl_device_forceinline void guiding_record_background(ccl_attr_maybe_unused Kern
   if (prev_h == GUIDING_CELL_INVALID || prev_scale <= 0.0f) {
     return;
   }
-  const float eff_mis = kernel_data.integrator.use_guiding_mis_weights ? mis_weight : 1.0f;
+  const float train_mis = guiding_direct_light_train_mis_weight(kg, state, mis_weight, nee_pdf);
+  const float eff_mis = kernel_data.integrator.use_guiding_mis_weights ? train_mis : 1.0f;
   const float lum = average(L) * eff_mis;
   if (lum > 1.0e-8f) {
     const uint32_t prev_wi = INTEGRATOR_STATE(state, guiding, prev_wi_oct);
@@ -2757,6 +2841,7 @@ ccl_device_forceinline void guiding_record_bssrdf_bounce(
   {
     INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
   }
 #endif
 }
@@ -2789,6 +2874,7 @@ ccl_device_forceinline
   {
     INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
     return;
   }
 
@@ -2909,6 +2995,7 @@ ccl_device_forceinline void guiding_record_volume_bounce(
   if ((INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_PASS) != 0u) {
     INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = GUIDING_CELL_INVALID;
     INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = 0.0f;
     return;
   }
 
