@@ -1113,6 +1113,14 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #ifdef __VOLUME__
   if (!(sd.shader_flag & SD_HAS_ONLY_VOLUME)) {
 #endif
+#if defined(__KERNEL_GPU__) && defined(__KERNEL_GUIDING__)
+    const bool is_adrrs_split_branch =
+        (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding &&
+        (path_flag & PATH_RAY_ADRRS_SPLIT_BRANCH) != 0u;
+#else
+    const bool is_adrrs_split_branch = false;
+#endif
 #ifdef __SUBSURFACE__
     /* Can skip shader evaluation for BSSRDF exit point without bump mapping. */
     if (!(path_flag & PATH_RAY_SUBSURFACE) || ((sd.shader_flag & SD_HAS_BSSRDF_BUMP)))
@@ -1120,8 +1128,12 @@ ccl_device int integrate_surface(KernelGlobals kg,
     {
       /* Evaluate shader. */
       PROFILING_EVENT(PROFILING_SHADE_SURFACE_EVAL);
-      surface_shader_eval<node_feature_mask>(
-          kg, state, &sd, render_buffer, path_visibility, path_flag);
+      surface_shader_eval<node_feature_mask>(kg,
+                                             state,
+                                             &sd,
+                                             is_adrrs_split_branch ? nullptr : render_buffer,
+                                             path_visibility,
+                                             path_flag);
     }
 
     if (sd.runtime_flag & SR_CACHE_MISS) {
@@ -1129,7 +1141,6 @@ ccl_device int integrate_surface(KernelGlobals kg,
     }
 
 #if defined(__KERNEL_GPU__) && defined(__KERNEL_GUIDING__)
-    const bool is_adrrs_split_branch = (path_flag & PATH_RAY_ADRRS_SPLIT_BRANCH) != 0u;
     int split_i = 0;
     int actual_splits = 1;
     if (is_adrrs_split_branch) {
@@ -1138,8 +1149,6 @@ ccl_device int integrate_surface(KernelGlobals kg,
       INTEGRATOR_STATE_WRITE(state, path, flag) = path_flag & ~PATH_RAY_ADRRS_SPLIT_MASK;
       INTEGRATOR_STATE_WRITE(state, path, mnee) &= (uint8_t)~PATH_MNEE_ADRRS_SPLIT_INDEX_MASK;
     }
-#else
-    const bool is_adrrs_split_branch = false;
 #endif
 
 #ifdef __SPECTRAL__
@@ -1208,7 +1217,9 @@ ccl_device int integrate_surface(KernelGlobals kg,
 
 #if defined(__KERNEL_GUIDING__)
     ADRRSDecision adrrs = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
-    if (!is_adrrs_split_branch) {
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding && !is_adrrs_split_branch)
+    {
       /* Stage 1 (Pre-NEE ADRRS): lock reference energy on bounce 0 and terminate low-importance
        * bounce >= 1 paths BEFORE vMF guiding setup and NEE shadow rays to avoid wasted work. */
       adrrs = adrrs_evaluate_surface_continuation(kg, state, &sd, &rng_state, path_flag);
@@ -1217,7 +1228,9 @@ ccl_device int integrate_surface(KernelGlobals kg,
       }
       if (adrrs.rr_inv_weight != 1.0f) {
         INTEGRATOR_STATE_WRITE(state, path, throughput) *= adrrs.rr_inv_weight;
-        INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) *= adrrs.rr_inv_weight;
+        if (kernel_data.integrator.train_guiding) {
+          INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) *= adrrs.rr_inv_weight;
+        }
       }
     }
 
@@ -1251,7 +1264,9 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #if defined(__KERNEL_GUIDING__)
         if (adrrs.rr_inv_weight != 1.0f) {
           INTEGRATOR_STATE_WRITE(state, path, throughput) /= adrrs.rr_inv_weight;
-          INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) /= adrrs.rr_inv_weight;
+          if (kernel_data.integrator.train_guiding) {
+            INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) /= adrrs.rr_inv_weight;
+          }
         }
 #endif
         return LABEL_CACHE_MISS;
@@ -1272,21 +1287,32 @@ ccl_device int integrate_surface(KernelGlobals kg,
     /* GPU Stage 2 (Post-NEE ADRRS): hand split requests off to dedicated
      * DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT so SHADE_SURFACE carries zero split loop, zero
      * integrator_state_copy_only(), and zero pool-allocation atomics. */
-    if (!is_adrrs_split_branch && adrrs.num_splits > 1) {
-      const uint32_t cur_flag = INTEGRATOR_STATE(state, path, flag);
-      INTEGRATOR_STATE_WRITE(state, path, flag) =
-          (cur_flag & ~PATH_RAY_ADRRS_SPLIT_MASK) |
-          adrrs_pack_split_request_flags(
-              adrrs.num_splits, current_kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
-      return LABEL_ADRRS_SPLIT;
-    }
+    int split_i_arg = 0;
+    int actual_splits_arg = 1;
+    uint32_t split_seed = 0u;
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding)
+    {
+      if (!is_adrrs_split_branch && adrrs.num_splits > 1) {
+        const uint32_t cur_flag = INTEGRATOR_STATE(state, path, flag);
+        INTEGRATOR_STATE_WRITE(state, path, flag) =
+            (cur_flag & ~PATH_RAY_ADRRS_SPLIT_MASK) |
+            adrrs_pack_split_request_flags(
+                adrrs.num_splits,
+                current_kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
+        return LABEL_ADRRS_SPLIT;
+      }
 
-    const uint32_t split_seed =
-        (actual_splits > 1) ? adrrs_gpu_split_seed(INTEGRATOR_STATE(state, path, render_pixel_index),
-                                                   INTEGRATOR_STATE(state, path, sample),
-                                                   INTEGRATOR_STATE(state, path, bounce),
-                                                   rng_state.rng_offset) :
-                              0u;
+      split_i_arg = split_i;
+      actual_splits_arg = actual_splits;
+      split_seed =
+          (actual_splits > 1) ?
+              adrrs_gpu_split_seed(INTEGRATOR_STATE(state, path, render_pixel_index),
+                                   INTEGRATOR_STATE(state, path, sample),
+                                   INTEGRATOR_STATE(state, path, bounce),
+                                   rng_state.rng_offset) :
+              0u;
+    }
     float sampled_alpha = 0.0f;
     continue_path_label = integrate_surface_bsdf_bssrdf_bounce(kg,
                                                                  state,
@@ -1294,18 +1320,22 @@ ccl_device int integrate_surface(KernelGlobals kg,
                                                                  &rng_state,
                                                                  guiding_dist_ptr,
                                                                  &sampled_alpha,
-                                                                 split_i,
-                                                                 actual_splits,
+                                                                 split_i_arg,
+                                                                 actual_splits_arg,
                                                                  split_seed);
-    if (!is_adrrs_split_branch && adrrs.defer_rr_post_bsdf) {
-      continue_path_label = adrrs_apply_post_bsdf_rr(
-          kg, state, &sd, &rng_state, &adrrs, continue_path_label, sampled_alpha);
-    }
-    if (split_i > 0) {
-      /* Only split_i == 0 splats radiance back into this vertex's GuidingWriteStats so
-       * num_queries:splat remains 1:1 (zero irradiance inflation feedback), while prev_cell_idx
-       * stays intact for exact P3.2 Light-Tree forward-MIS visibility parity. */
-      INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding)
+    {
+      if (!is_adrrs_split_branch && adrrs.defer_rr_post_bsdf) {
+        continue_path_label = adrrs_apply_post_bsdf_rr(
+            kg, state, &sd, &rng_state, &adrrs, continue_path_label, sampled_alpha);
+      }
+      if (kernel_data.integrator.train_guiding && split_i > 0) {
+        /* Only split_i == 0 splats radiance back into this vertex's GuidingWriteStats so
+         * num_queries:splat remains 1:1 (zero irradiance inflation feedback), while prev_cell_idx
+         * stays intact for exact P3.2 Light-Tree forward-MIS visibility parity. */
+        INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+      }
     }
 #  else
     /* Stage 2 (Post-NEE ADRRS): CPU DFS split stack stored on ThreadKernelGlobalsCPU. */
@@ -1382,7 +1412,9 @@ ccl_device int integrate_surface(KernelGlobals kg,
         /* Only split_i == 0 splats radiance back into this vertex's GuidingWriteStats so
          * num_queries:splat remains 1:1 (zero irradiance inflation feedback), while prev_cell_idx
          * stays intact for exact P3.2 Light-Tree forward-MIS visibility parity. */
-        INTEGRATOR_STATE_WRITE(target_state, guiding, prev_trans_over_pdf) = 0.0f;
+        if (kernel_data.integrator.train_guiding) {
+          INTEGRATOR_STATE_WRITE(target_state, guiding, prev_trans_over_pdf) = 0.0f;
+        }
 
 #    ifdef __VOLUME__
         if (branch_label & LABEL_TRANSMIT) {
@@ -1488,7 +1520,9 @@ ccl_device_forceinline void integrator_shade_surface(KernelGlobals kg,
 #endif
 
 #if defined(__KERNEL_GPU__) && defined(__KERNEL_GUIDING__)
-  if (continue_path_label == LABEL_ADRRS_SPLIT) {
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      kernel_data.integrator.use_guiding && continue_path_label == LABEL_ADRRS_SPLIT)
+  {
     integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT);
     return;
   }

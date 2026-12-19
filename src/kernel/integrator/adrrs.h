@@ -657,7 +657,9 @@ ccl_device_inline int adrrs_apply_post_bsdf_rr(KernelGlobals kg,
     }
     const float inv_p = 1.0f / p_surv;
     INTEGRATOR_STATE_WRITE(state, path, throughput) *= inv_p;
-    INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) *= inv_p;
+    if (kernel_data.integrator.train_guiding) {
+      INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) *= inv_p;
+    }
   }
 #else
   (void)kg;
@@ -703,8 +705,12 @@ ccl_device void integrator_adrrs_split(KernelGlobals kg, IntegratorState state)
   }
 
   const uint32_t base_flag = flag & ~PATH_RAY_ADRRS_SPLIT_MASK;
+#  ifdef __MNEE__
   const uint8_t base_mnee = INTEGRATOR_STATE(state, path, mnee) &
                             (uint8_t)~PATH_MNEE_ADRRS_SPLIT_INDEX_MASK;
+#  else
+  const uint8_t base_mnee = 0u;
+#  endif
   const uint32_t parent_rng_pixel = INTEGRATOR_STATE(state, path, rng_pixel);
   const int parent_bounce = INTEGRATOR_STATE(state, path, bounce);
   const uint32_t parent_rng_offset = INTEGRATOR_STATE(state, path, rng_offset);
@@ -783,11 +789,13 @@ ccl_device_inline void adrrs_snapshot_cpu_state(KernelGlobals kg,
 
   dst->guiding_current_cell_idx = state->guiding.current_cell_idx;
   dst->guiding_prev_cell_idx = state->guiding.prev_cell_idx;
-  dst->guiding_prev_wi_oct = state->guiding.prev_wi_oct;
-  dst->guiding_prev_hit_dist = state->guiding.prev_hit_dist;
-  dst->guiding_prev_trans_over_pdf = state->guiding.prev_trans_over_pdf;
-  dst->guiding_prev_unguided_pdf = state->guiding.prev_unguided_pdf;
-  dst->guiding_prev_guided_pdf = state->guiding.prev_guided_pdf;
+  if (kernel_data.integrator.train_guiding) {
+    dst->guiding_prev_wi_oct = state->guiding.prev_wi_oct;
+    dst->guiding_prev_hit_dist = state->guiding.prev_hit_dist;
+    dst->guiding_prev_trans_over_pdf = state->guiding.prev_trans_over_pdf;
+    dst->guiding_prev_unguided_pdf = state->guiding.prev_unguided_pdf;
+    dst->guiding_prev_guided_pdf = state->guiding.prev_guided_pdf;
+  }
   dst->guiding_adrrs_ref_energy = state->guiding.adrrs_ref_energy;
 
   dst->shadow_link_last_isect_prim = state->shadow_link.last_isect_prim;
@@ -859,11 +867,13 @@ ccl_device_inline void adrrs_restore_cpu_state(KernelGlobals kg,
 
   state->guiding.current_cell_idx = src->guiding_current_cell_idx;
   state->guiding.prev_cell_idx = src->guiding_prev_cell_idx;
-  state->guiding.prev_wi_oct = src->guiding_prev_wi_oct;
-  state->guiding.prev_hit_dist = src->guiding_prev_hit_dist;
-  state->guiding.prev_trans_over_pdf = src->guiding_prev_trans_over_pdf;
-  state->guiding.prev_unguided_pdf = src->guiding_prev_unguided_pdf;
-  state->guiding.prev_guided_pdf = src->guiding_prev_guided_pdf;
+  if (kernel_data.integrator.train_guiding) {
+    state->guiding.prev_wi_oct = src->guiding_prev_wi_oct;
+    state->guiding.prev_hit_dist = src->guiding_prev_hit_dist;
+    state->guiding.prev_trans_over_pdf = src->guiding_prev_trans_over_pdf;
+    state->guiding.prev_unguided_pdf = src->guiding_prev_unguided_pdf;
+    state->guiding.prev_guided_pdf = src->guiding_prev_guided_pdf;
+  }
   state->guiding.adrrs_ref_energy = src->guiding_adrrs_ref_energy;
 
   state->shadow_link.last_isect_prim = src->shadow_link_last_isect_prim;
@@ -890,8 +900,8 @@ ccl_device_inline int adrrs_cpu_split_stack_avail(KernelGlobals kg)
 ccl_device_inline void adrrs_pop_cpu_split_branch(KernelGlobals kg, IntegratorStateCPU *state)
 {
   kernel_assert(kg->adrrs_split_stack != nullptr && kg->adrrs_split_stack_top > 0);
-  const IntegratorSplitBranchCPU branch = kg->adrrs_split_stack[--kg->adrrs_split_stack_top];
-  adrrs_restore_cpu_state(kg, state, &branch);
+  const IntegratorSplitBranchCPU *branch = &kg->adrrs_split_stack[--kg->adrrs_split_stack_top];
+  adrrs_restore_cpu_state(kg, state, branch);
   INTEGRATOR_STATE_WRITE(&state->shadow, shadow_path, queued_kernel) = 0;
   INTEGRATOR_STATE_WRITE(&state->ao, shadow_path, queued_kernel) = 0;
 }

@@ -39,7 +39,7 @@
 CCL_NAMESPACE_BEGIN
 
 #if !defined(__KERNEL_GPU__)
-#  define ccl_device_guiding_cold static ccl_never_inline
+#  define ccl_device_guiding_cold static inline ccl_never_inline
 #else
 #  define ccl_device_guiding_cold ccl_device_noinline
 #endif
