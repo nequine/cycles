@@ -66,6 +66,8 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "integrator_intersect_mnee";
     case DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING:
       return "integrator_shadow_path_mnee_pending";
+    case DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT:
+      return "integrator_adrrs_split";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND:
       return "integrator_shade_background";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE:

@@ -3138,6 +3138,59 @@ static void run_test_tier1_overhead_elimination()
   }
 }
 
+static void run_test_adrrs_gpu_split_flag_pack_unpack()
+{
+  static_assert((PATH_RAY_SHADOW_FOR_LIGHT_LINKING & PATH_RAY_ADRRS_SPLIT_MASK) == 0u,
+                "ADRRS split bits must not overlap PATH_RAY_SHADOW_FOR_LIGHT_LINKING");
+  static_assert((PATH_RAY_EXTINCTION & PATH_RAY_ADRRS_SPLIT_MASK) == 0u,
+                "ADRRS split bits must not overlap PATH_RAY_EXTINCTION");
+  static_assert((PATH_RAY_SPECTRAL & PATH_RAY_ADRRS_SPLIT_MASK) == 0u,
+                "ADRRS split bits must not overlap PATH_RAY_SPECTRAL");
+  static_assert(((PATH_MNEE_VALID | PATH_MNEE_RECEIVER_ANCESTOR |
+                  PATH_MNEE_CULL_LIGHT_CONNECTION | PATH_MNEE_SAMPLED) &
+                 PATH_MNEE_ADRRS_SPLIT_INDEX_MASK) == 0u,
+                "ADRRS split index bits must not overlap existing PathRayMNEE bits");
+
+  for (int desired : {2, 3, 4}) {
+    for (bool rt : {false, true}) {
+      const uint32_t req = adrrs_pack_split_request_flags(desired, rt);
+      TEST_EXPECT_TRUE((req & PATH_RAY_ADRRS_SPLIT_BRANCH) == 0u);
+      TEST_EXPECT_TRUE(((req & PATH_RAY_ADRRS_SPLIT_RAYTRACE) != 0u) == rt);
+      TEST_EXPECT_TRUE((req & ~PATH_RAY_ADRRS_SPLIT_MASK) == 0u);
+      TEST_EXPECT_TRUE(adrrs_unpack_split_count(req) == desired);
+    }
+  }
+
+  /* Pool-saturation fallback K=1 and normal K in {2,3,4}. */
+  for (int actual : {1, 2, 3, 4}) {
+    const uint32_t bf = adrrs_pack_split_branch_flags(actual);
+    TEST_EXPECT_TRUE((bf & PATH_RAY_ADRRS_SPLIT_BRANCH) != 0u);
+    TEST_EXPECT_TRUE((bf & PATH_RAY_ADRRS_SPLIT_RAYTRACE) == 0u);
+    TEST_EXPECT_TRUE((bf & ~PATH_RAY_ADRRS_SPLIT_MASK) == 0u);
+    TEST_EXPECT_TRUE(adrrs_unpack_split_count(bf) == actual);
+    for (int i = 0; i < actual; ++i) {
+      const uint8_t mnee_bits = adrrs_pack_split_index_mnee(i);
+      TEST_EXPECT_TRUE((mnee_bits & (uint8_t)~PATH_MNEE_ADRRS_SPLIT_INDEX_MASK) == 0u);
+      const uint8_t combined_mnee = (uint8_t)(PATH_MNEE_VALID | PATH_MNEE_RECEIVER_ANCESTOR |
+                                              mnee_bits);
+      TEST_EXPECT_TRUE(adrrs_unpack_split_index(combined_mnee) == i);
+    }
+  }
+
+  /* Split seed is invariant to per-branch rng_pixel and deterministic per (pixel,sample,bounce,off). */
+  const uint32_t s0 = adrrs_gpu_split_seed(1234u, 7u, 1, 16u);
+  const uint32_t s1 = adrrs_gpu_split_seed(1234u, 7u, 1, 16u);
+  const uint32_t s_diff_bounce = adrrs_gpu_split_seed(1234u, 7u, 2, 16u);
+  const uint32_t s_diff_sample = adrrs_gpu_split_seed(1234u, 8u, 1, 16u);
+  const uint32_t s_diff_pixel = adrrs_gpu_split_seed(1235u, 7u, 1, 16u);
+  const uint32_t s_diff_off = adrrs_gpu_split_seed(1234u, 7u, 1, 17u);
+  TEST_EXPECT_TRUE(s0 == s1);
+  TEST_EXPECT_TRUE(s0 != s_diff_bounce);
+  TEST_EXPECT_TRUE(s0 != s_diff_sample);
+  TEST_EXPECT_TRUE(s0 != s_diff_pixel);
+  TEST_EXPECT_TRUE(s0 != s_diff_off);
+}
+
 static void run_test_tier2_precision_and_coherence()
 {
   /* 1. Compact struct sizes & exact product identity check (Tier 2.4). */
@@ -5991,6 +6044,11 @@ TEST(IntegratorGuidingStandalone, Bounce0VisGatingAndForwardMISParity)
 {
   run_test_bounce0_vis_gating_and_forward_mis_parity();
 }
+
+TEST(IntegratorGuidingStandalone, AdrrsGpuSplitFlagPackUnpack)
+{
+  run_test_adrrs_gpu_split_flag_pack_unpack();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -6022,6 +6080,7 @@ int main()
   ccl::run_test_view_scoped_em_summary_and_gated_touch();
   ccl::run_test_multishader_sss_proxy_and_exact_alpha_pdfs();
   ccl::run_test_bounce0_vis_gating_and_forward_mis_parity();
+  ccl::run_test_adrrs_gpu_split_flag_pack_unpack();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

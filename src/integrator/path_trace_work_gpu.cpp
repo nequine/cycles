@@ -608,11 +608,9 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
     queue_->copy_from_device(integrator_next_shadow_path_index_);
   }
 
-  /* Update next main path index after surface shading when ADRRS splitting is enabled
-   * (piggybacks on the immediate update_queue_counter_and_cache() synchronization). */
-  if (has_adrrs_splitting() && (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE ||
-                                kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE))
-  {
+  /* Update next main path index after ADRRS split dispatch (piggybacks on the immediate
+   * update_queue_counter_and_cache() synchronization). */
+  if (has_adrrs_splitting() && kernel == DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT) {
     queue_->copy_from_device(integrator_next_main_path_index_);
   }
 
@@ -682,8 +680,9 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE:
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK:
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT:
-    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE: {
-      /* Ray intersection kernels with integrator state. */
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:
+    case DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT: {
+      /* Ray intersection and ADRRS split kernels with integrator state. */
       const DeviceKernelArguments args(&d_path_index, &work_size);
 
       queue_->enqueue(kernel, work_size, args);

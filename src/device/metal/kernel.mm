@@ -278,6 +278,13 @@ bool ShaderCache::should_load_kernel(DeviceKernel device_kernel,
     }
   }
 
+  if (device_kernel == DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT) {
+    if ((device->kernel_features & KERNEL_FEATURE_PATH_GUIDING) == 0 || pso_type != PSO_GENERIC) {
+      /* Skip ADRRS split kernel when path guiding is disabled or for specialized PSOs. */
+      return false;
+    }
+  }
+
   if (pso_type != PSO_GENERIC) {
     /* Only specialize kernels where it can make an impact. */
     if (device_kernel < DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST ||

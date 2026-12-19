@@ -73,6 +73,59 @@ ccl_device_forceinline uint32_t adrrs_branch_rng_pixel(const uint32_t parent_rng
   return hash_hp_seeded_uint(parent_rng_pixel, seed);
 }
 
+/* Pack/unpack helpers for decoupled GPU ADRRS splitting.
+ * PathRayFlag bits 28..31 carry BRANCH, RAYTRACE, and COUNT (0->2, 1->3, 2->4, 3->1) without
+ * colliding with existing PathRayFlag bits 0..27 (including PATH_RAY_EXTINCTION and
+ * PATH_RAY_SPECTRAL). PathRayMNEE bits 4..5 carry split_i (0..3) during SHADE_SURFACE* re-entry. */
+ccl_device_forceinline uint32_t adrrs_encode_split_count(const int count)
+{
+  return (count <= 1) ? 3u : (uint32_t)(clamp(count, 2, 4) - 2);
+}
+
+ccl_device_forceinline uint32_t adrrs_pack_split_request_flags(const int desired_splits,
+                                                               const bool is_raytrace)
+{
+  return (adrrs_encode_split_count(desired_splits) << PATH_RAY_ADRRS_SPLIT_COUNT_SHIFT) |
+         (is_raytrace ? PATH_RAY_ADRRS_SPLIT_RAYTRACE : 0u);
+}
+
+ccl_device_forceinline uint32_t adrrs_pack_split_branch_flags(const int actual_splits)
+{
+  return PATH_RAY_ADRRS_SPLIT_BRANCH |
+         (adrrs_encode_split_count(actual_splits) << PATH_RAY_ADRRS_SPLIT_COUNT_SHIFT);
+}
+
+ccl_device_forceinline int adrrs_unpack_split_count(const uint32_t path_flag)
+{
+  const uint32_t code = (path_flag & PATH_RAY_ADRRS_SPLIT_COUNT_MASK) >>
+                        PATH_RAY_ADRRS_SPLIT_COUNT_SHIFT;
+  return (code == 3u) ? 1 : (int)(code + 2u);
+}
+
+ccl_device_forceinline uint8_t adrrs_pack_split_index_mnee(const int split_i)
+{
+  return (uint8_t)(((uint32_t)(split_i & 3)) << PATH_MNEE_ADRRS_SPLIT_INDEX_SHIFT);
+}
+
+ccl_device_forceinline int adrrs_unpack_split_index(const uint8_t path_mnee)
+{
+  return (int)((path_mnee & PATH_MNEE_ADRRS_SPLIT_INDEX_MASK) >>
+               PATH_MNEE_ADRRS_SPLIT_INDEX_SHIFT);
+}
+
+/* Deterministic split seed invariant to per-branch rng_pixel mutation so all split branches
+ * (parent split_i == 0 and children split_i >= 1) agree on the same stratification permutation
+ * without storing split_seed in IntegratorState. */
+ccl_device_forceinline uint32_t adrrs_gpu_split_seed(const uint32_t render_pixel_index,
+                                                     const uint32_t sample,
+                                                     const int bounce,
+                                                     const uint32_t rng_offset)
+{
+  return hash_hp_seeded_uint(render_pixel_index,
+                             (sample * 0x27D4EB2Fu) ^ ((uint32_t)bounce * 0x9E3779B9u) ^
+                                 (rng_offset * 0x85EBCA6Bu) ^ 0xD1B54A35u);
+}
+
 /* Tier 2.2: Exact uniform random permutation of {0..k-1} for k in {1..4}.
  * Preserves exact Uniform[0, 1) marginal distribution for every individual split branch (including
  * branch 0 which feeds guiding training splats) while stratifying all K split branches cleanly. */
@@ -609,6 +662,68 @@ ccl_device_inline int adrrs_apply_post_bsdf_rr(KernelGlobals kg,
 #endif
   return branch_label;
 }
+
+#if defined(__KERNEL_GPU__) && defined(__KERNEL_GUIDING__)
+
+ccl_device void integrator_adrrs_split(KernelGlobals kg, IntegratorState state)
+{
+  const uint32_t flag = INTEGRATOR_STATE(state, path, flag);
+  const int desired_splits = adrrs_unpack_split_count(flag);
+  const DeviceKernel return_kernel = (flag & PATH_RAY_ADRRS_SPLIT_RAYTRACE) ?
+                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE :
+                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE;
+  const uint32_t max_sort_keys = max(kernel_data.max_sort_keys, 1u);
+  const uint32_t raw_eff_key = INTEGRATOR_STATE(state, path, shader_sort_key) % max_sort_keys;
+
+  int gpu_split_base = 0;
+  const int granted = adrrs_alloc_from_path_pool_atomic(
+      &kernel_integrator_state.next_main_path_index[0],
+      kernel_integrator_state.max_num_paths,
+      max(desired_splits - 1, 0),
+      &gpu_split_base);
+  const int actual_splits = 1 + granted;
+
+  if (actual_splits > 1) {
+    const float inv_splits = 1.0f / (float)actual_splits;
+    INTEGRATOR_STATE_WRITE(state, path, throughput) *= inv_splits;
+    INTEGRATOR_STATE_WRITE(state, path, split_clamp_scale) *= inv_splits;
+#  ifdef __DENOISING_FEATURES__
+    if (flag & PATH_RAY_DENOISING_FEATURES) {
+      const Spectrum dft = INTEGRATOR_STATE(state, path, denoising_feature_throughput);
+      INTEGRATOR_STATE_WRITE(state, path, denoising_feature_throughput) = dft * inv_splits;
+    }
+#  endif
+  }
+
+  const uint32_t base_flag = flag & ~PATH_RAY_ADRRS_SPLIT_MASK;
+  const uint8_t base_mnee = INTEGRATOR_STATE(state, path, mnee) &
+                            (uint8_t)~PATH_MNEE_ADRRS_SPLIT_INDEX_MASK;
+  const uint32_t parent_rng_pixel = INTEGRATOR_STATE(state, path, rng_pixel);
+  const int parent_bounce = INTEGRATOR_STATE(state, path, bounce);
+  const uint32_t parent_rng_offset = INTEGRATOR_STATE(state, path, rng_offset);
+  const uint32_t branch_flag = base_flag | adrrs_pack_split_branch_flags(actual_splits);
+
+  for (int split_i = 1; split_i < actual_splits; ++split_i) {
+    const IntegratorState child = gpu_split_base + (split_i - 1);
+    integrator_state_copy_only(kg, child, state);
+    INTEGRATOR_STATE_WRITE(child, path, rng_pixel) = adrrs_branch_rng_pixel(
+        parent_rng_pixel, split_i, parent_bounce, parent_rng_offset);
+    INTEGRATOR_STATE_WRITE(child, path, flag) = branch_flag;
+    uint8_t child_mnee = base_mnee | adrrs_pack_split_index_mnee(split_i);
+#  ifdef __MNEE__
+    child_mnee &= (uint8_t)~PATH_MNEE_SAMPLED;
+#  endif
+    INTEGRATOR_STATE_WRITE(child, path, mnee) = child_mnee;
+    integrator_path_init_sorted_raw_key(child, return_kernel, raw_eff_key);
+  }
+
+  INTEGRATOR_STATE_WRITE(state, path, flag) = branch_flag;
+  INTEGRATOR_STATE_WRITE(state, path, mnee) = base_mnee | adrrs_pack_split_index_mnee(0);
+  integrator_path_next_sorted_raw_key(
+      state, DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT, return_kernel, raw_eff_key);
+}
+
+#endif /* __KERNEL_GPU__ && __KERNEL_GUIDING__ */
 
 #ifndef __KERNEL_GPU__
 

@@ -304,6 +304,16 @@ enum PathRayFlag : uint32_t {
 
   /* Path has associated wavelength. */
   PATH_RAY_SPECTRAL = (1U << 27U),
+
+  /* ADRRS decoupled GPU split state (bits 28..31; non-overlapping with bits 0..27).
+   * Request (SHADE_SURFACE* -> ADRRS_SPLIT): BRANCH=0, RAYTRACE=0/1, COUNT=desired (0->2, 1->3, 2->4).
+   * Branch (ADRRS_SPLIT -> SHADE_SURFACE*): BRANCH=1, RAYTRACE=0, COUNT=actual (0->2, 1->3, 2->4, 3->1).
+   * Branch index (0..3) lives in PathRayMNEE bits 4..5 during SHADE_SURFACE* re-entry. */
+  PATH_RAY_ADRRS_SPLIT_BRANCH = (1U << 28U),
+  PATH_RAY_ADRRS_SPLIT_RAYTRACE = (1U << 29U),
+  PATH_RAY_ADRRS_SPLIT_COUNT_SHIFT = 30U,
+  PATH_RAY_ADRRS_SPLIT_COUNT_MASK = (3U << 30U),
+  PATH_RAY_ADRRS_SPLIT_MASK = (0xFU << 28U),
 };
 
 // 8bit enum, just in case we need to move more variables in it
@@ -316,6 +326,10 @@ enum PathRayMNEE {
 
   /* MNEE path was successfully sampled in intersect_mnee. */
   PATH_MNEE_SAMPLED = (1U << 3U),
+
+  /* ADRRS decoupled GPU split branch index (0..3), cleared on SHADE_SURFACE* re-entry. */
+  PATH_MNEE_ADRRS_SPLIT_INDEX_SHIFT = 4U,
+  PATH_MNEE_ADRRS_SPLIT_INDEX_MASK = (3U << 4U),
 };
 
 /* Configure ray visibility bits for rays and objects respectively,
@@ -366,6 +380,7 @@ enum ClosureLabel {
   LABEL_SUBSURFACE_SCATTER = 256,
   LABEL_RAY_PORTAL = 512,
   LABEL_CACHE_MISS = 1024,
+  LABEL_ADRRS_SPLIT = -2,
 };
 
 /* Render Passes */
@@ -2052,6 +2067,7 @@ enum DeviceKernel : int {
   DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW,
   DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT,
   DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING,
+  DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT,
   DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL,
 
   DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY,

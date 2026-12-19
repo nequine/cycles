@@ -205,13 +205,11 @@ ccl_device_forceinline uint32_t integrator_coherence_sort_key(KernelGlobals kg,
   return shader_key * subbuckets + sub_key;
 }
 
-ccl_device_forceinline void integrator_path_init_sorted(KernelGlobals kg,
-                                                        IntegratorState state,
-                                                        const DeviceKernel next_kernel,
-                                                        const uint32_t key)
+ccl_device_forceinline void integrator_path_init_sorted_raw_key(IntegratorState state,
+                                                                const DeviceKernel next_kernel,
+                                                                const uint32_t raw_eff_key)
 {
-  const uint32_t eff_key = integrator_coherence_sort_key(kg, state, key);
-  const int key_ = INTEGRATOR_SORT_KEY(eff_key, state);
+  const int key_ = INTEGRATOR_SORT_KEY(raw_eff_key, state);
   atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
   INTEGRATOR_STATE_WRITE(state, path, shader_sort_key) = key_;
@@ -223,14 +221,12 @@ ccl_device_forceinline void integrator_path_init_sorted(KernelGlobals kg,
   atomic_fetch_and_add_uint32(&kernel_integrator_state.sort_key_counter[next_kernel][key_], 1);
 }
 
-ccl_device_forceinline void integrator_path_next_sorted(KernelGlobals kg,
-                                                        IntegratorState state,
-                                                        const DeviceKernel current_kernel,
-                                                        const DeviceKernel next_kernel,
-                                                        const uint32_t key)
+ccl_device_forceinline void integrator_path_next_sorted_raw_key(IntegratorState state,
+                                                                const DeviceKernel current_kernel,
+                                                                const DeviceKernel next_kernel,
+                                                                const uint32_t raw_eff_key)
 {
-  const uint32_t eff_key = integrator_coherence_sort_key(kg, state, key);
-  const int key_ = INTEGRATOR_SORT_KEY(eff_key, state);
+  const int key_ = INTEGRATOR_SORT_KEY(raw_eff_key, state);
   atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
                               1);
   atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
@@ -242,6 +238,25 @@ ccl_device_forceinline void integrator_path_next_sorted(KernelGlobals kg,
   }
 
   atomic_fetch_and_add_uint32(&kernel_integrator_state.sort_key_counter[next_kernel][key_], 1);
+}
+
+ccl_device_forceinline void integrator_path_init_sorted(KernelGlobals kg,
+                                                        IntegratorState state,
+                                                        const DeviceKernel next_kernel,
+                                                        const uint32_t key)
+{
+  const uint32_t eff_key = integrator_coherence_sort_key(kg, state, key);
+  integrator_path_init_sorted_raw_key(state, next_kernel, eff_key);
+}
+
+ccl_device_forceinline void integrator_path_next_sorted(KernelGlobals kg,
+                                                        IntegratorState state,
+                                                        const DeviceKernel current_kernel,
+                                                        const DeviceKernel next_kernel,
+                                                        const uint32_t key)
+{
+  const uint32_t eff_key = integrator_coherence_sort_key(kg, state, key);
+  integrator_path_next_sorted_raw_key(state, current_kernel, next_kernel, eff_key);
 }
 
 #else

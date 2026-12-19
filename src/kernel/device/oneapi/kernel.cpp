@@ -196,6 +196,13 @@ bool oneapi_kernel_is_required_for_features(const std::string &kernel_name,
     return false;
   }
 
+  if ((kernel_features & KERNEL_FEATURE_PATH_GUIDING) == 0 &&
+      kernel_name.find(device_kernel_as_string(DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT)) !=
+          std::string::npos)
+  {
+    return false;
+  }
+
   if (((kernel_features & (KERNEL_FEATURE_PATH_TRACING | KERNEL_FEATURE_BAKING)) == 0) &&
       ((kernel_name.find(device_kernel_as_string(DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST)) !=
         std::string::npos) ||
@@ -496,6 +503,11 @@ bool oneapi_enqueue_kernel(KernelContext *kernel_context,
                       local_size,
                       args,
                       oneapi_kernel_integrator_shade_dedicated_light);
+          break;
+        }
+        case DEVICE_KERNEL_INTEGRATOR_ADRRS_SPLIT: {
+          oneapi_call(
+              kg, cgh, global_size, local_size, args, oneapi_kernel_integrator_adrrs_split);
           break;
         }
         case DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY: {
