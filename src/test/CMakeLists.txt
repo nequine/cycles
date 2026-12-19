@@ -27,6 +27,7 @@ cycles_external_libraries_append(LIB)
 include_directories(${INC})
 
 set(SRC
+  bvh_metal_policy_test.cpp
   integrator_adaptive_sampling_test.cpp
   integrator_guiding_test.cpp
   integrator_render_scheduler_test.cpp
@@ -97,4 +98,13 @@ if(NOT WITH_GTESTS)
     BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
   )
   add_test(NAME cycles_integrator_adaptive_sampling_test COMMAND cycles_integrator_adaptive_sampling_test)
+
+  add_executable(cycles_bvh_metal_policy_test bvh_metal_policy_test.cpp)
+  target_compile_definitions(cycles_bvh_metal_policy_test PRIVATE CYCLES_BVH_METAL_POLICY_STANDALONE_MAIN)
+  target_link_libraries(cycles_bvh_metal_policy_test PRIVATE ${LIB})
+  set_target_properties(cycles_bvh_metal_policy_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+  )
+  add_test(NAME cycles_bvh_metal_policy_test COMMAND cycles_bvh_metal_policy_test)
 endif()

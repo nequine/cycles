@@ -128,6 +128,10 @@ class SceneParams {
   }
 };
 
+/* Count total TLAS instances across unpacked objects and packed PointInstancer
+ * prototype objects (`objects.size()` + sum of `ob->instance_tfm.size()`). */
+size_t count_total_tlas_instances(const vector<Object *> &objects);
+
 /* Scene */
 
 class Scene : public NodeOwner {

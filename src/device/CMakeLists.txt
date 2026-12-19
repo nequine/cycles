@@ -97,6 +97,7 @@ set(SRC_MULTI
 set(SRC_METAL
   metal/bvh.mm
   metal/bvh.h
+  metal/bvh_policy.h
   metal/device.mm
   metal/device.h
   metal/device_impl.mm

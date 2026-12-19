@@ -1,0 +1,245 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation / Atelier
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#ifdef CYCLES_BVH_METAL_POLICY_STANDALONE_MAIN
+#  include <cstdio>
+#  include <iostream>
+#  include <sstream>
+#  include <vector>
+#else
+#  include <gtest/gtest.h>
+#endif
+
+#include "bvh/params.h"
+#include "device/metal/bvh_policy.h"
+#include "scene/object.h"
+#include "scene/scene.h"
+#include "util/unique_ptr.h"
+#include "util/vector.h"
+
+#ifdef CYCLES_BVH_METAL_POLICY_STANDALONE_MAIN
+namespace {
+
+struct StandaloneTestEntry {
+  const char *suite;
+  const char *name;
+  void (*fn)();
+};
+
+inline std::vector<StandaloneTestEntry> &standalone_tests()
+{
+  static std::vector<StandaloneTestEntry> tests;
+  return tests;
+}
+
+inline int &standalone_failures()
+{
+  static int failures = 0;
+  return failures;
+}
+
+struct StandaloneTestRegistrar {
+  StandaloneTestRegistrar(const char *suite, const char *name, void (*fn)())
+  {
+    standalone_tests().push_back({suite, name, fn});
+  }
+};
+
+struct StandaloneAssertStream {
+  bool failed;
+  std::ostringstream oss;
+
+  StandaloneAssertStream(bool failed, const char *file, int line, const char *expr)
+      : failed(failed)
+  {
+    if (failed) {
+      oss << "FAIL " << file << ":" << line << ": " << expr;
+    }
+  }
+
+  ~StandaloneAssertStream()
+  {
+    if (failed) {
+      std::cerr << oss.str() << "\n";
+      standalone_failures()++;
+    }
+  }
+
+  template<typename T> StandaloneAssertStream &operator<<(const T &val)
+  {
+    if (failed) {
+      oss << val;
+    }
+    return *this;
+  }
+};
+
+}  // namespace
+
+#  define TEST(suite, name) \
+    static void test_##suite##_##name(); \
+    static StandaloneTestRegistrar reg_##suite##_##name( \
+        #suite, #name, &test_##suite##_##name); \
+    static void test_##suite##_##name()
+
+#  define EXPECT_TRUE(cond) StandaloneAssertStream(!(cond), __FILE__, __LINE__, #cond)
+#  define EXPECT_FALSE(cond) StandaloneAssertStream((cond), __FILE__, __LINE__, "!(" #cond ")")
+#  define EXPECT_EQ(a, b) StandaloneAssertStream(!((a) == (b)), __FILE__, __LINE__, #a " == " #b)
+#  define EXPECT_GT(a, b) StandaloneAssertStream(!((a) > (b)), __FILE__, __LINE__, #a " > " #b)
+#endif
+
+CCL_NAMESPACE_BEGIN
+
+TEST(BVHMetalPolicy, StandardLimitsDynamicAllowsRefitAndFastBuild)
+{
+  EXPECT_EQ(kMetalRTStandardMaxInstances, size_t(1) << 24);
+
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      100000, BVH_TYPE_DYNAMIC, /*support_refit_blas=*/true, /*requested_refit=*/true,
+      /*device_extended_limits=*/false);
+
+  EXPECT_FALSE(policy.extended_limits);
+  EXPECT_TRUE(policy.allow_refit_fast_build);
+  EXPECT_TRUE(policy.refit);
+  EXPECT_FALSE(policy.use_fast_trace);
+}
+
+TEST(BVHMetalPolicy, StandardLimitsBoundaryAt2To24)
+{
+  const size_t boundary = size_t(1) << 24; /* 16,777,216 */
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      boundary, BVH_TYPE_DYNAMIC, /*support_refit_blas=*/true, /*requested_refit=*/true,
+      /*device_extended_limits=*/false);
+
+  EXPECT_FALSE(policy.extended_limits);
+  EXPECT_TRUE(policy.allow_refit_fast_build);
+  EXPECT_TRUE(policy.refit);
+  EXPECT_FALSE(policy.use_fast_trace);
+}
+
+TEST(BVHMetalPolicy, ExtendedLimitsAbove2To24DisallowsRefitFastBuild)
+{
+  const size_t counts[] = {(size_t(1) << 24) + 1, 49218530};
+  const BVHType types[] = {BVH_TYPE_DYNAMIC, BVH_TYPE_STATIC};
+
+  for (const size_t count : counts) {
+    for (const BVHType bvh_type : types) {
+      for (const bool device_extended : {false, true}) {
+        const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+            count, bvh_type, /*support_refit_blas=*/true, /*requested_refit=*/true,
+            device_extended);
+
+        EXPECT_TRUE(policy.extended_limits);
+        EXPECT_FALSE(policy.refit);
+        EXPECT_FALSE(policy.allow_refit_fast_build);
+        EXPECT_TRUE(policy.use_fast_trace);
+      }
+    }
+  }
+}
+
+TEST(BVHMetalPolicy, StaticBVHAtStandardLimitsUsesFastTrace)
+{
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      100000, BVH_TYPE_STATIC, /*support_refit_blas=*/true, /*requested_refit=*/true,
+      /*device_extended_limits=*/false);
+
+  EXPECT_FALSE(policy.extended_limits);
+  EXPECT_FALSE(policy.allow_refit_fast_build);
+  EXPECT_TRUE(policy.use_fast_trace);
+  EXPECT_FALSE(policy.refit);
+}
+
+TEST(BVHMetalPolicy, UnsupportedRefitBlasFallsBackToFastTrace)
+{
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      100000, BVH_TYPE_DYNAMIC, /*support_refit_blas=*/false, /*requested_refit=*/true,
+      /*device_extended_limits=*/false);
+
+  EXPECT_FALSE(policy.extended_limits);
+  EXPECT_FALSE(policy.allow_refit_fast_build);
+  EXPECT_TRUE(policy.use_fast_trace);
+  EXPECT_FALSE(policy.refit);
+}
+
+TEST(BVHMetalPolicy, DeviceExtendedLimitsPreservedBelowThreshold)
+{
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      100000, BVH_TYPE_DYNAMIC, /*support_refit_blas=*/true, /*requested_refit=*/false,
+      /*device_extended_limits=*/true);
+
+  EXPECT_TRUE(policy.extended_limits);
+  EXPECT_TRUE(policy.allow_refit_fast_build);
+  EXPECT_FALSE(policy.use_fast_trace);
+  EXPECT_FALSE(policy.refit);
+}
+
+TEST(BVHMetalPolicy, CountTotalTLASInstancesIncludesPackedTransforms)
+{
+  vector<unique_ptr<Object>> storage;
+  vector<Object *> objects;
+
+  /* 3 unpacked objects. */
+  for (int i = 0; i < 3; ++i) {
+    storage.push_back(make_unique<Object>());
+    objects.push_back(storage.back().get());
+  }
+
+  /* 2 packed objects with 10,000,000 and 7,000,000 packed instances. */
+  {
+    auto ob = make_unique<Object>();
+    ob->instance_tfm.resize(10000000);
+    objects.push_back(ob.get());
+    storage.push_back(std::move(ob));
+  }
+  {
+    auto ob = make_unique<Object>();
+    ob->instance_tfm.resize(7000000);
+    objects.push_back(ob.get());
+    storage.push_back(std::move(ob));
+  }
+
+  const size_t total = count_total_tlas_instances(objects);
+  EXPECT_EQ(total, size_t(17000005));
+  EXPECT_GT(total, kMetalRTStandardMaxInstances);
+
+  /* Verify feeding the counted total into the policy automatically triggers extended limits
+   * and disables Refit | PreferFastBuild even on BVH_TYPE_DYNAMIC. */
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      total, BVH_TYPE_DYNAMIC, /*support_refit_blas=*/true, /*requested_refit=*/true,
+      /*device_extended_limits=*/false);
+  EXPECT_TRUE(policy.extended_limits);
+  EXPECT_FALSE(policy.allow_refit_fast_build);
+  EXPECT_FALSE(policy.refit);
+  EXPECT_TRUE(policy.use_fast_trace);
+}
+
+CCL_NAMESPACE_END
+
+#ifdef CYCLES_BVH_METAL_POLICY_STANDALONE_MAIN
+int main()
+{
+  int passed = 0;
+  for (const auto &entry : standalone_tests()) {
+    const int before = standalone_failures();
+    std::printf("[ RUN      ] %s.%s\n", entry.suite, entry.name);
+    entry.fn();
+    if (standalone_failures() == before) {
+      std::printf("[       OK ] %s.%s\n", entry.suite, entry.name);
+      passed++;
+    }
+    else {
+      std::printf("[  FAILED  ] %s.%s\n", entry.suite, entry.name);
+    }
+  }
+  const int failures = standalone_failures();
+  if (failures == 0) {
+    std::printf("[  PASSED  ] %d tests.\n", passed);
+    std::printf("cycles_bvh_metal_policy_test: all tests passed\n");
+    return 0;
+  }
+  std::printf("[  FAILED  ] %d assertion failures.\n", failures);
+  return 1;
+}
+#endif

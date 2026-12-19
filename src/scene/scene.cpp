@@ -686,14 +686,27 @@ void Scene::update_kernel_features()
   dscene.data.max_sort_keys = dscene.data.max_shaders * sort_subbuckets;
 
   /* Inform the device of the BVH limits. If this returns true, all BVHs
-   * and kernels need to be rebuilt. */
-  if (device->set_bvh_limits(objects.size(), kernel_max_prim_count)) {
+   * and kernels need to be rebuilt. Include packed PointInstancer instances
+   * so MetalRT extended limits (> 2^24) auto-enable before TLAS build. */
+  const size_t total_tlas_instances = count_total_tlas_instances(objects);
+  if (device->set_bvh_limits(total_tlas_instances, kernel_max_prim_count)) {
     kernels_loaded = false;
     for (Geometry *geom : geometry) {
       geom->need_update_rebuild = true;
       geom->tag_modified();
     }
   }
+}
+
+size_t count_total_tlas_instances(const vector<Object *> &objects)
+{
+  size_t total = objects.size();
+  for (const Object *ob : objects) {
+    if (ob != nullptr) {
+      total += ob->instance_tfm.size();
+    }
+  }
+  return total;
 }
 
 bool Scene::update(Progress &progress)

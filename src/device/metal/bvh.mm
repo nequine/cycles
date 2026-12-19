@@ -6,6 +6,7 @@
 
 #  include <algorithm>
 #  include <chrono>
+#  include <cstring>
 #  include <thread>
 #  include <vector>
 
@@ -14,10 +15,13 @@
 #  include "scene/object.h"
 #  include "scene/pointcloud.h"
 
+#  include "util/log.h"
 #  include "util/progress.h"
 #  include "util/task.h"
 
+#  include "device/device.h"
 #  include "device/metal/bvh.h"
+#  include "device/metal/bvh_policy.h"
 #  include "device/metal/util.h"
 
 CCL_NAMESPACE_BEGIN
@@ -128,6 +132,19 @@ struct BVHMetalBuildThrottler {
  * the viewport.
  * Note that dynamic BVH is still used on the scene level to speed up updates of instances and
  * such. #132782. */
+static string metal_command_buffer_error_description(id<MTLCommandBuffer> command_buffer)
+{
+  @autoreleasepool {
+    if (command_buffer && command_buffer.error) {
+      const char *desc = [[command_buffer.error localizedDescription] UTF8String];
+      if (desc != nullptr) {
+        return string(desc);
+      }
+    }
+  }
+  return string("unknown Metal error");
+}
+
 static bool support_refit_blas()
 {
   if (@available(macos 15.4, *)) {
@@ -210,15 +227,48 @@ bool BVHMetal::build_BLAS_mesh(Progress &progress,
   id<MTLBuffer> indexBuf = [mtl_device newBufferWithBytes:tris.data()
                                                    length:num_indices * sizeof(tris.data()[0])
                                                   options:MTLResourceStorageModeShared];
+  if (indexBuf == nil) {
+    const string err_msg = string_printf(
+        "System is out of GPU memory (Metal mesh BLAS index buffer allocation failed for %s)",
+        geom->name.c_str());
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    return false;
+  }
 
   if (num_motion_steps == 1) {
     posBuf = [mtl_device newBufferWithBytes:verts
                                      length:num_verts * sizeof(verts[0])
                                     options:MTLResourceStorageModeShared];
+    if (posBuf == nil) {
+      const string err_msg = string_printf(
+          "System is out of GPU memory (Metal mesh BLAS vertex buffer allocation failed for %s)",
+          geom->name.c_str());
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      [indexBuf release];
+      return false;
+    }
   }
   else {
     posBuf = [mtl_device newBufferWithLength:num_verts * num_motion_steps * sizeof(verts[0])
                                      options:MTLResourceStorageModeShared];
+    if (posBuf == nil) {
+      const string err_msg = string_printf(
+          "System is out of GPU memory (Metal motion mesh BLAS vertex buffer allocation failed "
+          "for %s)",
+          geom->name.c_str());
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      [indexBuf release];
+      return false;
+    }
     packed_float3 *dest_data = (packed_float3 *)[posBuf contents];
     for (size_t step = 0; step < num_motion_steps; ++step) {
       const packed_float3 *verts = attr_P->data_at_time_step<packed_float3>(step,
@@ -306,14 +356,69 @@ bool BVHMetal::build_BLAS_mesh(Progress &progress,
 
   MTLAccelerationStructureSizes accelSizes = [mtl_device
       accelerationStructureSizesWithDescriptor:accelDesc];
+
+  /* Estimated size of resources that will be wired for the GPU accelerated build.
+   * Acceleration-struct size is doubled to account for possible compaction step.
+   * Acquire the throttler BEFORE allocating the acceleration structure and scratch buffer. */
+  const size_t upload_bytes = posBuf.allocatedSize + indexBuf.allocatedSize;
+  const size_t wired_size = accelSizes.accelerationStructureSize * 2 +
+                            accelSizes.buildScratchBufferSize + upload_bytes;
+  g_bvh_build_throttler.acquire(wired_size);
+
   id<MTLAccelerationStructure> accel_uncompressed = [mtl_device
       newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
-  id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
-                                                     options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> scratchBuf = (accelSizes.buildScratchBufferSize > 0) ?
+                                 [mtl_device
+                                     newBufferWithLength:accelSizes.buildScratchBufferSize
+                                                 options:MTLResourceStorageModePrivate] :
+                                 nil;
   id<MTLBuffer> sizeBuf = [mtl_device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+  if (accel_uncompressed == nil ||
+      (accelSizes.buildScratchBufferSize > 0 && scratchBuf == nil) || sizeBuf == nil)
+  {
+    const string err_msg = string_printf(
+        "System is out of GPU memory (Metal mesh BLAS allocation failed for %s)",
+        geom->name.c_str());
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    if (accel_uncompressed) {
+      [accel_uncompressed release];
+    }
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
+    if (sizeBuf) {
+      [sizeBuf release];
+    }
+    [indexBuf release];
+    [posBuf release];
+    g_bvh_build_throttler.release(wired_size);
+    return false;
+  }
+
   id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
   id<MTLAccelerationStructureCommandEncoder> accelEnc =
-      [accelCommands accelerationStructureCommandEncoder];
+      accelCommands ? [accelCommands accelerationStructureCommandEncoder] : nil;
+  if (accelCommands == nil || accelEnc == nil) {
+    const string err_msg = string_printf(
+        "Failed to create Metal command encoder for mesh BLAS (%s)", geom->name.c_str());
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    [accel_uncompressed release];
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
+    [sizeBuf release];
+    [indexBuf release];
+    [posBuf release];
+    g_bvh_build_throttler.release(wired_size);
+    return false;
+  }
+
   if (refit) {
     [accelEnc refitAccelerationStructure:accel_struct
                               descriptor:accelDesc
@@ -335,53 +440,93 @@ bool BVHMetal::build_BLAS_mesh(Progress &progress,
   }
   [accelEnc endEncoding];
 
-  /* Estimated size of resources that will be wired for the GPU accelerated build.
-   * Acceleration-struct size is doubled to account for possible compaction step. */
-  size_t wired_size = posBuf.allocatedSize + indexBuf.allocatedSize + scratchBuf.allocatedSize +
-                      accel_uncompressed.allocatedSize * 2;
-
-  [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> /*command_buffer*/) {
+  [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> command_buffer) {
     /* free temp resources */
-    [scratchBuf release];
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
     [indexBuf release];
     [posBuf release];
+
+    if (command_buffer.status == MTLCommandBufferStatusError) {
+      const string err_msg = string_printf(
+          "Metal mesh BLAS build failed: %s",
+          metal_command_buffer_error_description(command_buffer).c_str());
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      [accel_uncompressed release];
+      [sizeBuf release];
+      g_bvh_build_throttler.release(wired_size);
+      return;
+    }
 
     if (use_fast_trace_bvh) {
       /* Compact the accel structure */
       uint64_t compressed_size = *(uint64_t *)sizeBuf.contents;
+      [sizeBuf release];
 
       dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
-        id<MTLAccelerationStructureCommandEncoder> accelEnc =
-            [accelCommands accelerationStructureCommandEncoder];
-        id<MTLAccelerationStructure> accel = [mtl_device
-            newAccelerationStructureWithSize:compressed_size];
-        [accelEnc copyAndCompactAccelerationStructure:accel_uncompressed
-                              toAccelerationStructure:accel];
-        [accelEnc endEncoding];
-        [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> /*command_buffer*/) {
-          set_accel_struct(accel);
-          [accel_uncompressed release];
+        @autoreleasepool {
+          id<MTLAccelerationStructure> accel = [mtl_device
+              newAccelerationStructureWithSize:compressed_size];
+          id<MTLCommandBuffer> compCommands = [queue commandBuffer];
+          id<MTLAccelerationStructureCommandEncoder> compEnc =
+              compCommands ? [compCommands accelerationStructureCommandEncoder] : nil;
+          if (accel == nil || compCommands == nil || compEnc == nil) {
+            const string err_msg =
+                "System is out of GPU memory (Metal mesh BLAS compaction allocation failed)";
+            LOG_ERROR << err_msg;
+            if (device) {
+              device->set_error(err_msg);
+            }
+            if (compEnc) {
+              [compEnc endEncoding];
+            }
+            if (accel) {
+              [accel release];
+            }
+            [accel_uncompressed release];
+            g_bvh_build_throttler.release(wired_size);
+            return;
+          }
+          [compEnc copyAndCompactAccelerationStructure:accel_uncompressed
+                               toAccelerationStructure:accel];
+          [compEnc endEncoding];
+          [compCommands addCompletedHandler:^(id<MTLCommandBuffer> comp_cmd_buf) {
+            if (comp_cmd_buf.status == MTLCommandBufferStatusError) {
+              const string err_msg = string_printf(
+                  "Metal mesh BLAS compaction failed: %s",
+                  metal_command_buffer_error_description(comp_cmd_buf).c_str());
+              LOG_ERROR << err_msg;
+              if (device) {
+                device->set_error(err_msg);
+              }
+              [accel release];
+            }
+            else {
+              set_accel_struct(accel);
+            }
+            [accel_uncompressed release];
 
-          /* Signal that we've finished doing GPU acceleration struct build. */
-          g_bvh_build_throttler.release(wired_size);
-        }];
-        [accelCommands commit];
+            /* Signal that we've finished doing GPU acceleration struct build. */
+            g_bvh_build_throttler.release(wired_size);
+          }];
+          [compCommands commit];
+        }
       });
     }
     else {
+      [sizeBuf release];
       /* set our acceleration structure to the uncompressed structure */
       set_accel_struct(accel_uncompressed);
 
       /* Signal that we've finished doing GPU acceleration struct build. */
       g_bvh_build_throttler.release(wired_size);
     }
-
-    [sizeBuf release];
   }];
 
-  /* Wait until it's safe to proceed with GPU acceleration struct build. */
-  g_bvh_build_throttler.acquire(wired_size);
   [accelCommands commit];
 
   return true;
@@ -474,6 +619,26 @@ bool BVHMetal::build_BLAS_hair(Progress &progress,
       radiusBuffer = [mtl_device newBufferWithBytes:radiusData.data()
                                              length:radiusData.size() * sizeof(float)
                                             options:MTLResourceStorageModeShared];
+
+      if (idxBuffer == nil || cpBuffer == nil || radiusBuffer == nil) {
+        const string err_msg = string_printf(
+            "System is out of GPU memory (Metal motion hair BLAS buffer allocation failed for %s)",
+            geom->name.c_str());
+        LOG_ERROR << err_msg;
+        if (device) {
+          device->set_error(err_msg);
+        }
+        if (idxBuffer) {
+          [idxBuffer release];
+        }
+        if (cpBuffer) {
+          [cpBuffer release];
+        }
+        if (radiusBuffer) {
+          [radiusBuffer release];
+        }
+        return false;
+      }
 
       std::vector<MTLMotionKeyframeData *> cp_ptrs;
       std::vector<MTLMotionKeyframeData *> radius_ptrs;
@@ -576,6 +741,26 @@ bool BVHMetal::build_BLAS_hair(Progress &progress,
                                              length:radiusData.size() * sizeof(float)
                                             options:MTLResourceStorageModeShared];
 
+      if (idxBuffer == nil || cpBuffer == nil || radiusBuffer == nil) {
+        const string err_msg = string_printf(
+            "System is out of GPU memory (Metal hair BLAS buffer allocation failed for %s)",
+            geom->name.c_str());
+        LOG_ERROR << err_msg;
+        if (device) {
+          device->set_error(err_msg);
+        }
+        if (idxBuffer) {
+          [idxBuffer release];
+        }
+        if (cpBuffer) {
+          [cpBuffer release];
+        }
+        if (radiusBuffer) {
+          [radiusBuffer release];
+        }
+        return false;
+      }
+
       geomDescCrv.controlPointBuffer = cpBuffer;
       geomDescCrv.radiusBuffer = radiusBuffer;
       geomDescCrv.controlPointCount = cpData.size();
@@ -641,15 +826,73 @@ bool BVHMetal::build_BLAS_hair(Progress &progress,
 
     MTLAccelerationStructureSizes accelSizes = [mtl_device
         accelerationStructureSizesWithDescriptor:accelDesc];
+
+    /* Estimated size of resources that will be wired for the GPU accelerated build.
+     * Acceleration-struct size is doubled to account for possible compaction step.
+     * Acquire the throttler BEFORE allocating the acceleration structure and scratch buffer. */
+    const size_t upload_bytes = cpBuffer.allocatedSize + radiusBuffer.allocatedSize +
+                                idxBuffer.allocatedSize;
+    const size_t wired_size = accelSizes.accelerationStructureSize * 2 +
+                              accelSizes.buildScratchBufferSize + upload_bytes;
+    g_bvh_build_throttler.acquire(wired_size);
+
     id<MTLAccelerationStructure> accel_uncompressed = [mtl_device
         newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
-    id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
-                                                       options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> scratchBuf = (accelSizes.buildScratchBufferSize > 0) ?
+                                   [mtl_device
+                                       newBufferWithLength:accelSizes.buildScratchBufferSize
+                                                   options:MTLResourceStorageModePrivate] :
+                                   nil;
     id<MTLBuffer> sizeBuf = [mtl_device newBufferWithLength:8
                                                     options:MTLResourceStorageModeShared];
+    if (accel_uncompressed == nil ||
+        (accelSizes.buildScratchBufferSize > 0 && scratchBuf == nil) || sizeBuf == nil)
+    {
+      const string err_msg = string_printf(
+          "System is out of GPU memory (Metal hair BLAS allocation failed for %s)",
+          geom->name.c_str());
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      if (accel_uncompressed) {
+        [accel_uncompressed release];
+      }
+      if (scratchBuf) {
+        [scratchBuf release];
+      }
+      if (sizeBuf) {
+        [sizeBuf release];
+      }
+      [cpBuffer release];
+      [radiusBuffer release];
+      [idxBuffer release];
+      g_bvh_build_throttler.release(wired_size);
+      return false;
+    }
+
     id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
     id<MTLAccelerationStructureCommandEncoder> accelEnc =
-        [accelCommands accelerationStructureCommandEncoder];
+        accelCommands ? [accelCommands accelerationStructureCommandEncoder] : nil;
+    if (accelCommands == nil || accelEnc == nil) {
+      const string err_msg = string_printf(
+          "Failed to create Metal command encoder for hair BLAS (%s)", geom->name.c_str());
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      [accel_uncompressed release];
+      if (scratchBuf) {
+        [scratchBuf release];
+      }
+      [sizeBuf release];
+      [cpBuffer release];
+      [radiusBuffer release];
+      [idxBuffer release];
+      g_bvh_build_throttler.release(wired_size);
+      return false;
+    }
+
     if (refit) {
       [accelEnc refitAccelerationStructure:accel_struct
                                 descriptor:accelDesc
@@ -671,54 +914,93 @@ bool BVHMetal::build_BLAS_hair(Progress &progress,
     }
     [accelEnc endEncoding];
 
-    /* Estimated size of resources that will be wired for the GPU accelerated build.
-     * Acceleration-struct size is doubled to account for possible compaction step. */
-    size_t wired_size = cpBuffer.allocatedSize + radiusBuffer.allocatedSize +
-                        idxBuffer.allocatedSize + scratchBuf.allocatedSize +
-                        accel_uncompressed.allocatedSize * 2;
-
-    [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> /*command_buffer*/) {
+    [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> command_buffer) {
       /* free temp resources */
-      [scratchBuf release];
+      if (scratchBuf) {
+        [scratchBuf release];
+      }
       [cpBuffer release];
       [radiusBuffer release];
       [idxBuffer release];
 
+      if (command_buffer.status == MTLCommandBufferStatusError) {
+        const string err_msg = string_printf(
+            "Metal hair BLAS build failed: %s",
+            metal_command_buffer_error_description(command_buffer).c_str());
+        LOG_ERROR << err_msg;
+        if (device) {
+          device->set_error(err_msg);
+        }
+        [accel_uncompressed release];
+        [sizeBuf release];
+        g_bvh_build_throttler.release(wired_size);
+        return;
+      }
+
       if (use_fast_trace_bvh) {
         uint64_t compressed_size = *(uint64_t *)sizeBuf.contents;
+        [sizeBuf release];
 
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-          id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
-          id<MTLAccelerationStructureCommandEncoder> accelEnc =
-              [accelCommands accelerationStructureCommandEncoder];
-          id<MTLAccelerationStructure> accel = [mtl_device
-              newAccelerationStructureWithSize:compressed_size];
-          [accelEnc copyAndCompactAccelerationStructure:accel_uncompressed
-                                toAccelerationStructure:accel];
-          [accelEnc endEncoding];
-          [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> /*command_buffer*/) {
-            set_accel_struct(accel);
-            [accel_uncompressed release];
+          @autoreleasepool {
+            id<MTLAccelerationStructure> accel = [mtl_device
+                newAccelerationStructureWithSize:compressed_size];
+            id<MTLCommandBuffer> compCommands = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> compEnc =
+                compCommands ? [compCommands accelerationStructureCommandEncoder] : nil;
+            if (accel == nil || compCommands == nil || compEnc == nil) {
+              const string err_msg =
+                  "System is out of GPU memory (Metal hair BLAS compaction allocation failed)";
+              LOG_ERROR << err_msg;
+              if (device) {
+                device->set_error(err_msg);
+              }
+              if (compEnc) {
+                [compEnc endEncoding];
+              }
+              if (accel) {
+                [accel release];
+              }
+              [accel_uncompressed release];
+              g_bvh_build_throttler.release(wired_size);
+              return;
+            }
+            [compEnc copyAndCompactAccelerationStructure:accel_uncompressed
+                                 toAccelerationStructure:accel];
+            [compEnc endEncoding];
+            [compCommands addCompletedHandler:^(id<MTLCommandBuffer> comp_cmd_buf) {
+              if (comp_cmd_buf.status == MTLCommandBufferStatusError) {
+                const string err_msg = string_printf(
+                    "Metal hair BLAS compaction failed: %s",
+                    metal_command_buffer_error_description(comp_cmd_buf).c_str());
+                LOG_ERROR << err_msg;
+                if (device) {
+                  device->set_error(err_msg);
+                }
+                [accel release];
+              }
+              else {
+                set_accel_struct(accel);
+              }
+              [accel_uncompressed release];
 
-            /* Signal that we've finished doing GPU acceleration struct build. */
-            g_bvh_build_throttler.release(wired_size);
-          }];
-          [accelCommands commit];
+              /* Signal that we've finished doing GPU acceleration struct build. */
+              g_bvh_build_throttler.release(wired_size);
+            }];
+            [compCommands commit];
+          }
         });
       }
       else {
+        [sizeBuf release];
         /* set our acceleration structure to the uncompressed structure */
         set_accel_struct(accel_uncompressed);
 
         /* Signal that we've finished doing GPU acceleration struct build. */
         g_bvh_build_throttler.release(wired_size);
       }
-
-      [sizeBuf release];
     }];
 
-    /* Wait until it's safe to proceed with GPU acceleration struct build. */
-    g_bvh_build_throttler.acquire(wired_size);
     [accelCommands commit];
 
     return true;
@@ -762,6 +1044,16 @@ bool BVHMetal::build_BLAS_pointcloud(Progress &progress,
   id<MTLBuffer> aabbBuf = [mtl_device
       newBufferWithLength:num_aabbs * sizeof(MTLAxisAlignedBoundingBox)
                   options:MTLResourceStorageModeShared];
+  if (aabbBuf == nil) {
+    const string err_msg = string_printf(
+        "System is out of GPU memory (Metal pointcloud BLAS AABB buffer allocation failed for %s)",
+        geom->name.c_str());
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    return false;
+  }
   MTLAxisAlignedBoundingBox *aabb_data = (MTLAxisAlignedBoundingBox *)[aabbBuf contents];
 
   /* Get AABBs for each motion step */
@@ -859,14 +1151,67 @@ bool BVHMetal::build_BLAS_pointcloud(Progress &progress,
 
   MTLAccelerationStructureSizes accelSizes = [mtl_device
       accelerationStructureSizesWithDescriptor:accelDesc];
+
+  /* Estimated size of resources that will be wired for the GPU accelerated build.
+   * Acceleration-struct size is doubled to account for possible compaction step.
+   * Acquire the throttler BEFORE allocating the acceleration structure and scratch buffer. */
+  const size_t upload_bytes = aabbBuf.allocatedSize;
+  const size_t wired_size = accelSizes.accelerationStructureSize * 2 +
+                            accelSizes.buildScratchBufferSize + upload_bytes;
+  g_bvh_build_throttler.acquire(wired_size);
+
   id<MTLAccelerationStructure> accel_uncompressed = [mtl_device
       newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
-  id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
-                                                     options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> scratchBuf = (accelSizes.buildScratchBufferSize > 0) ?
+                                 [mtl_device
+                                     newBufferWithLength:accelSizes.buildScratchBufferSize
+                                                 options:MTLResourceStorageModePrivate] :
+                                 nil;
   id<MTLBuffer> sizeBuf = [mtl_device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+  if (accel_uncompressed == nil ||
+      (accelSizes.buildScratchBufferSize > 0 && scratchBuf == nil) || sizeBuf == nil)
+  {
+    const string err_msg = string_printf(
+        "System is out of GPU memory (Metal pointcloud BLAS allocation failed for %s)",
+        geom->name.c_str());
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    if (accel_uncompressed) {
+      [accel_uncompressed release];
+    }
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
+    if (sizeBuf) {
+      [sizeBuf release];
+    }
+    [aabbBuf release];
+    g_bvh_build_throttler.release(wired_size);
+    return false;
+  }
+
   id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
   id<MTLAccelerationStructureCommandEncoder> accelEnc =
-      [accelCommands accelerationStructureCommandEncoder];
+      accelCommands ? [accelCommands accelerationStructureCommandEncoder] : nil;
+  if (accelCommands == nil || accelEnc == nil) {
+    const string err_msg = string_printf(
+        "Failed to create Metal command encoder for pointcloud BLAS (%s)", geom->name.c_str());
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    [accel_uncompressed release];
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
+    [sizeBuf release];
+    [aabbBuf release];
+    g_bvh_build_throttler.release(wired_size);
+    return false;
+  }
+
   if (refit) {
     [accelEnc refitAccelerationStructure:accel_struct
                               descriptor:accelDesc
@@ -888,52 +1233,92 @@ bool BVHMetal::build_BLAS_pointcloud(Progress &progress,
   }
   [accelEnc endEncoding];
 
-  /* Estimated size of resources that will be wired for the GPU accelerated build.
-   * Acceleration-struct size is doubled to account for possible compaction step. */
-  size_t wired_size = aabbBuf.allocatedSize + scratchBuf.allocatedSize +
-                      accel_uncompressed.allocatedSize * 2;
-
-  [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> /*command_buffer*/) {
+  [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> command_buffer) {
     /* free temp resources */
-    [scratchBuf release];
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
     [aabbBuf release];
+
+    if (command_buffer.status == MTLCommandBufferStatusError) {
+      const string err_msg = string_printf(
+          "Metal pointcloud BLAS build failed: %s",
+          metal_command_buffer_error_description(command_buffer).c_str());
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      [accel_uncompressed release];
+      [sizeBuf release];
+      g_bvh_build_throttler.release(wired_size);
+      return;
+    }
 
     if (use_fast_trace_bvh) {
       /* Compact the accel structure */
       uint64_t compressed_size = *(uint64_t *)sizeBuf.contents;
+      [sizeBuf release];
 
       dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
-        id<MTLAccelerationStructureCommandEncoder> accelEnc =
-            [accelCommands accelerationStructureCommandEncoder];
-        id<MTLAccelerationStructure> accel = [mtl_device
-            newAccelerationStructureWithSize:compressed_size];
-        [accelEnc copyAndCompactAccelerationStructure:accel_uncompressed
-                              toAccelerationStructure:accel];
-        [accelEnc endEncoding];
-        [accelCommands addCompletedHandler:^(id<MTLCommandBuffer> /*command_buffer*/) {
-          set_accel_struct(accel);
-          [accel_uncompressed release];
+        @autoreleasepool {
+          id<MTLAccelerationStructure> accel = [mtl_device
+              newAccelerationStructureWithSize:compressed_size];
+          id<MTLCommandBuffer> compCommands = [queue commandBuffer];
+          id<MTLAccelerationStructureCommandEncoder> compEnc =
+              compCommands ? [compCommands accelerationStructureCommandEncoder] : nil;
+          if (accel == nil || compCommands == nil || compEnc == nil) {
+            const string err_msg =
+                "System is out of GPU memory (Metal pointcloud BLAS compaction allocation failed)";
+            LOG_ERROR << err_msg;
+            if (device) {
+              device->set_error(err_msg);
+            }
+            if (compEnc) {
+              [compEnc endEncoding];
+            }
+            if (accel) {
+              [accel release];
+            }
+            [accel_uncompressed release];
+            g_bvh_build_throttler.release(wired_size);
+            return;
+          }
+          [compEnc copyAndCompactAccelerationStructure:accel_uncompressed
+                               toAccelerationStructure:accel];
+          [compEnc endEncoding];
+          [compCommands addCompletedHandler:^(id<MTLCommandBuffer> comp_cmd_buf) {
+            if (comp_cmd_buf.status == MTLCommandBufferStatusError) {
+              const string err_msg = string_printf(
+                  "Metal pointcloud BLAS compaction failed: %s",
+                  metal_command_buffer_error_description(comp_cmd_buf).c_str());
+              LOG_ERROR << err_msg;
+              if (device) {
+                device->set_error(err_msg);
+              }
+              [accel release];
+            }
+            else {
+              set_accel_struct(accel);
+            }
+            [accel_uncompressed release];
 
-          /* Signal that we've finished doing GPU acceleration struct build. */
-          g_bvh_build_throttler.release(wired_size);
-        }];
-        [accelCommands commit];
+            /* Signal that we've finished doing GPU acceleration struct build. */
+            g_bvh_build_throttler.release(wired_size);
+          }];
+          [compCommands commit];
+        }
       });
     }
     else {
+      [sizeBuf release];
       /* set our acceleration structure to the uncompressed structure */
       set_accel_struct(accel_uncompressed);
 
       /* Signal that we've finished doing GPU acceleration struct build. */
       g_bvh_build_throttler.release(wired_size);
     }
-
-    [sizeBuf release];
   }];
 
-  /* Wait until it's safe to proceed with GPU acceleration struct build. */
-  g_bvh_build_throttler.acquire(wired_size);
   [accelCommands commit];
   return true;
 }
@@ -1075,10 +1460,14 @@ bool BVHMetal::build_TLAS(Progress &progress,
   const bool have_packed = (num_packed_instances > 0) && !use_instance_motion;
   const uint32_t packed_tlas_offset = num_instances;
   const uint32_t num_tlas_instances = num_instances + (have_packed ? num_packed_instances : 0);
-  if (refit && num_tlas_instances != last_tlas_instance_count) {
-    refit = false;
-  }
-  const bool use_fast_trace_bvh = (params.bvh_type == BVH_TYPE_STATIC) || !support_refit_blas();
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      num_tlas_instances,
+      static_cast<BVHType>(params.bvh_type),
+      support_refit_blas(),
+      refit && (num_tlas_instances == last_tlas_instance_count),
+      extended_limits);
+  refit = policy.refit;
+  const bool use_fast_trace_bvh = policy.use_fast_trace;
 
   NSMutableArray *all_blas = [NSMutableArray array];
   unordered_map<const BVHMetal *, int> instance_mapping;
@@ -1104,9 +1493,22 @@ bool BVHMetal::build_TLAS(Progress &progress,
   }
 
   /* Allocate a GPU buffer for the instance data and populate it */
-  id<MTLBuffer> instanceBuf = [mtl_device newBufferWithLength:(size_t)num_tlas_instances *
-                                                              instance_size
-                                                      options:MTLResourceStorageModeShared];
+  id<MTLBuffer> instanceBuf = nil;
+  if (num_tlas_instances > 0) {
+    instanceBuf = [mtl_device newBufferWithLength:(size_t)num_tlas_instances * instance_size
+                                          options:MTLResourceStorageModeShared];
+    if (instanceBuf == nil) {
+      const string err_msg = string_printf(
+          "System is out of GPU memory (Metal TLAS instance buffer allocation failed for %u "
+          "instances)",
+          num_tlas_instances);
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      return false;
+    }
+  }
   id<MTLBuffer> motion_transforms_buf = nil;
   MTLPackedFloat4x3 *matrix_motion_transforms = nullptr;
 #  if defined(MAC_OS_VERSION_15_0)
@@ -1119,6 +1521,20 @@ bool BVHMetal::build_TLAS(Progress &progress,
         motion_transforms_buf = [mtl_device
             newBufferWithLength:num_motion_transforms * sizeof(MTLComponentTransform)
                         options:MTLResourceStorageModeShared];
+        if (motion_transforms_buf == nil) {
+          const string err_msg = string_printf(
+              "System is out of GPU memory (Metal TLAS motion transforms allocation failed for %u "
+              "transforms)",
+              num_motion_transforms);
+          LOG_ERROR << err_msg;
+          if (device) {
+            device->set_error(err_msg);
+          }
+          if (instanceBuf) {
+            [instanceBuf release];
+          }
+          return false;
+        }
         decomposed_motion_transforms = (MTLComponentTransform *)motion_transforms_buf.contents;
       }
     }
@@ -1128,6 +1544,20 @@ bool BVHMetal::build_TLAS(Progress &progress,
       motion_transforms_buf = [mtl_device
           newBufferWithLength:num_motion_transforms * sizeof(MTLPackedFloat4x3)
                       options:MTLResourceStorageModeShared];
+      if (motion_transforms_buf == nil) {
+        const string err_msg = string_printf(
+            "System is out of GPU memory (Metal TLAS motion transforms allocation failed for %u "
+            "transforms)",
+            num_motion_transforms);
+        LOG_ERROR << err_msg;
+        if (device) {
+          device->set_error(err_msg);
+        }
+        if (instanceBuf) {
+          [instanceBuf release];
+        }
+        return false;
+      }
       matrix_motion_transforms = (MTLPackedFloat4x3 *)motion_transforms_buf.contents;
     }
   }
@@ -1261,6 +1691,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
           }
           else {
             /* Clear transform to identity matrix */
+            memset(t, 0, sizeof(float) * 12);
             t[0] = t[4] = t[8] = 1.0f;
           }
         }
@@ -1283,6 +1714,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
         desc.intersectionFunctionTableOffset = 0;
         desc.options = MTLAccelerationStructureInstanceOptionOpaque;
         float *t = (float *)&desc.transformationMatrix;
+        memset(t, 0, sizeof(float) * 12);
         t[0] = t[4] = t[8] = 1.0f;
         continue;
       }
@@ -1303,6 +1735,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
       }
       else {
         /* Clear transform to identity matrix */
+        memset(t, 0, sizeof(float) * 12);
         t[0] = t[4] = t[8] = 1.0f;
       }
     }
@@ -1404,26 +1837,74 @@ bool BVHMetal::build_TLAS(Progress &progress,
 #  endif
   }
 
-  if (extended_limits) {
+  if (policy.extended_limits) {
     accelDesc.usage |= MTLAccelerationStructureUsageExtendedLimits;
   }
-  if (!use_fast_trace_bvh) {
+  if (policy.allow_refit_fast_build) {
     accelDesc.usage |= (MTLAccelerationStructureUsageRefit |
                         MTLAccelerationStructureUsagePreferFastBuild);
   }
   else if (@available(macos 26.0, *)) {
-    accelDesc.usage |= MTLAccelerationStructureUsagePreferFastIntersection;
+    if (policy.use_fast_trace) {
+      accelDesc.usage |= MTLAccelerationStructureUsagePreferFastIntersection;
+    }
   }
 
   MTLAccelerationStructureSizes accelSizes = [mtl_device
       accelerationStructureSizesWithDescriptor:accelDesc];
   id<MTLAccelerationStructure> accel = [mtl_device
       newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
-  id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
-                                                     options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> scratchBuf = (accelSizes.buildScratchBufferSize > 0) ?
+                                 [mtl_device
+                                     newBufferWithLength:accelSizes.buildScratchBufferSize
+                                                 options:MTLResourceStorageModePrivate] :
+                                 nil;
+  if (accel == nil || (accelSizes.buildScratchBufferSize > 0 && scratchBuf == nil)) {
+    const string err_msg = string_printf(
+        "System is out of GPU memory (Metal TLAS allocation failed for %u instances)",
+        num_tlas_instances);
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    if (accel) {
+      [accel release];
+    }
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
+    if (motion_transforms_buf) {
+      [motion_transforms_buf release];
+    }
+    if (instanceBuf) {
+      [instanceBuf release];
+    }
+    return false;
+  }
+
   id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
   id<MTLAccelerationStructureCommandEncoder> accelEnc =
-      [accelCommands accelerationStructureCommandEncoder];
+      accelCommands ? [accelCommands accelerationStructureCommandEncoder] : nil;
+  if (accelCommands == nil || accelEnc == nil) {
+    const string err_msg = string_printf(
+        "Failed to create Metal command encoder for TLAS (%u instances)", num_tlas_instances);
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    [accel release];
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
+    if (motion_transforms_buf) {
+      [motion_transforms_buf release];
+    }
+    if (instanceBuf) {
+      [instanceBuf release];
+    }
+    return false;
+  }
+
   if (refit) {
     [accelEnc refitAccelerationStructure:accel_struct
                               descriptor:accelDesc
@@ -1444,8 +1925,25 @@ bool BVHMetal::build_TLAS(Progress &progress,
   if (motion_transforms_buf) {
     [motion_transforms_buf release];
   }
-  [instanceBuf release];
-  [scratchBuf release];
+  if (instanceBuf) {
+    [instanceBuf release];
+  }
+  if (scratchBuf) {
+    [scratchBuf release];
+  }
+
+  if (accelCommands.status == MTLCommandBufferStatusError) {
+    const string err_msg = string_printf(
+        "Metal TLAS build failed (%u instances): %s",
+        num_tlas_instances,
+        metal_command_buffer_error_description(accelCommands).c_str());
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    [accel release];
+    return false;
+  }
 
   /* Cache top and bottom-level acceleration structs */
   set_accel_struct(accel);
