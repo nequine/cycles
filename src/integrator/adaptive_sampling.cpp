@@ -10,31 +10,37 @@ CCL_NAMESPACE_BEGIN
 
 AdaptiveSampling::AdaptiveSampling() = default;
 
+int AdaptiveSampling::step_for_sample(const int sample) const
+{
+  if (adaptive_step <= 1) {
+    return 1;
+  }
+  int step = adaptive_step;
+  const int max_step = max(adaptive_step, 256);
+  while (step < max_step && sample >= step * 16) {
+    step <<= 1;
+  }
+  return step;
+}
+
 int AdaptiveSampling::align_samples(const int start_sample, const int num_samples) const
 {
   if (!use) {
     return num_samples;
   }
 
-  /*
-   * The naive implementation goes as following:
-   *
-   *   int count = 1;
-   *   while (!need_filter(start_sample + count - 1) && count < num_samples) {
-   *     ++count;
-   *   }
-   *   return count;
-   */
-
   /* 0-based sample index at which first filtering will happen. */
-  const int first_filter_sample = (min_samples + 1) | (adaptive_step - 1);
+  const int first_step = step_for_sample(min_samples + 1);
+  const int first_filter_sample = (min_samples + 1) | (first_step - 1);
 
   /* Allow as many samples as possible until the first filter sample. */
   if (start_sample + num_samples <= first_filter_sample) {
     return num_samples;
   }
 
-  const int next_filter_sample = max(first_filter_sample, start_sample | (adaptive_step - 1));
+  const int base_sample = max(first_filter_sample, start_sample);
+  const int step = step_for_sample(base_sample);
+  const int next_filter_sample = base_sample | (step - 1);
 
   const int num_samples_until_filter = next_filter_sample - start_sample + 1;
 
@@ -51,7 +57,8 @@ bool AdaptiveSampling::need_filter(const int sample) const
     return false;
   }
 
-  return (sample & (adaptive_step - 1)) == (adaptive_step - 1);
+  const int step = step_for_sample(sample);
+  return (sample & (step - 1)) == (step - 1);
 }
 
 CCL_NAMESPACE_END

@@ -101,4 +101,40 @@ TEST(AdaptiveSampling, need_filter)
   EXPECT_EQ(actual_samples_to_filter, expected_samples_to_filter);
 }
 
+TEST(AdaptiveSampling, progressive_high_spp_step)
+{
+  AdaptiveSampling adaptive_sampling;
+  adaptive_sampling.use = true;
+  adaptive_sampling.min_samples = 64;
+  adaptive_sampling.adaptive_step = 16;
+
+  /* Exact base step below 256 spp, then power-of-two progression up to 256. */
+  EXPECT_EQ(adaptive_sampling.step_for_sample(64), 16);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(255), 16);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(256), 32);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(511), 32);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(512), 64);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(1024), 128);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(2048), 256);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(4095), 256);
+
+  /* Every scheduled chunk across 0..4096 must land exactly on a filter point, never skip one,
+   * and significantly reduce total barrier count vs fixed 16-sample checks (252 -> 44). */
+  int sample = 0;
+  int barriers = 0;
+  while (sample < 4096) {
+    const int n = adaptive_sampling.align_samples(sample, 4096 - sample);
+    ASSERT_GT(n, 0);
+    for (int s = sample; s < sample + n - 1; ++s) {
+      EXPECT_FALSE(adaptive_sampling.need_filter(s)) << "Skipped filter at sample " << s;
+    }
+    EXPECT_TRUE(adaptive_sampling.need_filter(sample + n - 1))
+        << "Did not land on filter at sample " << (sample + n - 1);
+    sample += n;
+    barriers++;
+  }
+  EXPECT_EQ(sample, 4096);
+  EXPECT_EQ(barriers, 44);
+}
+
 CCL_NAMESPACE_END

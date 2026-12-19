@@ -34,6 +34,12 @@ class AdaptiveSampling {
    * `sample` is the 0-based index of sample. */
   bool need_filter(const int sample) const;
 
+  /* Effective power-of-two adaptive convergence check interval at `sample`.
+   * Preserves exact `adaptive_step` for `sample < 16 * adaptive_step` and doubles cleanly at
+   * power-of-two tier boundaries (capped at 256) so high-SPP GPU renders do not drain the full
+   * bounce wavefront every 16 samples while maintaining <= 6-12.5% sample granularity. */
+  int step_for_sample(const int sample) const;
+
   bool use = false;
   int adaptive_step = 0;
   int min_samples = 0;
