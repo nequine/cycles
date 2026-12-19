@@ -410,8 +410,16 @@ ccl_device bool light_sample_from_position(KernelGlobals kg,
   /* Randomly select a light. */
 #ifdef __LIGHT_TREE__
   if (kernel_data.integrator.use_light_tree) {
-    if (!light_tree_sample<false>(
-            kg, rand.z, P, N, 0.0f, object_receiver, runtime_flags, ls, vis_mask_cell, vis_q_cell))
+    if (!light_tree_sample<false>(kg,
+                                  rand.z,
+                                  P,
+                                  N,
+                                  0.0f,
+                                  object_receiver,
+                                  runtime_flags,
+                                  ls,
+                                  vis_mask_cell,
+                                  (vis_mask_cell != 0xFFFFFFFFu) ? &vis_q_cell : nullptr))
     {
       return false;
     }
@@ -531,7 +539,7 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
                           triangle,
                           light_link_receiver_forward(kg, state),
                           vis_mask_cell,
-                          vis_q_cell);
+                          (vis_mask_cell != 0xFFFFFFFFu) ? &vis_q_cell : nullptr);
   }
   else
 #endif
@@ -596,7 +604,7 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
                           kernel_data_fetch(light_to_tree, object_id),
                           light_link_receiver_forward(kg, state),
                           vis_mask_cell,
-                          vis_q_cell);
+                          (vis_mask_cell != 0xFFFFFFFFu) ? &vis_q_cell : nullptr);
   }
   else
 #endif
@@ -677,7 +685,7 @@ ccl_device_inline float light_sample_mis_weight_forward_background(
                           light,
                           light_link_receiver_forward(kg, state),
                           vis_mask_cell,
-                          vis_q_cell);
+                          (vis_mask_cell != 0xFFFFFFFFu) ? &vis_q_cell : nullptr);
   }
   else
 #endif

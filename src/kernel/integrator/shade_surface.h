@@ -304,8 +304,10 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       kernel_data.integrator.use_guiding)
   {
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
-        state, path, split_clamp_scale);
+    if ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0) {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
+          state, path, split_clamp_scale);
+    }
     if (kernel_data.integrator.train_guiding) {
       const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
       const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
@@ -1076,7 +1078,8 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
   }
 #  if defined(__KERNEL_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-      kernel_data.integrator.use_guiding)
+      kernel_data.integrator.use_guiding &&
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0)
   {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
         state, path, split_clamp_scale);

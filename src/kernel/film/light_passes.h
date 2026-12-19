@@ -514,7 +514,8 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
   float split_clamp_scale = 1.0f;
 #if defined(__KERNEL_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-      kernel_data.integrator.use_guiding)
+      kernel_data.integrator.use_guiding &&
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0)
   {
     split_clamp_scale = INTEGRATOR_STATE(state, shadow_guiding, split_clamp_scale);
   }
@@ -673,7 +674,8 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
   float split_clamp_scale = 1.0f;
 #if defined(__KERNEL_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-      kernel_data.integrator.use_guiding)
+      kernel_data.integrator.use_guiding &&
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0)
   {
     split_clamp_scale = INTEGRATOR_STATE(state, path, split_clamp_scale);
   }
@@ -720,7 +722,8 @@ ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
   float split_clamp_scale = 1.0f;
 #if defined(__KERNEL_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-      kernel_data.integrator.use_guiding)
+      kernel_data.integrator.use_guiding &&
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0)
   {
     split_clamp_scale = INTEGRATOR_STATE(state, path, split_clamp_scale);
   }
@@ -756,7 +759,8 @@ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
   float split_clamp_scale = 1.0f;
 #if defined(__KERNEL_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-      kernel_data.integrator.use_guiding)
+      kernel_data.integrator.use_guiding &&
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0)
   {
     split_clamp_scale = INTEGRATOR_STATE(state, path, split_clamp_scale);
   }

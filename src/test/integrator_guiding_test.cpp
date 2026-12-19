@@ -3514,15 +3514,15 @@ static void run_test_tier2_precision_and_coherence()
   lt_base.data.integrator.use_light_tree = 1;
   ThreadKernelGlobalsCPU lt_kg(lt_base, nullptr, prof, 0);
 
-  const float p0 = light_tree_pdf<false>(&lt_kg, zero_float3(), N_up, 0.0f, 0u, 0, 0u, OBJECT_NONE, vm, vq);
-  const float p1 = light_tree_pdf<false>(&lt_kg, zero_float3(), N_up, 0.0f, 0u, 0, 1u, OBJECT_NONE, vm, vq);
+  const float p0 = light_tree_pdf<false>(&lt_kg, zero_float3(), N_up, 0.0f, 0u, 0, 0u, OBJECT_NONE, vm, &vq);
+  const float p1 = light_tree_pdf<false>(&lt_kg, zero_float3(), N_up, 0.0f, 0u, 0, 1u, OBJECT_NONE, vm, &vq);
   TEST_EXPECT_NEAR(p0 + p1, 1.0f, 1.0e-5f);
   /* 20%-visible cluster must receive ~fv1 / (fv1 + 1.0) ~ 19% weight (NOT binary 50%!). */
   TEST_EXPECT_NEAR(p0, fv1 / (fv1 + fv3), 1.0e-5f);
   for (int s = 0; s < 32; ++s) {
     LightSample ls{};
     const float r = ((float)s + 0.5f) / 32.0f;
-    TEST_EXPECT_TRUE(light_tree_sample<false>(&lt_kg, r, zero_float3(), N_up, 0.0f, OBJECT_NONE, 0, &ls, vm, vq));
+    TEST_EXPECT_TRUE(light_tree_sample<false>(&lt_kg, r, zero_float3(), N_up, 0.0f, OBJECT_NONE, 0, &ls, vm, &vq));
     const float expected_p = (ls.emitter_id == 0) ? p0 : p1;
     TEST_EXPECT_NEAR(ls.pdf_selection, expected_p, 1.0e-6f);
   }
@@ -5946,6 +5946,178 @@ static void run_test_bounce0_vis_gating_and_forward_mis_parity()
   TEST_EXPECT_TRUE(resolve_forward_vis_mask(1u, 0.5f) == 0xFFFFFFFFu);
 }
 
+static void run_test_light_tree_eval_vis_weight_parity()
+{
+  auto pack_vis_and_mask = [](const uint32_t nibbles[32], GuidingVisRead *out_q) -> uint32_t {
+    out_q->words[0] = out_q->words[1] = out_q->words[2] = out_q->words[3] = 0u;
+    uint32_t vis_mask = 0u;
+    for (uint32_t c = 0u; c < 32u; ++c) {
+      const uint32_t q = nibbles[c] & 0xFu;
+      out_q->words[c >> 3u] |= (q << ((c & 7u) * 4u));
+      if (q == 15u) {
+        vis_mask |= (1u << c);
+      }
+    }
+    return vis_mask;
+  };
+
+  auto expect_bit_exact = [](const float got, const float expected) {
+    uint32_t got_bits = 0u;
+    uint32_t exp_bits = 0u;
+    memcpy(&got_bits, &got, sizeof(uint32_t));
+    memcpy(&exp_bits, &expected, sizeof(uint32_t));
+    TEST_EXPECT_TRUE(got_bits == exp_bits);
+  };
+
+  /* Boundary nibble tables: all-0, all-15, alternating 0/15, single-cluster 15, ramp 0..15. */
+  const uint32_t boundary_masks[] = {
+      0u,
+      1u,
+      1u << 7u,
+      1u << 8u,
+      1u << 31u,
+      0x000000FFu,
+      0xFF000000u,
+      0xAAAAAAAAu,
+      0x55555555u,
+      0xFFFFFFFFu,
+  };
+  for (int pattern = 0; pattern < 5; ++pattern) {
+    uint32_t nibs[32];
+    for (uint32_t c = 0u; c < 32u; ++c) {
+      if (pattern == 0) {
+        nibs[c] = 0u;
+      }
+      else if (pattern == 1) {
+        nibs[c] = 15u;
+      }
+      else if (pattern == 2) {
+        nibs[c] = (c & 1u) ? 15u : 0u;
+      }
+      else if (pattern == 3) {
+        nibs[c] = (c == 19u) ? 15u : (c % 15u);
+      }
+      else {
+        nibs[c] = c & 0xFu;
+      }
+    }
+    GuidingVisRead vis_q{};
+    const uint32_t vis_mask = pack_vis_and_mask(nibs, &vis_q);
+    for (const uint32_t node_mask : boundary_masks) {
+      const float ref = light_tree_eval_vis_nibbles(vis_q, node_mask);
+      const float fast = light_tree_eval_vis_weight(vis_mask, &vis_q, node_mask);
+      expect_bit_exact(fast, ref);
+    }
+  }
+
+  /* Null / all-zero binary fallback checks. */
+  const GuidingVisRead zero_q = {{0u, 0u, 0u, 0u}};
+  expect_bit_exact(light_tree_eval_vis_weight(0x00000001u, nullptr, 0u), 1.0f);
+  expect_bit_exact(light_tree_eval_vis_weight(0x00000001u, nullptr, 0x00000001u), 1.0f);
+  expect_bit_exact(light_tree_eval_vis_weight(0x00000001u, nullptr, 0x00000002u),
+                   GUIDING_LIGHT_VIS_FLOOR);
+  expect_bit_exact(light_tree_eval_vis_weight(0x00000004u, &zero_q, 0x00000004u), 1.0f);
+  expect_bit_exact(light_tree_eval_vis_weight(0x00000004u, &zero_q, 0x00000008u),
+                   GUIDING_LIGHT_VIS_FLOOR);
+
+  /* Randomized 32-cluster nibble tables where ((vis_mask >> c) & 1u) == (q_c == 15u). */
+  std::mt19937 rng(0xC0DEC0DEu);
+  std::uniform_int_distribution<uint32_t> q_dist(0u, 15u);
+  std::uniform_int_distribution<uint32_t> mask_dist(0u, 0xFFFFFFFFu);
+  for (int trial = 0; trial < 256; ++trial) {
+    uint32_t nibs[32];
+    for (uint32_t c = 0u; c < 32u; ++c) {
+      nibs[c] = q_dist(rng);
+    }
+    GuidingVisRead vis_q{};
+    const uint32_t vis_mask = pack_vis_and_mask(nibs, &vis_q);
+    for (int m = 0; m < 8; ++m) {
+      const uint32_t node_mask = mask_dist(rng);
+      const float ref = light_tree_eval_vis_nibbles(vis_q, node_mask);
+      const float fast = light_tree_eval_vis_weight(vis_mask, &vis_q, node_mask);
+      expect_bit_exact(fast, ref);
+    }
+  }
+}
+
+static void run_test_continuation_probability_runtime_flag_gating()
+{
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.min_bounce = 0;
+  base_kg.data.integrator.transparent_max_bounce = 8;
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  IntegratorStateCPU st{};
+  st.path.bounce = 2;
+  st.path.flag = 0u;
+  st.path.throughput = make_spectrum(0.25f);
+  st.path.unguided_throughput = 0.04f;
+  st.guiding.adrrs_ref_energy = 1.0f;
+
+  /* Neither ADRRS nor SURFACE/VOLUME active: ignore both adrrs_ref_energy and unguided_throughput. */
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_VIS;
+  TEST_EXPECT_NEAR(path_state_continuation_probability(kg, &st, st.path.flag), 0.5f, 1.0e-6f);
+
+  /* ADRRS active (without SURFACE/VOLUME): defer RR via adrrs_ref_energy > 0. */
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ADRRS;
+  TEST_EXPECT_NEAR(path_state_continuation_probability(kg, &st, st.path.flag), 1.0f, 1.0e-6f);
+
+  /* SURFACE active (without ADRRS): ignore adrrs_ref_energy, apply unguided_throughput. */
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_SURFACE;
+  TEST_EXPECT_NEAR(path_state_continuation_probability(kg, &st, st.path.flag), 0.1f, 1.0e-6f);
+
+  /* VOLUME active (without ADRRS): ignore adrrs_ref_energy, apply unguided_throughput. */
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_VOLUME;
+  TEST_EXPECT_NEAR(path_state_continuation_probability(kg, &st, st.path.flag), 0.1f, 1.0e-6f);
+}
+
+static void run_test_post_training_surface_bounce_prev_cell_gating()
+{
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 0;
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+  const float3 wo = make_float3(0.0f, 0.0f, 1.0f);
+  const float2 roughness = make_float2(0.5f, 0.5f);
+  const uint32_t kCur = 0x1234u;
+  const uint32_t kSentinelPrev = 0x5678u;
+
+  IntegratorStateCPU st{};
+  st.path.flag = 0u;
+  st.guiding.current_cell_idx = kCur;
+
+  /* Post-training, VIS enabled, bounce == 1 (just stepped from bounce 0): must propagate. */
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_VIS;
+  st.path.bounce = 1;
+  st.guiding.prev_cell_idx = kSentinelPrev;
+  guiding_record_surface_bounce(kg, &st, one_spectrum(), 1.0f, N, wo, roughness, 1.0f);
+  TEST_EXPECT_TRUE(st.guiding.prev_cell_idx == kCur);
+
+  /* Post-training, VIS enabled, bounce >= 2: must NOT overwrite prev_cell_idx. */
+  st.path.bounce = 2;
+  st.guiding.prev_cell_idx = kSentinelPrev;
+  guiding_record_surface_bounce(kg, &st, one_spectrum(), 1.0f, N, wo, roughness, 1.0f);
+  TEST_EXPECT_TRUE(st.guiding.prev_cell_idx == kSentinelPrev);
+
+  /* Post-training, VIS disabled, bounce == 1: must NOT overwrite prev_cell_idx. */
+  kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_SURFACE;
+  st.path.bounce = 1;
+  st.guiding.prev_cell_idx = kSentinelPrev;
+  guiding_record_surface_bounce(kg, &st, one_spectrum(), 1.0f, N, wo, roughness, 1.0f);
+  TEST_EXPECT_TRUE(st.guiding.prev_cell_idx == kSentinelPrev);
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -6071,6 +6243,21 @@ TEST(IntegratorGuidingStandalone, AdrrsGpuSplitFlagPackUnpack)
 {
   run_test_adrrs_gpu_split_flag_pack_unpack();
 }
+
+TEST(IntegratorGuidingStandalone, LightTreeEvalVisWeightParity)
+{
+  run_test_light_tree_eval_vis_weight_parity();
+}
+
+TEST(IntegratorGuidingStandalone, ContinuationProbabilityRuntimeFlagGating)
+{
+  run_test_continuation_probability_runtime_flag_gating();
+}
+
+TEST(IntegratorGuidingStandalone, PostTrainingSurfaceBouncePrevCellGating)
+{
+  run_test_post_training_surface_bounce_prev_cell_gating();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -6103,6 +6290,9 @@ int main()
   ccl::run_test_multishader_sss_proxy_and_exact_alpha_pdfs();
   ccl::run_test_bounce0_vis_gating_and_forward_mis_parity();
   ccl::run_test_adrrs_gpu_split_flag_pack_unpack();
+  ccl::run_test_light_tree_eval_vis_weight_parity();
+  ccl::run_test_continuation_probability_runtime_flag_gating();
+  ccl::run_test_post_training_surface_bounce_prev_cell_gating();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

@@ -1636,6 +1636,9 @@ void PathTrace::guiding_update_structures(const RenderWork &render_work)
     if (completed_after >= 16 && (surf_trained + vol_trained) >= 32u && vis_occ == 0u) {
       guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_VIS;
     }
+    if (completed_after >= 16 && (surf_trained + vol_trained) >= 32u && sss_active == 0u) {
+      guiding_scene_disabled_mask_ |= GUIDING_RUNTIME_SSS;
+    }
 
     /* Early training cutoff:
      *  - Case A (simple/open or SSS-only scene): all active surface/volume features auto-gated

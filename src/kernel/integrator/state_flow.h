@@ -62,7 +62,8 @@ ccl_device_inline void write_optical_depth(KernelGlobals kg,
     float sample_weight = 1.0f;
 #  if defined(__KERNEL_GUIDING__)
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-        kernel_data.integrator.use_guiding)
+        kernel_data.integrator.use_guiding &&
+        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0)
     {
       sample_weight = INTEGRATOR_STATE(state, path, split_clamp_scale);
     }
@@ -139,13 +140,17 @@ ccl_device_forceinline IntegratorShadowState integrator_shadow_path_init(
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       kernel_data.integrator.use_guiding)
   {
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = 0xFFFFFFFFu;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) = 0.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = 1.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = 0.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = -1.0f;
+    if ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0) {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = 1.0f;
+    }
+    if (kernel_data.integrator.train_guiding) {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = 0xFFFFFFFFu;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) = 0.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = 0.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = -1.0f;
+    }
   }
 #  endif
   return shadow_state;
@@ -330,13 +335,17 @@ integrator_shadow_path_init(ccl_attr_maybe_unused KernelGlobals kg,
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       kernel_data.integrator.use_guiding)
   {
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = 0xFFFFFFFFu;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) = 0.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = 1.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = 0.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = -1.0f;
+    if ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0) {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = 1.0f;
+    }
+    if (kernel_data.integrator.train_guiding) {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = 0xFFFFFFFFu;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) = 0.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = 0.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = -1.0f;
+    }
   }
 #  else
   (void)kg;

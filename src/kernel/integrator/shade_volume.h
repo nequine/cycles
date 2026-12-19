@@ -3766,27 +3766,31 @@ ccl_device_forceinline void integrate_volume_direct_light(
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       kernel_data.integrator.use_guiding)
   {
-    const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
-    const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
-    const float unlit_avg = average(fabs(unlit_throughput));
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = prev_h;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_wi_oct) = INTEGRATOR_STATE(
-        state, guiding, prev_wi_oct);
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_hit_dist) =
-        INTEGRATOR_STATE(state, guiding, prev_hit_dist) + direct_t;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) =
-        (prev_h != GUIDING_CELL_INVALID && prev_scale > 0.0f && unlit_avg > 1.0e-8f) ?
-            (prev_scale / unlit_avg) :
-            0.0f;
-    /* Keep volume cells at 0xFFFFFFFFu visibility mask so volume Light-Tree MIS stays exact. */
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
-        state, path, split_clamp_scale);
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = INTEGRATOR_STATE(
-        state, guiding, prev_unguided_pdf);
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = INTEGRATOR_STATE(
-        state, guiding, prev_guided_pdf);
+    if ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0) {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
+          state, path, split_clamp_scale);
+    }
+    if (kernel_data.integrator.train_guiding) {
+      const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
+      const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+      const float unlit_avg = average(fabs(unlit_throughput));
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = prev_h;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_wi_oct) = INTEGRATOR_STATE(
+          state, guiding, prev_wi_oct);
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_hit_dist) =
+          INTEGRATOR_STATE(state, guiding, prev_hit_dist) + direct_t;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) =
+          (prev_h != GUIDING_CELL_INVALID && prev_scale > 0.0f && unlit_avg > 1.0e-8f) ?
+              (prev_scale / unlit_avg) :
+              0.0f;
+      /* Keep volume cells at 0xFFFFFFFFu visibility mask so volume Light-Tree MIS stays exact. */
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = INTEGRATOR_STATE(
+          state, guiding, prev_unguided_pdf);
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = INTEGRATOR_STATE(
+          state, guiding, prev_guided_pdf);
+    }
   }
 #  endif
 

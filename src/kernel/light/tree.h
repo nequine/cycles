@@ -722,6 +722,23 @@ ccl_device_forceinline float light_tree_eval_vis_nibbles(const GuidingVisRead vi
          (1.0f - GUIDING_LIGHT_VIS_FLOOR) * ((float)max_q * (1.0f / 15.0f));
 }
 
+ccl_device_forceinline float light_tree_eval_vis_weight(
+    const uint32_t vis_mask_cell,
+    const ccl_private GuidingVisRead *vis_q_cell,
+    const uint32_t node_vis_mask)
+{
+  if (node_vis_mask == 0u || (vis_mask_cell & node_vis_mask) != 0u) {
+    return 1.0f;
+  }
+  if (vis_q_cell != nullptr &&
+      (vis_q_cell->words[0] | vis_q_cell->words[1] | vis_q_cell->words[2] | vis_q_cell->words[3]) !=
+          0u)
+  {
+    return light_tree_eval_vis_nibbles(*vis_q_cell, node_vis_mask);
+  }
+  return GUIDING_LIGHT_VIS_FLOOR;
+}
+
 template<bool in_volume_segment>
 ccl_device bool get_left_probability(KernelGlobals kg,
                                      const float3 P,
@@ -732,7 +749,7 @@ ccl_device bool get_left_probability(KernelGlobals kg,
                                      const int right_index,
                                      ccl_private float &left_probability,
                                      const uint32_t vis_mask_cell = 0xFFFFFFFFu,
-                                     const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
+                                     const ccl_private GuidingVisRead *vis_q_cell = nullptr)
 {
   const ccl_global KernelLightTreeNode *left = &kernel_data_fetch(light_tree_nodes, left_index);
   const ccl_global KernelLightTreeNode *right = &kernel_data_fetch(light_tree_nodes, right_index);
@@ -764,18 +781,8 @@ ccl_device bool get_left_probability(KernelGlobals kg,
    * When vis_q_cell is non-zero, evaluates smooth [0.05..1.0] fractional cluster visibility;
    * when vis_q_cell is all-zero (legacy binary-mask callers/tests), falls back to binary mask. */
   if (!in_volume_segment && vis_mask_cell != 0xFFFFFFFFu) {
-    const bool have_nibbles = ((vis_q_cell.words[0] | vis_q_cell.words[1] | vis_q_cell.words[2] |
-                                vis_q_cell.words[3]) != 0u);
-    const float left_vis = have_nibbles ?
-                               light_tree_eval_vis_nibbles(vis_q_cell, left->vis_mask) :
-                               ((left->vis_mask == 0u || (vis_mask_cell & left->vis_mask) != 0u) ?
-                                    1.0f :
-                                    GUIDING_LIGHT_VIS_FLOOR);
-    const float right_vis =
-        have_nibbles ? light_tree_eval_vis_nibbles(vis_q_cell, right->vis_mask) :
-                       ((right->vis_mask == 0u || (vis_mask_cell & right->vis_mask) != 0u) ?
-                            1.0f :
-                            GUIDING_LIGHT_VIS_FLOOR);
+    const float left_vis = light_tree_eval_vis_weight(vis_mask_cell, vis_q_cell, left->vis_mask);
+    const float right_vis = light_tree_eval_vis_weight(vis_mask_cell, vis_q_cell, right->vis_mask);
     if (left_vis != right_vis) {
       const float w_left = left_probability * left_vis;
       const float w_right = (1.0f - left_probability) * right_vis;
@@ -810,7 +817,7 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
                                   const int runtime_flags,
                                   ccl_private LightSample *ls,
                                   const uint32_t vis_mask_cell = 0xFFFFFFFFu,
-                                  const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
+                                  const ccl_private GuidingVisRead *vis_q_cell = nullptr)
 {
   if (!kernel_data.integrator.use_direct_light) {
     return false;
@@ -896,7 +903,7 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
                                 const uint index_emitter,
                                 const int object_receiver,
                                 const uint32_t vis_mask_cell = 0xFFFFFFFFu,
-                                const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
+                                const ccl_private GuidingVisRead *vis_q_cell = nullptr)
 {
   const bool has_transmission = (path_flag & PATH_RAY_MIS_HAD_TRANSMISSION);
 
@@ -1023,7 +1030,7 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
                                 const uint emitter_id,
                                 const int object_receiver,
                                 const uint32_t vis_mask_cell = 0xFFFFFFFFu,
-                                const GuidingVisRead vis_q_cell = {{0u, 0u, 0u, 0u}})
+                                const ccl_private GuidingVisRead *vis_q_cell = nullptr)
 {
   if (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) {
     const float3 D_times_t = N;

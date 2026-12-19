@@ -2593,21 +2593,26 @@ ccl_device_forceinline void guiding_record_surface_bounce(
     return;
   }
 
-  /* Always propagate prev_cell_idx (even when train_guiding == 0) so forward BSDF-hit
-   * light_tree_pdf() reads the exact same visibility bitmask as NEE light_tree_sample(). */
-  const uint32_t cur_h = INTEGRATOR_STATE(state, guiding, current_cell_idx);
-  INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = cur_h;
+  /* Propagate prev_cell_idx during training and when post-training VIS needs bounce-0 -> bounce-1
+   * forward BSDF-hit light_tree_pdf() parity (path_state_next() already incremented bounce). */
+  const bool need_vis_prev = ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) !=
+                              0) &&
+                             (INTEGRATOR_STATE(state, path, bounce) == 1);
+  if (train || need_vis_prev) {
+    const uint32_t cur_h = INTEGRATOR_STATE(state, guiding, current_cell_idx);
+    INTEGRATOR_STATE_WRITE(state, guiding, prev_cell_idx) = cur_h;
 
-  if (train) {
-    if (cur_h != GUIDING_CELL_INVALID && pdf > 1.0e-7f) {
-      INTEGRATOR_STATE_WRITE(state, guiding, prev_wi_oct) = guiding_oct_encode(wo);
-      INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) = 0.0f;
-      /* Monte Carlo density weight 1 / p_sample, capped at 4*pi to prevent grazing-angle
-       * (cos_theta -> 0) horizon samples from injecting 100x spikes into vMF training. */
-      INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 1.0f / fmaxf(pdf, M_1_4PI_F);
-    }
-    else {
-      INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+    if (train) {
+      if (cur_h != GUIDING_CELL_INVALID && pdf > 1.0e-7f) {
+        INTEGRATOR_STATE_WRITE(state, guiding, prev_wi_oct) = guiding_oct_encode(wo);
+        INTEGRATOR_STATE_WRITE(state, guiding, prev_hit_dist) = 0.0f;
+        /* Monte Carlo density weight 1 / p_sample, capped at 4*pi to prevent grazing-angle
+         * (cos_theta -> 0) horizon samples from injecting 100x spikes into vMF training. */
+        INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 1.0f / fmaxf(pdf, M_1_4PI_F);
+      }
+      else {
+        INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
+      }
     }
   }
   (void)N;
