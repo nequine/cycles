@@ -11,7 +11,9 @@
 #include <cstring>
 #include <random>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
@@ -6118,6 +6120,102 @@ static void run_test_post_training_surface_bounce_prev_cell_gating()
   TEST_EXPECT_TRUE(st.guiding.prev_cell_idx == kSentinelPrev);
 }
 
+static void run_test_cpu_integrator_state_compact_without_inline_split_stack()
+{
+  /* IntegratorShadowStateCPU embeds shadow_isect[INTEGRATOR_SHADOW_ISECT_SIZE_CPU] (1024 * 28 B
+   * = 28,672 B each for shadow and ao, 57,344 B total upstream footprint). Pin both the non-isect
+   * total (< 4096 B; 1,616 B after vs 9,568 B before) and main path state (< 2048 B; 688 B after
+   * vs 8,640 B before). */
+  const size_t total = sizeof(IntegratorStateCPU);
+  const size_t without_shadow_isects = total - 2 * sizeof(IntegratorShadowStateCPU::shadow_isect);
+  const size_t without_shadow_ao = total - 2 * sizeof(IntegratorShadowStateCPU);
+  printf("sizeof(IntegratorStateCPU) = %zu bytes (no shadow_isect: %zu, no shadow/ao: %zu)\n",
+         total,
+         without_shadow_isects,
+         without_shadow_ao);
+  TEST_EXPECT_TRUE(without_shadow_isects < 4096u);
+  TEST_EXPECT_TRUE(without_shadow_ao < 2048u);
+}
+
+static void run_test_cpu_adrrs_split_stack_null_safety_and_move_ownership()
+{
+  static_assert(!std::is_copy_constructible<ThreadKernelGlobalsCPU>::value,
+                "ThreadKernelGlobalsCPU must not be copy-constructible");
+  static_assert(!std::is_copy_assignable<ThreadKernelGlobalsCPU>::value,
+                "ThreadKernelGlobalsCPU must not be copy-assignable");
+  static_assert(!std::is_move_assignable<ThreadKernelGlobalsCPU>::value,
+                "ThreadKernelGlobalsCPU must not be move-assignable");
+  static_assert(std::is_nothrow_move_constructible<ThreadKernelGlobalsCPU>::value,
+                "ThreadKernelGlobalsCPU must be nothrow move-constructible");
+
+  KernelGlobalsCPU base_kg{};
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+
+  /* Null-stack safety before ensure_adrrs_split_stack(). */
+  TEST_EXPECT_TRUE(kg_val.adrrs_split_stack == nullptr);
+  TEST_EXPECT_TRUE(kg_val.adrrs_split_stack_top == 0);
+  TEST_EXPECT_TRUE(adrrs_cpu_split_stack_avail(&kg_val) == 0);
+  const int null_actual_splits = 1 + min(3, adrrs_cpu_split_stack_avail(&kg_val));
+  TEST_EXPECT_TRUE(null_actual_splits == 1);
+
+  /* Lazy allocation and idempotency. */
+  kg_val.ensure_adrrs_split_stack();
+  IntegratorSplitBranchCPU *const orig_ptr = kg_val.adrrs_split_stack;
+  TEST_EXPECT_TRUE(orig_ptr != nullptr);
+  kg_val.ensure_adrrs_split_stack();
+  TEST_EXPECT_TRUE(kg_val.adrrs_split_stack == orig_ptr);
+  TEST_EXPECT_TRUE(adrrs_cpu_split_stack_avail(&kg_val) == ADRRS_CPU_SPLIT_STACK_SIZE);
+
+  /* Full-stack saturation & scratch slot [ADRRS_CPU_SPLIT_STACK_SIZE] isolation. */
+  IntegratorStateCPU src{};
+  src.path.render_pixel_index = 42u;
+  src.path.bounce = 3;
+  src.path.throughput = make_spectrum(0.25f);
+  src.path.queued_kernel = DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST;
+  src.guiding.current_cell_idx = 77u;
+
+  adrrs_snapshot_cpu_state(
+      &kg_val, &src, &kg_val.adrrs_split_stack[ADRRS_CPU_SPLIT_STACK_SIZE - 1]);
+  kg_val.adrrs_split_stack_top = ADRRS_CPU_SPLIT_STACK_SIZE;
+  TEST_EXPECT_TRUE(adrrs_cpu_split_stack_avail(&kg_val) == 0);
+
+  IntegratorStateCPU scratch_src{};
+  scratch_src.path.render_pixel_index = 999u;
+  adrrs_snapshot_cpu_state(
+      &kg_val, &scratch_src, &kg_val.adrrs_split_stack[ADRRS_CPU_SPLIT_STACK_SIZE]);
+  TEST_EXPECT_TRUE(kg_val.adrrs_split_stack[ADRRS_CPU_SPLIT_STACK_SIZE - 1].render_pixel_index ==
+                   42u);
+  TEST_EXPECT_TRUE(kg_val.adrrs_split_stack[ADRRS_CPU_SPLIT_STACK_SIZE].render_pixel_index ==
+                   999u);
+
+  /* Push one branch, move ThreadKernelGlobalsCPU, and verify ownership transfer + pop. */
+  kg_val.adrrs_split_stack_top = 0;
+  adrrs_snapshot_cpu_state(
+      &kg_val, &src, &kg_val.adrrs_split_stack[kg_val.adrrs_split_stack_top++]);
+  TEST_EXPECT_TRUE(adrrs_cpu_split_stack_avail(&kg_val) == ADRRS_CPU_SPLIT_STACK_SIZE - 1);
+
+  ThreadKernelGlobalsCPU kg_moved(std::move(kg_val));
+  TEST_EXPECT_TRUE(kg_val.adrrs_split_stack == nullptr);
+  TEST_EXPECT_TRUE(kg_val.adrrs_split_stack_top == 0);
+  TEST_EXPECT_TRUE(adrrs_cpu_split_stack_avail(&kg_val) == 0);
+  TEST_EXPECT_TRUE(kg_moved.adrrs_split_stack == orig_ptr);
+  TEST_EXPECT_TRUE(kg_moved.adrrs_split_stack_top == 1);
+  TEST_EXPECT_TRUE(adrrs_cpu_split_stack_avail(&kg_moved) == ADRRS_CPU_SPLIT_STACK_SIZE - 1);
+
+  IntegratorStateCPU dst{};
+  dst.shadow.shadow_path.queued_kernel = DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW;
+  dst.ao.shadow_path.queued_kernel = DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW;
+  adrrs_pop_cpu_split_branch(&kg_moved, &dst);
+  TEST_EXPECT_TRUE(kg_moved.adrrs_split_stack_top == 0);
+  TEST_EXPECT_TRUE(dst.path.render_pixel_index == 42u);
+  TEST_EXPECT_TRUE(dst.path.bounce == 3);
+  TEST_EXPECT_TRUE(dst.path.queued_kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+  TEST_EXPECT_TRUE(dst.guiding.current_cell_idx == 77u);
+  TEST_EXPECT_TRUE(dst.shadow.shadow_path.queued_kernel == 0);
+  TEST_EXPECT_TRUE(dst.ao.shadow_path.queued_kernel == 0);
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -6258,6 +6356,16 @@ TEST(IntegratorGuidingStandalone, PostTrainingSurfaceBouncePrevCellGating)
 {
   run_test_post_training_surface_bounce_prev_cell_gating();
 }
+
+TEST(IntegratorGuiding, CpuIntegratorStateCompactWithoutInlineSplitStack)
+{
+  run_test_cpu_integrator_state_compact_without_inline_split_stack();
+}
+
+TEST(IntegratorGuiding, CpuAdrrsSplitStackNullSafetyAndMoveOwnership)
+{
+  run_test_cpu_adrrs_split_stack_null_safety_and_move_ownership();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -6293,6 +6401,8 @@ int main()
   ccl::run_test_light_tree_eval_vis_weight_parity();
   ccl::run_test_continuation_probability_runtime_flag_gating();
   ccl::run_test_post_training_surface_bounce_prev_cell_gating();
+  ccl::run_test_cpu_integrator_state_compact_without_inline_split_stack();
+  ccl::run_test_cpu_adrrs_split_stack_null_safety_and_move_ownership();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

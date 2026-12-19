@@ -19,6 +19,7 @@
 
 CCL_NAMESPACE_BEGIN
 
+struct IntegratorSplitBranchCPU;
 struct OSLGlobals;
 
 /* On the CPU, we pass along the struct KernelGlobals to nearly everywhere in
@@ -66,12 +67,14 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
                          const int thread_index);
 
   ThreadKernelGlobalsCPU(ThreadKernelGlobalsCPU &other) = delete;
-  ThreadKernelGlobalsCPU(ThreadKernelGlobalsCPU &&other) noexcept = default;
+  ThreadKernelGlobalsCPU(ThreadKernelGlobalsCPU &&other) noexcept;
+  ~ThreadKernelGlobalsCPU();
   ThreadKernelGlobalsCPU &operator=(const ThreadKernelGlobalsCPU &other) = delete;
   ThreadKernelGlobalsCPU &operator=(ThreadKernelGlobalsCPU &&other) = delete;
 
   void start_profiling();
   void stop_profiling();
+  void ensure_adrrs_split_stack();
 
 #ifdef __OSL__
   OSLThreadData osl;
@@ -88,6 +91,12 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
   unique_ptr<openpgl::cpp::SurfaceSamplingDistribution> opgl_surface_sampling_distribution;
   unique_ptr<openpgl::cpp::VolumeSamplingDistribution> opgl_volume_sampling_distribution;
 #endif
+
+  /* Per-thread ADRRS DFS split stack (slots 0..ADRRS_CPU_SPLIT_STACK_SIZE-1) plus one scratch
+   * slot at [ADRRS_CPU_SPLIT_STACK_SIZE] for pre-bounce state snapshotting. Allocated lazily by
+   * ensure_adrrs_split_stack() only when guiding ADRRS is enabled. */
+  IntegratorSplitBranchCPU *adrrs_split_stack = nullptr;
+  mutable int adrrs_split_stack_top = 0;
 
  protected:
   Profiler &cpu_profiler_;

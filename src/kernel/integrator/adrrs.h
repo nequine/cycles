@@ -880,10 +880,17 @@ ccl_device_inline void adrrs_restore_cpu_state(KernelGlobals kg,
 #  endif
 }
 
+ccl_device_inline int adrrs_cpu_split_stack_avail(KernelGlobals kg)
+{
+  return (kg->adrrs_split_stack != nullptr) ?
+             max(ADRRS_CPU_SPLIT_STACK_SIZE - kg->adrrs_split_stack_top, 0) :
+             0;
+}
+
 ccl_device_inline void adrrs_pop_cpu_split_branch(KernelGlobals kg, IntegratorStateCPU *state)
 {
-  kernel_assert(state->split_stack_top > 0);
-  const IntegratorSplitBranchCPU branch = state->split_stack[--state->split_stack_top];
+  kernel_assert(kg->adrrs_split_stack != nullptr && kg->adrrs_split_stack_top > 0);
+  const IntegratorSplitBranchCPU branch = kg->adrrs_split_stack[--kg->adrrs_split_stack_top];
   adrrs_restore_cpu_state(kg, state, &branch);
   INTEGRATOR_STATE_WRITE(&state->shadow, shadow_path, queued_kernel) = 0;
   INTEGRATOR_STATE_WRITE(&state->ao, shadow_path, queued_kernel) = 0;

@@ -58,6 +58,13 @@ void PathTraceWorkCPU::init_execution()
 {
   /* Acquire thread globals, updating all data pointers. */
   kernel_thread_globals_ = device_->acquire_cpu_kernel_thread_globals();
+  if (device_scene_->data.integrator.use_guiding &&
+      device_scene_->data.integrator.use_guiding_adrrs)
+  {
+    for (ThreadKernelGlobalsCPU &kg : *kernel_thread_globals_) {
+      kg.ensure_adrrs_split_stack();
+    }
+  }
 }
 
 void PathTraceWorkCPU::deinit_execution()
@@ -370,9 +377,14 @@ void PathTraceWorkCPU::guiding_set_runtime_state(const bool train, const int run
     return;
   }
   const int val = train ? 1 : 0;
+  const bool need_adrrs_stack = device_scene_->data.integrator.use_guiding &&
+                                device_scene_->data.integrator.use_guiding_adrrs;
   for (ThreadKernelGlobalsCPU &kg : *kernel_thread_globals_) {
     kg.data.integrator.train_guiding = val;
     kg.data.integrator.guiding_runtime_flags = runtime_flags;
+    if (need_adrrs_stack) {
+      kg.ensure_adrrs_split_stack();
+    }
   }
 }
 

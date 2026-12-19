@@ -1308,14 +1308,15 @@ ccl_device int integrate_surface(KernelGlobals kg,
       INTEGRATOR_STATE_WRITE(state, guiding, prev_trans_over_pdf) = 0.0f;
     }
 #  else
-    /* Stage 2 (Post-NEE ADRRS): CPU DFS split stack (refactored in Task 4). */
+    /* Stage 2 (Post-NEE ADRRS): CPU DFS split stack stored on ThreadKernelGlobalsCPU. */
     int actual_splits = 1;
-    IntegratorSplitBranchCPU adrrs_pre_bounce;
     if (adrrs.num_splits > 1) {
-      const int avail = ADRRS_CPU_SPLIT_STACK_SIZE - state->split_stack_top;
-      const int granted = min(adrrs.num_splits - 1, max(avail, 0));
+      const int avail = adrrs_cpu_split_stack_avail(kg);
+      const int granted = min(adrrs.num_splits - 1, avail);
       actual_splits = 1 + granted;
     }
+    IntegratorSplitBranchCPU *adrrs_pre_bounce =
+        (actual_splits > 1) ? &kg->adrrs_split_stack[ADRRS_CPU_SPLIT_STACK_SIZE] : nullptr;
 
     const uint32_t parent_rng_pixel = rng_state.rng_pixel;
     const int parent_bounce = INTEGRATOR_STATE(state, path, bounce);
@@ -1335,7 +1336,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
         INTEGRATOR_STATE_WRITE(state, path, denoising_feature_throughput) = dft * inv_splits;
       }
 #    endif
-      adrrs_snapshot_cpu_state(kg, state, &adrrs_pre_bounce);
+      adrrs_snapshot_cpu_state(kg, state, adrrs_pre_bounce);
     }
 
     for (int split_i = actual_splits - 1; split_i >= 0; --split_i) {
@@ -1346,7 +1347,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
         branch_rng.rng_pixel = adrrs_branch_rng_pixel(
             parent_rng_pixel, split_i, parent_bounce, rng_state.rng_offset);
         if (split_i < actual_splits - 1) {
-          adrrs_restore_cpu_state(kg, state, &adrrs_pre_bounce);
+          adrrs_restore_cpu_state(kg, state, adrrs_pre_bounce);
         }
         INTEGRATOR_STATE_WRITE(target_state, path, rng_pixel) = branch_rng.rng_pixel;
         /* Preserve PATH_RAY_VOLUME_PRIMARY_TRANSMIT on all split branches: throughput (and
@@ -1358,7 +1359,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #    endif
       }
       else if (actual_splits > 1) {
-        adrrs_restore_cpu_state(kg, state, &adrrs_pre_bounce);
+        adrrs_restore_cpu_state(kg, state, adrrs_pre_bounce);
       }
 
       float sampled_alpha = 0.0f;
@@ -1407,7 +1408,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
         if (child_kernel != (DeviceKernel)0) {
           INTEGRATOR_STATE_WRITE(target_state, path, queued_kernel) = (uint16_t)child_kernel;
           adrrs_snapshot_cpu_state(
-              kg, target_state, &state->split_stack[state->split_stack_top++]);
+              kg, target_state, &kg->adrrs_split_stack[kg->adrrs_split_stack_top++]);
         }
       }
       else {

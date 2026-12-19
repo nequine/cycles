@@ -38,6 +38,12 @@
 
 CCL_NAMESPACE_BEGIN
 
+#if !defined(__KERNEL_GPU__)
+#  define ccl_device_guiding_cold static ccl_never_inline
+#else
+#  define ccl_device_guiding_cold ccl_device_noinline
+#endif
+
 #define GUIDING_FLT_LARGE 1.844e18f
 #define GUIDING_MAX_LIGHT_DISTANCE 1e6f
 
@@ -496,7 +502,7 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
 /* 2-Tier Spatial-Hash Resolution: resolves coarse Tier-1 cell, checks 2x2x2 lookahead
  * subdivision mask, and returns a packed handle pointing to the active Tier-2 GuidingReadCell
  * along with its deterministic world-space cell center for parallax shifting. */
-ccl_device_noinline uint32_t guiding_resolve_cell(KernelGlobals kg,
+ccl_device_guiding_cold uint32_t guiding_resolve_cell(KernelGlobals kg,
                                                 const float3 P,
                                                 const float3 N,
                                                 const bool is_volume,
@@ -1146,7 +1152,7 @@ ccl_device_forceinline void guiding_inc_queries_thinned(ccl_global GuidingWriteS
   }
 }
 
-ccl_device_noinline void guiding_splat_radiance(KernelGlobals kg,
+ccl_device_guiding_cold void guiding_splat_radiance(KernelGlobals kg,
                                               const uint32_t cell_handle,
                                               const uint32_t wi_oct,
                                               const float hit_dist,
@@ -2216,7 +2222,7 @@ ccl_device_forceinline GuidingVisRead guiding_get_light_tree_vis_nibbles(
  * Never inspects in-flight pas counters during SHADE_SURFACE (wave aging at each EM barrier
  * guarantees >= 5 fresh trial slots per wave), ensuring bit-identical pas counts between
  * batched GPU split-kernel execution and interleaved CPU megakernel execution across all waves. */
-ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobals kg,
+ccl_device_guiding_cold uint32_t guiding_record_light_tree_attempt_cell(KernelGlobals kg,
                                                                     const uint32_t cell_idx,
                                                                     const uint32_t cluster_code)
 {
@@ -2280,7 +2286,7 @@ ccl_device_noinline uint32_t guiding_record_light_tree_attempt_cell(KernelGlobal
 }
 
 /* Increment 4-bit pass counters (bits 4..7) in GuidingVisStats for clusters in slice_mask. */
-ccl_device_noinline void guiding_record_light_tree_pass_cell(KernelGlobals kg,
+ccl_device_guiding_cold void guiding_record_light_tree_pass_cell(KernelGlobals kg,
                                                              const uint32_t cell_idx,
                                                              const uint32_t cluster_code)
 {
@@ -3027,7 +3033,7 @@ ccl_device_forceinline
  * because the returned deterministic (N_guide, back_bias, steered_two_way, steered_back_frac) are
  * shared identically by Dwivedi sampling and MIS PDF evaluation across CPU and GPU step-cap
  * passes. */
-ccl_device_noinline void guiding_subsurface_dwivedi_params(
+ccl_device_guiding_cold void guiding_subsurface_dwivedi_params(
     KernelGlobals kg,
     const float3 P,
     const float3 N,

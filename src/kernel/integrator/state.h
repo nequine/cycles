@@ -163,10 +163,6 @@ struct IntegratorStateCPU {
 
   IntegratorShadowStateCPU shadow;
   IntegratorShadowStateCPU ao;
-#ifndef __KERNEL_GPU__
-  IntegratorSplitBranchCPU split_stack[ADRRS_CPU_SPLIT_STACK_SIZE];
-  int split_stack_top;
-#endif
 };
 
 /* Path Queue
