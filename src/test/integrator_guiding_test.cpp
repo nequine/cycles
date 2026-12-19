@@ -3135,6 +3135,18 @@ static void run_test_tier1_overhead_elimination()
     kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL & ~GUIDING_RUNTIME_ADRRS_SPLIT;
     const ADRRSDecision dec_off = adrrs_evaluate_surface_continuation(kg, &st, &sd, &rng_st);
     TEST_EXPECT_TRUE(dec_off.num_splits == 1);
+
+    /* (e) SSS exit hit must NEVER split (both when PATH_RAY_SUBSURFACE is still in st.path.flag
+     *     and when shade_surface.h has already cleared st.path.flag and passed entry_path_flag). */
+    kg_val.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+    st.path.flag = PATH_RAY_SUBSURFACE_RANDOM_WALK;
+    const ADRRSDecision dec_sss_state = adrrs_evaluate_surface_continuation(kg, &st, &sd, &rng_st);
+    TEST_EXPECT_TRUE(dec_sss_state.num_splits <= 1);
+
+    st.path.flag = 0u;
+    const ADRRSDecision dec_sss_entry = adrrs_evaluate_surface_continuation(
+        kg, &st, &sd, &rng_st, PATH_RAY_SUBSURFACE_RANDOM_WALK);
+    TEST_EXPECT_TRUE(dec_sss_entry.num_splits <= 1);
   }
 }
 
@@ -3158,6 +3170,11 @@ static void run_test_adrrs_gpu_split_flag_pack_unpack()
       TEST_EXPECT_TRUE(((req & PATH_RAY_ADRRS_SPLIT_RAYTRACE) != 0u) == rt);
       TEST_EXPECT_TRUE((req & ~PATH_RAY_ADRRS_SPLIT_MASK) == 0u);
       TEST_EXPECT_TRUE(adrrs_unpack_split_count(req) == desired);
+      /* Verify PATH_RAY_EXTINCTION | PATH_RAY_SPECTRAL coexist cleanly with request flags. */
+      const uint32_t req_with_ext_spec = req | PATH_RAY_EXTINCTION | PATH_RAY_SPECTRAL;
+      TEST_EXPECT_TRUE((req_with_ext_spec & PATH_RAY_ADRRS_SPLIT_BRANCH) == 0u);
+      TEST_EXPECT_TRUE(((req_with_ext_spec & PATH_RAY_ADRRS_SPLIT_RAYTRACE) != 0u) == rt);
+      TEST_EXPECT_TRUE(adrrs_unpack_split_count(req_with_ext_spec) == desired);
     }
   }
 
@@ -3168,6 +3185,11 @@ static void run_test_adrrs_gpu_split_flag_pack_unpack()
     TEST_EXPECT_TRUE((bf & PATH_RAY_ADRRS_SPLIT_RAYTRACE) == 0u);
     TEST_EXPECT_TRUE((bf & ~PATH_RAY_ADRRS_SPLIT_MASK) == 0u);
     TEST_EXPECT_TRUE(adrrs_unpack_split_count(bf) == actual);
+    /* Verify PATH_RAY_EXTINCTION | PATH_RAY_SPECTRAL coexist cleanly with branch flags. */
+    const uint32_t bf_with_ext_spec = bf | PATH_RAY_EXTINCTION | PATH_RAY_SPECTRAL;
+    TEST_EXPECT_TRUE((bf_with_ext_spec & PATH_RAY_ADRRS_SPLIT_BRANCH) != 0u);
+    TEST_EXPECT_TRUE((bf_with_ext_spec & PATH_RAY_ADRRS_SPLIT_RAYTRACE) == 0u);
+    TEST_EXPECT_TRUE(adrrs_unpack_split_count(bf_with_ext_spec) == actual);
     for (int i = 0; i < actual; ++i) {
       const uint8_t mnee_bits = adrrs_pack_split_index_mnee(i);
       TEST_EXPECT_TRUE((mnee_bits & (uint8_t)~PATH_MNEE_ADRRS_SPLIT_INDEX_MASK) == 0u);

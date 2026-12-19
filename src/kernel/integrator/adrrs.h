@@ -425,11 +425,15 @@ ccl_device_noinline ADRRSDecision adrrs_evaluate_surface_continuation_impl(
     KernelGlobals kg,
     IntegratorState state,
     const ccl_private ShaderData *sd,
-    const ccl_private RNGState *rng_state)
+    const ccl_private RNGState *rng_state,
+    const uint32_t entry_path_flag)
 {
   ADRRSDecision out = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
 
-  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  /* Retain entry PATH_RAY_SUBSURFACE because shade_surface.h clears it from state->path.flag
+   * when calling subsurface_shader_data_setup() before Stage-1 ADRRS evaluation. */
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag) |
+                             (entry_path_flag & PATH_RAY_SUBSURFACE);
   if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
     return out;
   }
@@ -535,7 +539,8 @@ ccl_device_noinline ADRRSDecision adrrs_evaluate_surface_continuation_impl(
       ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS_SPLIT) != 0) &&
       !kernel_data.integrator.has_shadow_catcher &&
       !(sd->runtime_flag & (SR_BSSRDF | SR_RAY_PORTAL | SR_TRANSPARENT)) &&
-      !(path_flag & (PATH_RAY_TERMINATE_AFTER_TRANSPARENT | PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) &&
+      !(path_flag & (PATH_RAY_SUBSURFACE | PATH_RAY_TERMINATE_AFTER_TRANSPARENT |
+                     PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) &&
       (surf.rough_weight_frac >= 0.5f) && (bounce <= 2) &&
       (bounce + 1 < kernel_data.integrator.max_bounce) &&
       (cell_samples >= ADRRS_MIN_SPLIT_SAMPLES);
@@ -591,7 +596,8 @@ ccl_device_forceinline ADRRSDecision adrrs_evaluate_surface_continuation(
     KernelGlobals kg,
     IntegratorState state,
     const ccl_private ShaderData *sd,
-    const ccl_private RNGState *rng_state)
+    const ccl_private RNGState *rng_state,
+    const uint32_t entry_path_flag = 0u)
 {
   ADRRSDecision out = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
 #if defined(__KERNEL_GUIDING__)
@@ -601,12 +607,13 @@ ccl_device_forceinline ADRRSDecision adrrs_evaluate_surface_continuation(
   {
     return out;
   }
-  return adrrs_evaluate_surface_continuation_impl(kg, state, sd, rng_state);
+  return adrrs_evaluate_surface_continuation_impl(kg, state, sd, rng_state, entry_path_flag);
 #else
   (void)kg;
   (void)state;
   (void)sd;
   (void)rng_state;
+  (void)entry_path_flag;
   return out;
 #endif
 }

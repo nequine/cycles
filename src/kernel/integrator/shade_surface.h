@@ -1206,7 +1206,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
     if (!is_adrrs_split_branch) {
       /* Stage 1 (Pre-NEE ADRRS): lock reference energy on bounce 0 and terminate low-importance
        * bounce >= 1 paths BEFORE vMF guiding setup and NEE shadow rays to avoid wasted work. */
-      adrrs = adrrs_evaluate_surface_continuation(kg, state, &sd, &rng_state);
+      adrrs = adrrs_evaluate_surface_continuation(kg, state, &sd, &rng_state, path_flag);
       if (adrrs.num_splits == 0) {
         return LABEL_NONE;
       }
