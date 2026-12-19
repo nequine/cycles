@@ -367,24 +367,14 @@ ccl_device_forceinline ADRRSDecision adrrs_decide_from_ratio(const float ratio,
   return out;
 }
 
-/* Stage 1 (Pre-NEE): Lock adrrs_ref_energy on the first confident rough/diffuse hit along the
- * path, evaluate pre-NEE Adjoint RR on purely rough/cache-safe vertices, defer lobe-aware RR to
- * post-BSDF whenever sharp/clearcoat/transmissive lobes are present, and compute desired split
- * count for Stage 2. */
-ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
+#if defined(__KERNEL_GUIDING__)
+ccl_device_noinline ADRRSDecision adrrs_evaluate_surface_continuation_impl(
     KernelGlobals kg,
     IntegratorState state,
     const ccl_private ShaderData *sd,
     const ccl_private RNGState *rng_state)
 {
   ADRRSDecision out = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
-#if defined(__KERNEL_GUIDING__)
-  if (!(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
-      !kernel_data.integrator.use_guiding || !kernel_data.integrator.use_guiding_adrrs ||
-      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS) == 0)
-  {
-    return out;
-  }
 
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
@@ -536,6 +526,29 @@ ccl_device_inline ADRRSDecision adrrs_evaluate_surface_continuation(
   }
 
   return out;
+}
+#endif
+
+/* Stage 1 (Pre-NEE): Lock adrrs_ref_energy on the first confident rough/diffuse hit along the
+ * path, evaluate pre-NEE Adjoint RR on purely rough/cache-safe vertices, defer lobe-aware RR to
+ * post-BSDF whenever sharp/clearcoat/transmissive lobes are present, and compute desired split
+ * count for Stage 2. Fast-path inline check keeps the cold body out of integrate_surface()'s
+ * GPU register frame whenever ADRRS is inactive or auto-gated off. */
+ccl_device_forceinline ADRRSDecision adrrs_evaluate_surface_continuation(
+    KernelGlobals kg,
+    IntegratorState state,
+    const ccl_private ShaderData *sd,
+    const ccl_private RNGState *rng_state)
+{
+  ADRRSDecision out = {1, 1.0f, false, 1.0f, 1.0f, 0.0f};
+#if defined(__KERNEL_GUIDING__)
+  if (!(kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) ||
+      !kernel_data.integrator.use_guiding || !kernel_data.integrator.use_guiding_adrrs ||
+      (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_ADRRS) == 0)
+  {
+    return out;
+  }
+  return adrrs_evaluate_surface_continuation_impl(kg, state, sd, rng_state);
 #else
   (void)kg;
   (void)state;

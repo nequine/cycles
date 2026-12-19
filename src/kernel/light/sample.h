@@ -508,7 +508,8 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
     const uint32_t prev_vis_handle = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
     const uint32_t vis_mask_cell =
         ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-         kernel_data.integrator.use_guiding) ?
+         kernel_data.integrator.use_guiding && dt == 0.0f &&
+         INTEGRATOR_STATE(state, path, bounce) == 1) ?
             guiding_get_light_tree_vis_mask(kg, prev_vis_handle) :
             0xFFFFFFFFu;
     const GuidingVisRead vis_q_cell =
@@ -573,7 +574,8 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
     const uint32_t prev_vis_handle = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
     const uint32_t vis_mask_cell =
         ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-         kernel_data.integrator.use_guiding) ?
+         kernel_data.integrator.use_guiding && dt == 0.0f &&
+         INTEGRATOR_STATE(state, path, bounce) == 1) ?
             guiding_get_light_tree_vis_mask(kg, prev_vis_handle) :
             0xFFFFFFFFu;
     const GuidingVisRead vis_q_cell =
@@ -653,7 +655,8 @@ ccl_device_inline float light_sample_mis_weight_forward_background(
     const uint32_t prev_vis_handle = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
     const uint32_t vis_mask_cell =
         ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-         kernel_data.integrator.use_guiding) ?
+         kernel_data.integrator.use_guiding && dt == 0.0f &&
+         INTEGRATOR_STATE(state, path, bounce) == 1) ?
             guiding_get_light_tree_vis_mask(kg, prev_vis_handle) :
             0xFFFFFFFFu;
     const GuidingVisRead vis_q_cell =

@@ -304,26 +304,28 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       kernel_data.integrator.use_guiding)
   {
-    const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
-    const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
-    const float unlit_avg = average(fabs(unlit_throughput));
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = prev_h;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_wi_oct) = INTEGRATOR_STATE(
-        state, guiding, prev_wi_oct);
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_hit_dist) =
-        INTEGRATOR_STATE(state, guiding, prev_hit_dist) + INTEGRATOR_STATE(state, isect, t);
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) =
-        (prev_h != GUIDING_CELL_INVALID && prev_scale > 0.0f && unlit_avg > 1.0e-8f) ?
-            (prev_scale / unlit_avg) :
-            0.0f;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, split_clamp_scale) = INTEGRATOR_STATE(
         state, path, split_clamp_scale);
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = INTEGRATOR_STATE(
-        state, guiding, prev_unguided_pdf);
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = INTEGRATOR_STATE(
-        state, guiding, prev_guided_pdf);
+    if (kernel_data.integrator.train_guiding) {
+      const uint32_t prev_h = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
+      const float prev_scale = INTEGRATOR_STATE(state, guiding, prev_trans_over_pdf);
+      const float unlit_avg = average(fabs(unlit_throughput));
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_cell_idx) = prev_h;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_wi_oct) = INTEGRATOR_STATE(
+          state, guiding, prev_wi_oct);
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_hit_dist) =
+          INTEGRATOR_STATE(state, guiding, prev_hit_dist) + INTEGRATOR_STATE(state, isect, t);
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_splat_scale) =
+          (prev_h != GUIDING_CELL_INVALID && prev_scale > 0.0f && unlit_avg > 1.0e-8f) ?
+              (prev_scale / unlit_avg) :
+              0.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, nee_cell_and_cluster) = 0u;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f;
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_unguided_pdf) = INTEGRATOR_STATE(
+          state, guiding, prev_unguided_pdf);
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, parent_guided_pdf) = INTEGRATOR_STATE(
+          state, guiding, prev_guided_pdf);
+    }
   }
 #endif
 
@@ -579,7 +581,7 @@ ccl_device
     const uint32_t vis_cell_handle = INTEGRATOR_STATE(state, guiding, current_cell_idx);
     const uint32_t vis_mask_cell =
         ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-         kernel_data.integrator.use_guiding) ?
+         kernel_data.integrator.use_guiding && bounce == 0) ?
             guiding_get_light_tree_vis_mask(kg, vis_cell_handle) :
             0xFFFFFFFFu;
     const GuidingVisRead vis_q_cell =
@@ -704,13 +706,12 @@ ccl_device
       mnee_vertex_count,
       is_constant_light_shader);
 
-  if (mnee_vertex_count == 0) {
+  if (mnee_vertex_count == 0 && INTEGRATOR_STATE(state, path, bounce) == 0) {
     guiding_record_light_tree_attempt(
         kg, state, shadow_state, ls.vis_cluster_code, is_constant_light_shader);
 #if defined(__KERNEL_GUIDING__)
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-        kernel_data.integrator.use_guiding && kernel_data.integrator.train_guiding &&
-        INTEGRATOR_STATE(state, path, bounce) == 0)
+        kernel_data.integrator.use_guiding && kernel_data.integrator.train_guiding)
     {
       const float surf_albedo = adrrs_surface_albedo_estimate(sd);
       const float unlit_avg = average(fabs(INTEGRATOR_STATE(state, path, throughput)));
@@ -919,7 +920,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = fminf(unguided_bsdf_pdf, min_ray_pdf);
 #if defined(__KERNEL_GUIDING__)
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-        kernel_data.integrator.use_guiding)
+        kernel_data.integrator.use_guiding && kernel_data.integrator.train_guiding)
     {
       INTEGRATOR_STATE_WRITE(state, guiding, prev_unguided_pdf) = unguided_bsdf_pdf;
       INTEGRATOR_STATE_WRITE(state, guiding, prev_guided_pdf) = guided_bsdf_pdf;
@@ -1200,7 +1201,11 @@ ccl_device int integrate_surface(KernelGlobals kg,
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
         kernel_data.integrator.use_guiding)
     {
-      surface_shader_prepare_guiding(kg, state, &sd, &guiding_dist);
+      if (kernel_data.integrator.use_surface_guiding &&
+          (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_SURFACE) != 0)
+      {
+        surface_shader_prepare_guiding(kg, state, &sd, &guiding_dist);
+      }
       guiding_write_debug_passes(kg, state, &sd, render_buffer);
     }
     const ccl_private GuidingSurfaceDist *guiding_dist_ptr = guiding_dist.valid ? &guiding_dist :

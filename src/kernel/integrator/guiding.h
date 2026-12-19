@@ -2450,33 +2450,12 @@ ccl_device_forceinline void guiding_record_light_tree_attempt_deferred(
  * Path Recording Hooks (Cross-Platform CPU + GPU)
  * -------------------------------------------------------------------------- */
 
-ccl_device_forceinline void guiding_record_surface_segment(
-    ccl_attr_maybe_unused KernelGlobals kg,
-    ccl_attr_maybe_unused IntegratorState state,
-    ccl_attr_maybe_unused const ccl_private ShaderData *sd)
-{
 #if defined(__KERNEL_GUIDING__)
-  if (!kernel_data.integrator.use_guiding) {
-    return;
-  }
-  if ((INTEGRATOR_STATE(state, path, flag) &
-       (PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) != 0u)
-  {
-    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
-    return;
-  }
-  if ((sd->shader_flag & SD_HAS_ONLY_VOLUME) != 0) {
-    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
-    return;
-  }
-
-  const bool train = (kernel_data.integrator.train_guiding != 0);
-  if (!train && (kernel_data.integrator.guiding_runtime_flags &
-                 (GUIDING_RUNTIME_SURFACE | GUIDING_RUNTIME_VIS | GUIDING_RUNTIME_ADRRS)) == 0)
-  {
-    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
-    return;
-  }
+ccl_device_noinline void guiding_record_surface_segment_impl(KernelGlobals kg,
+                                                             IntegratorState state,
+                                                             const ccl_private ShaderData *sd,
+                                                             const bool train)
+{
   const uint32_t handle = guiding_resolve_cell(kg, sd->P, sd->N, false, train, nullptr);
   INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = handle;
 
@@ -2538,6 +2517,38 @@ ccl_device_forceinline void guiding_record_surface_segment(
       }
     }
   }
+}
+#endif
+
+ccl_device_forceinline void guiding_record_surface_segment(
+    ccl_attr_maybe_unused KernelGlobals kg,
+    ccl_attr_maybe_unused IntegratorState state,
+    ccl_attr_maybe_unused const ccl_private ShaderData *sd)
+{
+#if defined(__KERNEL_GUIDING__)
+  if (!kernel_data.integrator.use_guiding) {
+    return;
+  }
+  const bool train = (kernel_data.integrator.train_guiding != 0);
+  const uint32_t rt_flags = (uint32_t)kernel_data.integrator.guiding_runtime_flags;
+  const bool need_vis = ((rt_flags & GUIDING_RUNTIME_VIS) != 0u) &&
+                        (INTEGRATOR_STATE(state, path, bounce) == 0);
+  if (!train && !need_vis && (rt_flags & (GUIDING_RUNTIME_SURFACE | GUIDING_RUNTIME_ADRRS)) == 0u)
+  {
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
+    return;
+  }
+  if ((INTEGRATOR_STATE(state, path, flag) &
+       (PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) != 0u)
+  {
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
+    return;
+  }
+  if ((sd->shader_flag & SD_HAS_ONLY_VOLUME) != 0) {
+    INTEGRATOR_STATE_WRITE(state, guiding, current_cell_idx) = GUIDING_CELL_INVALID;
+    return;
+  }
+  guiding_record_surface_segment_impl(kg, state, sd, train);
 #endif
 }
 

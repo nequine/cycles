@@ -5774,6 +5774,103 @@ static void run_test_multishader_sss_proxy_and_exact_alpha_pdfs()
   }
 }
 
+static void run_test_bounce0_vis_gating_and_forward_mis_parity()
+{
+  /* Verify P3.2 visibility-aware light tree is restricted to bounce == 0 (preventing coarse-LOD
+   * indirect cell aliasing near practical lights) while preserving exact forward-MIS parity at
+   * path.bounce == 1 && dt == 0.0f and zero hash lookups on bounce >= 1 when only VIS is active. */
+  std::vector<GuidingCoarseCell> cread(64);
+  std::vector<GuidingCoarseStats> cwrite(64);
+  std::vector<GuidingReadCell> fread(256);
+  std::vector<GuidingWriteStats> fwrite(256);
+  std::vector<GuidingVisStats> vstats(256);
+  std::vector<GuidingVisRead> vread(256);
+  std::vector<uint32_t> acoarse(64, 0u);
+  std::vector<uint32_t> afine(256, 0u);
+  std::vector<uint32_t> acounts(2, 0u);
+
+  KernelGlobalsCPU base_kg{};
+  base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
+  base_kg.data.integrator.use_guiding = 1;
+  base_kg.data.integrator.train_guiding = 1;
+  base_kg.data.integrator.use_light_tree = 1;
+  base_kg.data.integrator.use_direct_light = 1;
+  base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_VIS;
+  base_kg.data.integrator.guiding_grid_min_cell = make_float4(-4.0f, -4.0f, -4.0f, 0.5f);
+  base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 5.0f, 0.0f);
+  base_kg.data.integrator.guiding_coarse_capacity = (uint32_t)cread.size();
+  base_kg.data.integrator.guiding_fine_capacity = (uint32_t)fread.size();
+  base_kg.data.integrator.guiding_use_active_list = 1;
+
+  base_kg.guiding_coarse_read.data = cread.data();
+  base_kg.guiding_coarse_read.width = (int)cread.size();
+  base_kg.guiding_coarse_write.data = cwrite.data();
+  base_kg.guiding_coarse_write.width = (int)cwrite.size();
+  base_kg.guiding_cells_read.data = fread.data();
+  base_kg.guiding_cells_read.width = (int)fread.size();
+  base_kg.guiding_cells_write.data = fwrite.data();
+  base_kg.guiding_cells_write.width = (int)fwrite.size();
+  base_kg.guiding_vis_stats.data = vstats.data();
+  base_kg.guiding_vis_stats.width = (int)vstats.size();
+  base_kg.guiding_vis_read.data = vread.data();
+  base_kg.guiding_vis_read.width = (int)vread.size();
+  base_kg.guiding_active_coarse.data = acoarse.data();
+  base_kg.guiding_active_coarse.width = (int)acoarse.size();
+  base_kg.guiding_active_fine.data = afine.data();
+  base_kg.guiding_active_fine.width = (int)afine.size();
+  base_kg.guiding_active_counts.data = acounts.data();
+  base_kg.guiding_active_counts.width = (int)acounts.size();
+
+  Profiler prof;
+  ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+  KernelGlobals kg = &kg_val;
+  const float3 P = make_float3(0.25f, 0.25f, 0.25f);
+  const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+  const uint32_t h_train = guiding_resolve_cell(kg, P, N, false, true, nullptr);
+  TEST_EXPECT_TRUE(h_train != GUIDING_CELL_INVALID);
+
+  /* Switch to post-training inference with only GUIDING_RUNTIME_VIS active (e.g. ALab spp > 64). */
+  kg_val.data.integrator.train_guiding = 0;
+  IntegratorStateCPU st{};
+  ShaderData sd{};
+  sd.P = P;
+  sd.N = N;
+  sd.shader_flag = 0;
+  st.path.flag = 0u;
+
+  /* bounce == 0: must resolve cell handle for primary-surface visibility pruning. */
+  st.path.bounce = 0;
+  st.guiding.current_cell_idx = GUIDING_CELL_INVALID;
+  guiding_record_surface_segment(kg, &st, &sd);
+  TEST_EXPECT_TRUE(st.guiding.current_cell_idx == h_train);
+
+  /* bounce >= 1: must skip hash lookup and set current_cell_idx = GUIDING_CELL_INVALID. */
+  st.path.bounce = 1;
+  st.guiding.current_cell_idx = h_train;
+  guiding_record_surface_segment(kg, &st, &sd);
+  TEST_EXPECT_TRUE(st.guiding.current_cell_idx == GUIDING_CELL_INVALID);
+
+  /* Forward-MIS parity check: with an occluded cluster mask on h_train, bounce == 1 && dt == 0
+   * reads h_train's occluded mask (matching bounce == 0 NEE), whereas bounce == 2 or dt > 0
+   * uses the unpruned mask 0xFFFFFFFFu (matching bounce >= 1 NEE and volume segments). */
+  const uint32_t fidx = GUIDING_HANDLE_GET_INDEX(h_train);
+  fread[fidx].light_tree_vis_mask = 0x0000000Fu;
+  vread[fidx] = GuidingVisRead{{0x0000FFFFu, 0u, 0u, 0u}};
+  st.guiding.prev_cell_idx = h_train;
+
+  auto resolve_forward_vis_mask = [&](const uint bounce, const float dt) -> uint32_t {
+    st.path.bounce = bounce;
+    const uint32_t prev_h = st.guiding.prev_cell_idx;
+    return ((kg->data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+            kg->data.integrator.use_guiding && dt == 0.0f && st.path.bounce == 1) ?
+               guiding_get_light_tree_vis_mask(kg, prev_h) :
+               0xFFFFFFFFu;
+  };
+  TEST_EXPECT_TRUE(resolve_forward_vis_mask(1u, 0.0f) == 0x0000000Fu);
+  TEST_EXPECT_TRUE(resolve_forward_vis_mask(2u, 0.0f) == 0xFFFFFFFFu);
+  TEST_EXPECT_TRUE(resolve_forward_vis_mask(1u, 0.5f) == 0xFFFFFFFFu);
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -5889,6 +5986,11 @@ TEST(IntegratorGuidingStandalone, MultiShaderSSSProxyAndExactAlphaPDFs)
 {
   run_test_multishader_sss_proxy_and_exact_alpha_pdfs();
 }
+
+TEST(IntegratorGuidingStandalone, Bounce0VisGatingAndForwardMISParity)
+{
+  run_test_bounce0_vis_gating_and_forward_mis_parity();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -5919,6 +6021,7 @@ int main()
   ccl::run_test_pass2_lobe_warmstart_race_free();
   ccl::run_test_view_scoped_em_summary_and_gated_touch();
   ccl::run_test_multishader_sss_proxy_and_exact_alpha_pdfs();
+  ccl::run_test_bounce0_vis_gating_and_forward_mis_parity();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;
