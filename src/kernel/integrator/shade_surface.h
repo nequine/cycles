@@ -580,16 +580,18 @@ ccl_device
     const uint bounce = INTEGRATOR_STATE(state, path, bounce);
     const float3 rand_light = path_state_rng_3D(kg, rng_state, PRNG_LIGHT);
 #if defined(__KERNEL_GUIDING__)
-    const uint32_t vis_cell_handle = INTEGRATOR_STATE(state, guiding, current_cell_idx);
-    const uint32_t vis_mask_cell =
-        ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-         kernel_data.integrator.use_guiding && bounce == 0) ?
-            guiding_get_light_tree_vis_mask(kg, vis_cell_handle) :
-            0xFFFFFFFFu;
-    const GuidingVisRead vis_q_cell =
-        (vis_mask_cell != 0xFFFFFFFFu) ?
-            guiding_get_light_tree_vis_nibbles(kg, vis_cell_handle, vis_mask_cell) :
-            GuidingVisRead{{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+    uint32_t vis_mask_cell = 0xFFFFFFFFu;
+    GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+    if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+        kernel_data.integrator.use_guiding &&
+        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) != 0 && bounce == 0)
+    {
+      const uint32_t vis_cell_handle = INTEGRATOR_STATE(state, guiding, current_cell_idx);
+      vis_mask_cell = guiding_get_light_tree_vis_mask(kg, vis_cell_handle);
+      if (vis_mask_cell != 0xFFFFFFFFu) {
+        vis_q_cell = guiding_get_light_tree_vis_nibbles(kg, vis_cell_handle, vis_mask_cell);
+      }
+    }
 #else
     const uint32_t vis_mask_cell = 0xFFFFFFFFu;
     const GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
