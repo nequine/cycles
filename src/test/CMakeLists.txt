@@ -85,4 +85,16 @@ if(NOT WITH_GTESTS)
     BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
   )
   add_test(NAME cycles_integrator_guiding_test COMMAND cycles_integrator_guiding_test)
+
+  add_executable(cycles_integrator_adaptive_sampling_test
+    integrator_adaptive_sampling_test.cpp
+    ../integrator/adaptive_sampling.cpp
+  )
+  target_compile_definitions(cycles_integrator_adaptive_sampling_test PRIVATE CYCLES_ADAPTIVE_SAMPLING_STANDALONE_MAIN)
+  target_link_libraries(cycles_integrator_adaptive_sampling_test PRIVATE cycles_util ${TBB_LIBRARIES})
+  set_target_properties(cycles_integrator_adaptive_sampling_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+  )
+  add_test(NAME cycles_integrator_adaptive_sampling_test COMMAND cycles_integrator_adaptive_sampling_test)
 endif()

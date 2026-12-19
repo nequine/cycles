@@ -2,10 +2,100 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
-#include <gtest/gtest.h>
+#include <climits>
+
+#ifdef CYCLES_ADAPTIVE_SAMPLING_STANDALONE_MAIN
+#  include <cstdio>
+#  include <iostream>
+#  include <sstream>
+#  include <vector>
+#else
+#  include <gtest/gtest.h>
+#endif
 
 #include "integrator/adaptive_sampling.h"
+#include "integrator/path_trace_work_gpu.h"
 #include "util/vector.h"
+
+#ifdef CYCLES_ADAPTIVE_SAMPLING_STANDALONE_MAIN
+namespace {
+
+struct StandaloneTestEntry {
+  const char *suite;
+  const char *name;
+  void (*fn)();
+};
+
+inline std::vector<StandaloneTestEntry> &standalone_tests()
+{
+  static std::vector<StandaloneTestEntry> tests;
+  return tests;
+}
+
+inline int &standalone_failures()
+{
+  static int failures = 0;
+  return failures;
+}
+
+struct StandaloneTestRegistrar {
+  StandaloneTestRegistrar(const char *suite, const char *name, void (*fn)())
+  {
+    standalone_tests().push_back({suite, name, fn});
+  }
+};
+
+struct StandaloneAssertStream {
+  bool failed;
+  std::ostringstream oss;
+
+  StandaloneAssertStream(bool failed, const char *file, int line, const char *expr)
+      : failed(failed)
+  {
+    if (failed) {
+      oss << "FAIL " << file << ":" << line << ": " << expr;
+    }
+  }
+
+  ~StandaloneAssertStream()
+  {
+    if (failed) {
+      std::cerr << oss.str() << "\n";
+      standalone_failures()++;
+    }
+  }
+
+  template<typename T> StandaloneAssertStream &operator<<(const T &val)
+  {
+    if (failed) {
+      oss << val;
+    }
+    return *this;
+  }
+};
+
+}  // namespace
+
+#  define TEST(suite, name) \
+    static void test_##suite##_##name(); \
+    static StandaloneTestRegistrar reg_##suite##_##name( \
+        #suite, #name, &test_##suite##_##name); \
+    static void test_##suite##_##name()
+
+#  define EXPECT_TRUE(cond) StandaloneAssertStream(!(cond), __FILE__, __LINE__, #cond)
+
+#  define EXPECT_FALSE(cond) StandaloneAssertStream((cond), __FILE__, __LINE__, "!(" #cond ")")
+
+#  define EXPECT_EQ(a, b) StandaloneAssertStream(!((a) == (b)), __FILE__, __LINE__, #a " == " #b)
+
+#  define ASSERT_GT(a, b) \
+    do { \
+      if (!((a) > (b))) { \
+        StandaloneAssertStream(true, __FILE__, __LINE__, #a " > " #b); \
+        return; \
+      } \
+    } while (0)
+#endif
 
 CCL_NAMESPACE_BEGIN
 
@@ -137,4 +227,54 @@ TEST(AdaptiveSampling, progressive_high_spp_step)
   EXPECT_EQ(barriers, 44);
 }
 
+TEST(PathTraceWorkGPUHelpers, DrainTailCompactionHysteresis)
+{
+  const int max_paths = 1 << 20; /* 1,048,576 */
+  /* Below 262144 high-water floor: do not compact on drain trigger. */
+  EXPECT_FALSE(gpu_should_compact_main_paths(262143, 1000, max_paths, false));
+  /* At/above 262144 floor: compact iff max_active >= 4 * num_active_main. */
+  EXPECT_TRUE(gpu_should_compact_main_paths(262144, 65536, max_paths, false));
+  EXPECT_FALSE(gpu_should_compact_main_paths(262144, 65537, max_paths, false));
+  /* Zero active main paths with stale high-water mark: compact (O(1) reset). */
+  EXPECT_TRUE(gpu_should_compact_main_paths(500000, 0, max_paths, false));
+  /* ADRRS headroom trigger (> 7/8 max_paths while active < 5/8 max_paths). */
+  EXPECT_TRUE(gpu_should_compact_main_paths(950000, 600000, max_paths, true));
+  EXPECT_FALSE(gpu_should_compact_main_paths(950000, 600000, max_paths, false));
+  EXPECT_FALSE(gpu_should_compact_main_paths(950000, 700000, max_paths, true));
+  /* Integer overflow safety for large path counts. */
+  EXPECT_FALSE(gpu_should_compact_main_paths(262144, 1 << 29, max_paths, false));
+  EXPECT_TRUE(gpu_should_compact_main_paths(500000000, 300000000, 1 << 29, true));
+  EXPECT_FALSE(gpu_should_compact_main_paths(400000000, 300000000, 1 << 29, true));
+}
+
+TEST(PathTraceWorkGPUHelpers, ActiveSortPartitionsClamping)
+{
+  EXPECT_EQ(gpu_active_sort_partitions(0, 65536, 256), 1);
+  EXPECT_EQ(gpu_active_sort_partitions(1, 65536, 256), 1);
+  EXPECT_EQ(gpu_active_sort_partitions(65536, 65536, 256), 1);
+  EXPECT_EQ(gpu_active_sort_partitions(65537, 65536, 256), 2);
+  EXPECT_EQ(gpu_active_sort_partitions(1000000, 65536, 8), 8);
+  EXPECT_EQ(gpu_active_sort_partitions(100000, 0, 256), 256);
+  EXPECT_EQ(gpu_active_sort_partitions(100000, -1, 256), 256);
+  EXPECT_EQ(gpu_active_sort_partitions(100000, 65536, 0), 1);
+  EXPECT_EQ(gpu_active_sort_partitions(100000, 0, -4), 1);
+  EXPECT_EQ(gpu_active_sort_partitions(INT_MAX, 1, 256), 256);
+}
+
 CCL_NAMESPACE_END
+
+#ifdef CYCLES_ADAPTIVE_SAMPLING_STANDALONE_MAIN
+int main()
+{
+  for (const auto &entry : standalone_tests()) {
+    entry.fn();
+  }
+  const int failures = standalone_failures();
+  if (failures == 0) {
+    std::printf("cycles_integrator_adaptive_sampling_test: all tests passed\n");
+    return 0;
+  }
+  std::printf("cycles_integrator_adaptive_sampling_test: %d failures\n", failures);
+  return 1;
+}
+#endif

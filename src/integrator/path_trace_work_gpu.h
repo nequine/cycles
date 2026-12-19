@@ -13,9 +13,41 @@
 #include "integrator/path_trace_work.h"
 #include "integrator/work_tile_scheduler.h"
 
+#include "util/math_base.h"
 #include "util/vector.h"
 
 CCL_NAMESPACE_BEGIN
+
+/* Decide whether to compact main path states in-place before the next iteration.
+ * Compacts on two triggers:
+ * 1. ADRRS headroom: splitting has pushed the high-water mark past 7/8 of max_num_paths while
+ *    active main paths remain below 5/8, reclaiming holes so splits stay unthrottled.
+ * 2. Drain tail: high-water mark is at/above 262144 and at least 4x the active count (including
+ *    active == 0 for O(1) reset), keeping downstream scans and sorts proportional to active work.
+ */
+inline bool gpu_should_compact_main_paths(int max_active_index,
+                                          int num_active_main,
+                                          int max_num_paths,
+                                          bool has_adrrs_splitting)
+{
+  const int64_t max_active_64 = max_active_index;
+  const int64_t num_active_64 = num_active_main;
+  const int64_t max_paths_64 = max_num_paths;
+  return (has_adrrs_splitting && max_active_64 > (max_paths_64 * 7) / 8 &&
+          num_active_64 < (max_paths_64 * 5) / 8) ||
+         (max_active_index >= 262144 && max_active_64 >= num_active_64 * 4);
+}
+
+/* Clamp GPU sort partition launch count to the partitions actually spanned by work_size. */
+inline int gpu_active_sort_partitions(int work_size, int partition_size, int num_sort_partitions)
+{
+  const int max_partitions = max(num_sort_partitions, 1);
+  if (partition_size <= 0) {
+    return max_partitions;
+  }
+  const int needed = int(divide_up(size_t(max(work_size, 1)), size_t(partition_size)));
+  return clamp(needed, 1, max_partitions);
+}
 
 struct KernelWorkTile;
 
@@ -158,6 +190,10 @@ class PathTraceWorkGPU : public PathTraceWork {
   /* Temporary buffer used by the copy_to_display() whenever graphics interoperability is not
    * available. Is allocated on-demand. */
   device_vector<half4> display_rgba_half_;
+
+  /* Persistent 1-element counter reused across adaptive_sampling_convergence_check_count_active()
+   * calls to avoid per-check device allocation churn. */
+  device_vector<uint> adaptive_sampling_num_active_pixels_;
 
   unique_ptr<DeviceGraphicsInterop> device_graphics_interop_;
 

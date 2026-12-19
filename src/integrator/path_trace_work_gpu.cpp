@@ -107,6 +107,8 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
       num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
       display_rgba_half_(device, "display buffer half", MEM_READ_WRITE),
+      adaptive_sampling_num_active_pixels_(
+          device, "adaptive_sampling_num_active_pixels", MEM_READ_WRITE),
       max_num_paths_(0),
       min_num_active_main_paths_(0),
       max_active_main_path_index_(0)
@@ -381,7 +383,8 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
    * schedules work in halves of available number of paths. */
   work_tile_scheduler_.set_max_num_path_states(max_num_paths_ / 8);
   work_tile_scheduler_.set_accelerated_rt(
-      (device_->get_bvh_layout_mask(device_scene_->data.kernel_features) & BVH_LAYOUT_OPTIX) != 0);
+      (device_->get_bvh_layout_mask(device_scene_->data.kernel_features) &
+       (BVH_LAYOUT_OPTIX | BVH_LAYOUT_METAL)) != 0);
   work_tile_scheduler_.reset(effective_buffer_params_,
                              start_sample,
                              samples_num,
@@ -507,15 +510,15 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
     return false;
   }
 
-  /* Mid-wave hole reclamation for GPU ADRRS splitting: whenever the main-path high-water mark
-   * exceeds 87.5% of the pool while active main paths sit below 62.5%, compact active paths
-   * in-place and reset next_main_path_index so subsequent splits stay unthrottled. */
-  if (has_adrrs_splitting()) {
-    const int num_active_main = num_active_main_paths_paths();
-    if (max_active_main_path_index_ > (max_num_paths_ * 7) / 8 &&
-        num_active_main < (max_num_paths_ * 5) / 8)
-    {
-      compact_main_paths(num_active_main);
+  /* Compact main paths in-place when GPU ADRRS splitting approaches pool capacity or when a
+   * draining wave leaves a sparse high-water tail, keeping downstream active-index scans and
+   * partition sorts proportional to active paths. */
+  const int num_active_main = num_active_main_paths_paths();
+  if (gpu_should_compact_main_paths(
+          max_active_main_path_index_, num_active_main, max_num_paths_, has_adrrs_splitting()))
+  {
+    compact_main_paths(num_active_main);
+    if (can_split_main_paths()) {
       integrator_next_main_path_index_.data()[0] = max_active_main_path_index_;
       queue_->copy_to_device(integrator_next_main_path_index_);
     }
@@ -720,15 +723,17 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
     device_ptr d_queued_paths = queued_paths_.device_pointer;
 
     int partition_size = (int)integrator_state_gpu_.sort_partition_divisor;
+    const int active_partitions = gpu_active_sort_partitions(
+        work_size, partition_size, num_sort_partitions_);
 
     const DeviceKernelArguments args(
         &work_size, &partition_size, &num_paths_limit, &d_queued_paths, &d_queued_kernel);
 
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS,
-                    GPU_PARALLEL_SORT_BLOCK_SIZE * num_sort_partitions_,
+                    GPU_PARALLEL_SORT_BLOCK_SIZE * active_partitions,
                     args);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS,
-                    GPU_PARALLEL_SORT_BLOCK_SIZE * num_sort_partitions_,
+                    GPU_PARALLEL_SORT_BLOCK_SIZE * active_partitions,
                     args);
     return;
   }
@@ -1262,15 +1267,16 @@ int PathTraceWorkGPU::adaptive_sampling_converge_filter_count_active(const float
 int PathTraceWorkGPU::adaptive_sampling_convergence_check_count_active(const float threshold,
                                                                        bool reset)
 {
-  device_vector<uint> num_active_pixels(device_, "num_active_pixels", MEM_READ_WRITE);
-  num_active_pixels.alloc(1);
-
-  queue_->zero_to_device(num_active_pixels);
-
   const int work_size = effective_buffer_params_.width * effective_buffer_params_.height;
   if (!work_size) {
     return 0;
   }
+
+  if (adaptive_sampling_num_active_pixels_.size() == 0) {
+    adaptive_sampling_num_active_pixels_.alloc(1);
+  }
+
+  queue_->zero_to_device(adaptive_sampling_num_active_pixels_);
 
   const int reset_int = reset; /* No bool kernel arguments. */
 
@@ -1283,14 +1289,14 @@ int PathTraceWorkGPU::adaptive_sampling_convergence_check_count_active(const flo
                                    &reset_int,
                                    &effective_buffer_params_.offset,
                                    &effective_buffer_params_.stride,
-                                   &num_active_pixels.device_pointer);
+                                   &adaptive_sampling_num_active_pixels_.device_pointer);
 
   queue_->enqueue(DEVICE_KERNEL_ADAPTIVE_SAMPLING_CONVERGENCE_CHECK, work_size, args);
 
-  queue_->copy_from_device(num_active_pixels);
+  queue_->copy_from_device(adaptive_sampling_num_active_pixels_);
   queue_->synchronize();
 
-  return num_active_pixels.data()[0];
+  return adaptive_sampling_num_active_pixels_.data()[0];
 }
 
 void PathTraceWorkGPU::enqueue_adaptive_sampling_filter_x()
