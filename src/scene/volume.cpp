@@ -31,6 +31,9 @@
 
 #include <OpenImageIO/filesystem.h>
 
+#include <algorithm>
+#include <cstring>
+
 CCL_NAMESPACE_BEGIN
 
 NODE_DEFINE(Volume)
@@ -875,6 +878,64 @@ bool VolumeManager::is_homogeneous_volume(const Object *object, const Shader *sh
   return true;
 }
 
+static int compare_ustring_lex(const ustring &a, const ustring &b)
+{
+  const char *ca = a.c_str();
+  const char *cb = b.c_str();
+  return std::strcmp(ca ? ca : "", cb ? cb : "");
+}
+
+bool VolumeManager::octree_key_less(const Object *a_object,
+                                    const Shader *a_shader,
+                                    const Object *b_object,
+                                    const Shader *b_shader)
+{
+  const int a_obj_idx = a_object ? a_object->get_device_index() : -1;
+  const int b_obj_idx = b_object ? b_object->get_device_index() : -1;
+  if (a_obj_idx != b_obj_idx) {
+    return a_obj_idx < b_obj_idx;
+  }
+
+  const uint a_shader_id = a_shader ? a_shader->id : uint(-1);
+  const uint b_shader_id = b_shader ? b_shader->id : uint(-1);
+  if (a_shader_id != b_shader_id) {
+    return a_shader_id < b_shader_id;
+  }
+
+  const int obj_name_cmp = compare_ustring_lex(
+      a_object ? a_object->name : ustring(), b_object ? b_object->name : ustring());
+  if (obj_name_cmp != 0) {
+    return obj_name_cmp < 0;
+  }
+
+  const uint a_random_id = a_object ? a_object->get_random_id() : 0u;
+  const uint b_random_id = b_object ? b_object->get_random_id() : 0u;
+  if (a_random_id != b_random_id) {
+    return a_random_id < b_random_id;
+  }
+
+  const int shader_name_cmp = compare_ustring_lex(
+      a_shader ? a_shader->name : ustring(), b_shader ? b_shader->name : ustring());
+  if (shader_name_cmp != 0) {
+    return shader_name_cmp < 0;
+  }
+
+  return false;
+}
+
+vector<VolumeManager::OctreeEntry> VolumeManager::ordered_octrees() const
+{
+  vector<OctreeEntry> entries;
+  entries.reserve(object_octrees_.size());
+  for (const auto &it : object_octrees_) {
+    entries.push_back({it.first.first, it.first.second, it.second});
+  }
+  std::sort(entries.begin(), entries.end(), [](const OctreeEntry &a, const OctreeEntry &b) {
+    return octree_key_less(a.object, a.shader, b.object, b.shader);
+  });
+  return entries;
+}
+
 #ifdef WITH_OPENVDB
 /* Given a mesh, check if every edge has exactly two incident triangles, and if the two triangles
  * have the same orientation. */
@@ -982,11 +1043,11 @@ void VolumeManager::initialize_octree(const Scene *scene, Progress &progress)
 {
   /* Instanced objects without spatial variation can share one octree. */
   std::map<std::pair<const Geometry *, const Shader *>, std::shared_ptr<Octree>> geometry_octrees;
-  for (const auto &it : object_octrees_) {
-    const Shader *shader = it.first.second;
+  for (const OctreeEntry &entry : ordered_octrees()) {
+    const Shader *shader = entry.shader;
     if (!shader->has_volume_spatial_varying) {
-      if (const Object *object = it.first.first) {
-        geometry_octrees[{object->get_geometry(), shader}] = it.second;
+      if (const Object *object = entry.object) {
+        geometry_octrees[{object->get_geometry(), shader}] = entry.octree;
       }
     }
   }
@@ -1067,8 +1128,8 @@ void VolumeManager::update_num_octree_nodes()
   num_octree_roots_ = 0;
 
   std::set<const Octree *> unique_octrees;
-  for (const auto &it : object_octrees_) {
-    const Octree *octree = it.second.get();
+  for (const OctreeEntry &entry : ordered_octrees()) {
+    const Octree *octree = entry.octree.get();
     if (unique_octrees.contains(octree)) {
       continue;
     }
@@ -1095,20 +1156,20 @@ void VolumeManager::build_octree(Device *device, const Scene *scene, Progress &p
   const double start_time = time_dt();
   const bool use_progressive = scene->integrator->get_use_progressive_volume_majorants();
 
-  for (auto &it : object_octrees_) {
-    if (it.second->is_built()) {
+  for (const OctreeEntry &entry : ordered_octrees()) {
+    if (entry.octree->is_built()) {
       continue;
     }
 
-    const Object *object = it.first.first;
-    const Shader *shader = it.first.second;
+    const Object *object = entry.object;
+    const Shader *shader = entry.shader;
     const bool progressive_procedural = use_progressive &&
                                         VolumeManager::is_procedural_volume(object, shader);
 #ifdef WITH_OPENVDB
     openvdb::BoolGrid::ConstPtr interior_mask = get_vdb(object->get_geometry(), shader);
-    it.second->build(device, progress, interior_mask, object, shader, progressive_procedural);
+    entry.octree->build(device, progress, interior_mask, object, shader, progressive_procedural);
 #else
-    it.second->build(device, progress, object, shader, progressive_procedural);
+    entry.octree->build(device, progress, object, shader, progressive_procedural);
 #endif
   }
 
@@ -1132,12 +1193,12 @@ void VolumeManager::update_root_indices(DeviceScene *dscene, const Scene *scene)
   int *roots = dscene->volume_tree_root_ids.alloc(scene->objects.size());
 
   int root_index = 0;
-  for (const auto &it : object_octrees_) {
-    const Object *object = it.first.first;
+  for (const OctreeEntry &entry : ordered_octrees()) {
+    const Object *object = entry.object;
     const int object_id = object->get_device_index();
-    const Octree *octree = it.second.get();
-    auto entry = octree_root_indices.find(octree);
-    if (entry == octree_root_indices.end()) {
+    const Octree *octree = entry.octree.get();
+    auto existing = octree_root_indices.find(octree);
+    if (existing == octree_root_indices.end()) {
       roots[object_id] = root_index;
       octree_root_indices[octree] = root_index;
 
@@ -1145,7 +1206,7 @@ void VolumeManager::update_root_indices(DeviceScene *dscene, const Scene *scene)
     }
     else {
       /* Instances share the same octree. */
-      roots[object_id] = entry->second;
+      roots[object_id] = existing->second;
     }
   }
 
@@ -1326,16 +1387,18 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
 
   update_root_indices(dscene, scene);
 
-  for (const auto &it : object_octrees_) {
+  const vector<OctreeEntry> entries = ordered_octrees();
+
+  for (const OctreeEntry &entry : entries) {
     /* Octrees need to be re-flattened. */
-    it.second->set_flattened(false);
+    entry.octree->set_flattened(false);
   }
 
   int num_spectral_nodes = 0;
   {
     std::set<const Octree *> unique_octrees;
-    for (const auto &it : object_octrees_) {
-      const Octree *octree = it.second.get();
+    for (const OctreeEntry &entry : entries) {
+      const Octree *octree = entry.octree.get();
       if (unique_octrees.contains(octree)) {
         continue;
       }
@@ -1358,15 +1421,15 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
   int node_index = 0;
   int spectral_index = 0;
   int root_index = 0;
-  for (const auto &it : object_octrees_) {
-    std::shared_ptr<Octree> octree = it.second;
+  for (const OctreeEntry &entry : entries) {
+    std::shared_ptr<Octree> octree = entry.octree;
     if (octree->is_flattened()) {
       continue;
     }
 
     /* If an object has multiple shaders, the root index is overwritten, so we also write the
      * shader id, and perform a linear search in the kernel to find the correct octree. */
-    kroots[root_index].shader = it.first.second->id;
+    kroots[root_index].shader = entry.shader->id;
     kroots[root_index].id = node_index;
 
     /* Transform from object space into octree space. */
@@ -1375,7 +1438,7 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
     kroots[root_index].scale = scale;
     kroots[root_index].translation = -root->bbox.min * scale + 1.0f;
 
-    extract_volume_control_medium(scene, it.first.first, it.first.second, kroots[root_index]);
+    extract_volume_control_medium(scene, entry.object, entry.shader, kroots[root_index]);
     if (octree->is_progressive_procedural()) {
       kroots[root_index].control_flags |= KERNEL_VOLUME_OCTREE_PROGRESSIVE;
     }
@@ -1430,14 +1493,14 @@ std::string VolumeManager::visualize_octree(const char *filename) const
             "octree = bpy.data.collections.new(name='Octree')\n"
             "bpy.context.scene.collection.children.link(octree)\n\n";
 
-    for (const auto &it : object_octrees_) {
+    for (const OctreeEntry &entry : ordered_octrees()) {
       /* Draw Octree. */
-      const auto octree = it.second;
-      const std::string object_name = it.first.first->get_asset_name().string();
+      const auto &octree = entry.octree;
+      const Object *object = entry.object;
+      const std::string object_name = object->get_asset_name().string();
       octree->visualize(file, object_name);
 
       /* Apply transform. */
-      const Object *object = it.first.first;
       const Geometry *geom = object->get_geometry();
       if (!geom->is_light() && !geom->transform_applied) {
         const Transform t = object->get_tfm();

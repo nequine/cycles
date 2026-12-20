@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include <algorithm>
+#include <atomic>
 
 #include "scene/camera.h"
 #include "scene/mesh.h"
@@ -617,6 +618,7 @@ void Camera::device_update_volume(Device * /*device*/, DeviceScene *dscene, Scen
       /* Parallel object update, with grain size to avoid too much threading overhead
        * for individual objects. */
       static const int OBJECTS_PER_TASK = 32;
+      std::atomic<int> inside_volume{0};
       parallel_for(blocked_range<size_t>(0, scene->objects.size(), OBJECTS_PER_TASK),
                    [&](const blocked_range<size_t> &r) {
                      for (size_t i = r.begin(); i != r.end(); i++) {
@@ -625,15 +627,18 @@ void Camera::device_update_volume(Device * /*device*/, DeviceScene *dscene, Scen
                            viewplane_boundbox.intersects(object->bounds))
                        {
                          /* TODO(sergey): Consider adding more grained check. */
-                         LOG_INFO << "Detected camera inside volume.";
-                         kernel_camera.is_inside_volume = 1;
+                         inside_volume.store(1, std::memory_order_relaxed);
                          parallel_for_cancel();
                          break;
                        }
                      }
                    });
 
-      if (!kernel_camera.is_inside_volume) {
+      kernel_camera.is_inside_volume = inside_volume.load(std::memory_order_relaxed);
+      if (kernel_camera.is_inside_volume) {
+        LOG_INFO << "Detected camera inside volume.";
+      }
+      else {
         LOG_INFO << "Camera is outside of the volume.";
       }
     }

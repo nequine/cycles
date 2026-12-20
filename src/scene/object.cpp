@@ -34,6 +34,7 @@
 
 #include "kernel/geom/attribute.h"
 
+#include <atomic>
 #include <cstring>
 
 CCL_NAMESPACE_BEGIN
@@ -63,11 +64,12 @@ struct UpdateObjectTransformState {
   Transform *object_motion_pass;
   DecomposedTransform *object_motion;
 
-  /* Flags which will be synchronized to Integrator. */
-  bool have_motion;
-  bool have_curves;
-  bool have_points;
-  bool have_volumes;
+  /* Flags which will be synchronized to Integrator. Written concurrently from
+   * `parallel_for` in `device_update_transforms`. */
+  std::atomic<bool> have_motion{false};
+  std::atomic<bool> have_curves{false};
+  std::atomic<bool> have_points{false};
+  std::atomic<bool> have_volumes{false};
 
   /* Atelier packed instances: whether any object carried per-instance
    * transforms this update (docs/cycles-instancing.md). */
@@ -539,7 +541,7 @@ ObjectManager::~ObjectManager() = default;
 
 void ObjectManager::update_interactive_motion(Scene *scene)
 {
-  bool update = false;
+  std::atomic<bool> update{false};
 
   parallel_for(blocked_range<size_t>(0, scene->objects.size(), 32),
                [&](const blocked_range<size_t> &r) {
@@ -561,12 +563,12 @@ void ObjectManager::update_interactive_motion(Scene *scene)
                    ob->set_motion(motion);
 
                    if (use_motion && ob->motion_is_modified()) {
-                     update = true;
+                     update.store(true, std::memory_order_relaxed);
                    }
                  }
                });
 
-  if (update) {
+  if (update.load(std::memory_order_relaxed)) {
     tag_update(scene, TRANSFORM_MODIFIED);
   }
 }
@@ -610,9 +612,11 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   const float3 color = ob->color;
   const float pass_id = ob->pass_id;
   const float random_number = (float)ob->random_id * (1.0f / (float)0xFFFFFFFF);
-  const int particle_index = (ob->particle_system) ?
-                                 ob->particle_index + state->particle_offset[ob->particle_system] :
-                                 0;
+  int particle_index = 0;
+  if (ob->particle_system) {
+    const auto it = state->particle_offset.find(ob->particle_system);
+    particle_index = ob->particle_index + ((it != state->particle_offset.end()) ? it->second : 0);
+  }
 
   kobject.tfm = tfm;
   kobject.itfm = itfm;
@@ -640,7 +644,7 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   kobject.shadow_set_membership = ob->shadow_set_membership;
 
   if (geom->get_use_motion_blur()) {
-    state->have_motion = true;
+    state->have_motion.store(true, std::memory_order_relaxed);
   }
 
   if (transform_negative_scale(tfm)) {
@@ -740,7 +744,7 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
       }
 
       flag |= SD_OBJECT_MOTION;
-      state->have_motion = true;
+      state->have_motion.store(true, std::memory_order_relaxed);
     }
   }
 
@@ -795,13 +799,13 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
 
   /* Have curves. */
   if (geom->is_hair()) {
-    state->have_curves = true;
+    state->have_curves.store(true, std::memory_order_relaxed);
   }
   if (geom->is_pointcloud()) {
-    state->have_points = true;
+    state->have_points.store(true, std::memory_order_relaxed);
   }
   if (geom->is_volume()) {
-    state->have_volumes = true;
+    state->have_volumes.store(true, std::memory_order_relaxed);
   }
 
   /* Light group. */
@@ -858,10 +862,10 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
 {
   UpdateObjectTransformState state;
   state.need_motion = scene->need_motion();
-  state.have_motion = false;
-  state.have_curves = false;
-  state.have_points = false;
-  state.have_volumes = false;
+  state.have_motion.store(false, std::memory_order_relaxed);
+  state.have_curves.store(false, std::memory_order_relaxed);
+  state.have_points.store(false, std::memory_order_relaxed);
+  state.have_volumes.store(false, std::memory_order_relaxed);
   state.scene = scene;
   state.queue_start_object = 0;
 
@@ -970,10 +974,10 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
     dscene->object_motion.copy_to_device();
   }
 
-  dscene->data.bvh.have_motion = state.have_motion;
-  dscene->data.bvh.have_curves = state.have_curves;
-  dscene->data.bvh.have_points = state.have_points;
-  dscene->data.bvh.have_volumes = state.have_volumes;
+  dscene->data.bvh.have_motion = state.have_motion.load(std::memory_order_relaxed);
+  dscene->data.bvh.have_curves = state.have_curves.load(std::memory_order_relaxed);
+  dscene->data.bvh.have_points = state.have_points.load(std::memory_order_relaxed);
+  dscene->data.bvh.have_volumes = state.have_volumes.load(std::memory_order_relaxed);
   dscene->data.packed_tlas_offset = state.have_packed_instances ? (uint)scene->objects.size() : 0u;
 
   dscene->objects.clear_modified();

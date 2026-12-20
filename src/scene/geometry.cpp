@@ -31,6 +31,8 @@
 #include "util/progress.h"
 #include "util/task.h"
 
+#include <atomic>
+
 CCL_NAMESPACE_BEGIN
 
 /* Geometry */
@@ -233,7 +235,7 @@ GeometryManager::~GeometryManager() = default;
 
 void GeometryManager::update_interactive_motion(Scene *scene)
 {
-  bool update = false;
+  std::atomic<bool> update{false};
 
   parallel_for(blocked_range<size_t>(0, scene->geometry.size(), 32),
                [&](const blocked_range<size_t> &r) {
@@ -262,11 +264,12 @@ void GeometryManager::update_interactive_motion(Scene *scene)
                    else if (geom->is_pointcloud()) {
                      static_cast<PointCloud *>(geom)->copy_center_to_motion_step(0);
                    }
-                   attr_P->modified = update = true;
+                   attr_P->modified = true;
+                   update.store(true, std::memory_order_relaxed);
                  }
                });
 
-  if (update) {
+  if (update.load(std::memory_order_relaxed)) {
     tag_update(scene, TRANSFORM_MODIFIED);
   }
 }
@@ -1127,20 +1130,28 @@ void GeometryManager::device_update(Device *device,
       }
     });
 
+    size_t total_bvh = 0;
+    for (Geometry *geom : scene->geometry) {
+      if ((geom->is_modified() || geom->need_update_bvh_for_offset) &&
+          geom->need_build_bvh(bvh_layout))
+      {
+        total_bvh++;
+      }
+    }
+
     size_t i = 0;
-    size_t num_bvh = 0;
     for (Geometry *geom : scene->geometry) {
       if (geom->is_modified() || geom->need_update_bvh_for_offset) {
         need_update_scene_bvh = true;
 
+        const size_t bvh_index = i;
         if (geom->need_build_bvh(bvh_layout)) {
           i++;
-          num_bvh++;
         }
 
         /* Note the use of #bvh_task_pool_, see its definition for details. */
-        bvh_task_pool_.push([geom, device, dscene, scene, &progress, i, &num_bvh] {
-          geom->compute_bvh(device, dscene, &scene->params, &progress, i, num_bvh);
+        bvh_task_pool_.push([geom, device, dscene, scene, &progress, bvh_index, total_bvh] {
+          geom->compute_bvh(device, dscene, &scene->params, &progress, bvh_index, total_bvh);
         });
       }
     }

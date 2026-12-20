@@ -56,6 +56,22 @@ class VolumeManager {
   /* Check whether the object/shader is a heterogeneous procedural volume (no VDB grid). */
   static bool is_procedural_volume(const Object *, const Shader *);
 
+  struct OctreeEntry {
+    const Object *object = nullptr;
+    const Shader *shader = nullptr;
+    std::shared_ptr<Octree> octree;
+  };
+
+  /* Deterministic ASLR-independent comparator for (Object, Shader) octree keys. */
+  static bool octree_key_less(const Object *a_object,
+                              const Shader *a_shader,
+                              const Object *b_object,
+                              const Shader *b_shader);
+
+  /* Snapshot of `object_octrees_` sorted by `(object->get_device_index(), shader->id)` with
+   * ASLR-independent lexicographical name/random_id tie-breaks (never heap pointer order). */
+  vector<OctreeEntry> ordered_octrees() const;
+
   bool need_update_step_size;
 
  private:
