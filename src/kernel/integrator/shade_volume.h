@@ -3846,10 +3846,10 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
       return false;
     }
 
-    if (unguided_phase_pdf > 1.0e-12f) {
+    if (guided_phase_pdf >= 0.0f) {
       const float prev_ung = INTEGRATOR_STATE(state, path, unguided_throughput);
-      INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = clamp(
-          prev_ung * (phase_pdf / unguided_phase_pdf), 1.0e-4f, 1.0e6f);
+      INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) =
+          guiding_update_unguided_throughput(prev_ung, phase_pdf, unguided_phase_pdf);
     }
   }
   else

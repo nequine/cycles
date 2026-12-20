@@ -319,7 +319,12 @@ ccl_device_inline float path_state_continuation_probability(KernelGlobals kg,
   /* Probabilistic termination: use `sqrt()` to roughly match typical view
    * transform and do path termination a bit later on average. */
   Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+  const float max_tp = reduce_max(fabs(throughput));
+  if (max_tp == 0.0f) {
+    return 0.0f;
+  }
 #if defined(__KERNEL_GUIDING__)
+  float unguided_scale = 1.0f;
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
       kernel_data.integrator.use_guiding)
   {
@@ -327,23 +332,28 @@ ccl_device_inline float path_state_continuation_probability(KernelGlobals kg,
     if ((rt_flags & GUIDING_RUNTIME_ADRRS) != 0u) {
       /* When ADRRS has locked a reference indirect energy for this path, defer non-transparent,
        * non-volume surface Russian Roulette to shade_surface so newly split high-importance
-       * branches are evaluated against adjoint irradiance rather than blind throughput RR. */
+       * branches are evaluated against adjoint irradiance rather than blind throughput RR.
+       * For very low positive throughput (<= 1e-7f), fall through to standard compensated RR
+       * instead of returning 0.0f (which would be an uncompensated hard kill). */
       const bool in_volume = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) ?
                                  (INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, shader) !=
                                   SHADER_NONE) :
                                  false;
       if (!in_volume && !(path_flag & (PATH_RAY_TRANSPARENT | PATH_RAY_SHADOW_CATCHER_PASS)) &&
-          INTEGRATOR_STATE(state, guiding, adrrs_ref_energy) > 0.0f)
+          INTEGRATOR_STATE(state, guiding, adrrs_ref_energy) > 0.0f && max_tp > 1.0e-7f)
       {
-        return (reduce_max(fabs(throughput)) > 1.0e-7f) ? 1.0f : 0.0f;
+        return 1.0f;
       }
     }
     if ((rt_flags & (GUIDING_RUNTIME_SURFACE | GUIDING_RUNTIME_VOLUME)) != 0u) {
-      throughput *= INTEGRATOR_STATE(state, path, unguided_throughput);
+      unguided_scale = fmaxf(INTEGRATOR_STATE(state, path, unguided_throughput), 1.0e-4f);
     }
   }
+  const float p_cont = min(sqrtf(max_tp) * sqrtf(unguided_scale), 1.0f);
+  return fmaxf(p_cont, 1.0e-6f);
+#else
+  return min(sqrtf(max_tp), 1.0f);
 #endif
-  return min(sqrtf(reduce_max(fabs(throughput))), 1.0f);
 }
 
 ccl_device_inline bool path_state_ao_bounce(KernelGlobals kg, ConstIntegratorState state)

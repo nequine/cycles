@@ -198,18 +198,18 @@ TEST(AdaptiveSampling, progressive_high_spp_step)
   adaptive_sampling.min_samples = 64;
   adaptive_sampling.adaptive_step = 16;
 
-  /* Exact base step below 256 spp, then power-of-two progression up to 256. */
+  /* Exact base step below 256 spp, then power-of-two progression capped at 64. */
   EXPECT_EQ(adaptive_sampling.step_for_sample(64), 16);
   EXPECT_EQ(adaptive_sampling.step_for_sample(255), 16);
   EXPECT_EQ(adaptive_sampling.step_for_sample(256), 32);
   EXPECT_EQ(adaptive_sampling.step_for_sample(511), 32);
   EXPECT_EQ(adaptive_sampling.step_for_sample(512), 64);
-  EXPECT_EQ(adaptive_sampling.step_for_sample(1024), 128);
-  EXPECT_EQ(adaptive_sampling.step_for_sample(2048), 256);
-  EXPECT_EQ(adaptive_sampling.step_for_sample(4095), 256);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(1024), 64);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(2048), 64);
+  EXPECT_EQ(adaptive_sampling.step_for_sample(4095), 64);
 
   /* Every scheduled chunk across 0..4096 must land exactly on a filter point, never skip one,
-   * and significantly reduce total barrier count vs fixed 16-sample checks (252 -> 44). */
+   * and significantly reduce total barrier count vs fixed 16-sample checks (252 -> 76). */
   int sample = 0;
   int barriers = 0;
   while (sample < 4096) {
@@ -224,7 +224,7 @@ TEST(AdaptiveSampling, progressive_high_spp_step)
     barriers++;
   }
   EXPECT_EQ(sample, 4096);
-  EXPECT_EQ(barriers, 44);
+  EXPECT_EQ(barriers, 76);
 }
 
 TEST(PathTraceWorkGPUHelpers, DrainTailCompactionHysteresis)

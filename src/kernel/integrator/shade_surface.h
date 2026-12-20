@@ -851,15 +851,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   if (kernel_data.integrator.use_guiding && kernel_data.integrator.use_surface_guiding &&
       (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_SURFACE) != 0 &&
       (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-      guiding_dist != nullptr && guiding_dist->valid && unguided_bsdf_pdf > 0.0f)
+      guiding_dist != nullptr && guiding_dist->valid && guided_bsdf_pdf >= 0.0f)
   {
     const float prev_ung = INTEGRATOR_STATE(state, path, unguided_throughput);
-    const float pdf_ratio = bsdf_pdf / unguided_bsdf_pdf;
-    INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = isfinite_safe(pdf_ratio) ?
-                                                                   clamp(prev_ung * pdf_ratio,
-                                                                         1.0e-4f,
-                                                                         1.0e6f) :
-                                                                   1.0e6f;
+    INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) =
+        guiding_update_unguided_throughput(prev_ung, bsdf_pdf, unguided_bsdf_pdf);
   }
 #else
   label = surface_shader_bsdf_sample_closure(kg,

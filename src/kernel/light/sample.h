@@ -517,7 +517,8 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
     GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
         kernel_data.integrator.use_guiding &&
-        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) != 0 && dt == 0.0f &&
+        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) != 0 &&
+        (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) == 0 &&
         INTEGRATOR_STATE(state, path, bounce) == 1)
     {
       const uint32_t prev_vis_handle = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
@@ -585,7 +586,8 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
     GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
         kernel_data.integrator.use_guiding &&
-        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) != 0 && dt == 0.0f &&
+        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) != 0 &&
+        (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) == 0 &&
         INTEGRATOR_STATE(state, path, bounce) == 1)
     {
       const uint32_t prev_vis_handle = INTEGRATOR_STATE(state, guiding, prev_cell_idx);
@@ -668,7 +670,8 @@ ccl_device_inline float light_sample_mis_weight_forward_background(
     GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
         kernel_data.integrator.use_guiding &&
-        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) != 0 && dt == 0.0f &&
+        (kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VIS) != 0 &&
+        (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) == 0 &&
         INTEGRATOR_STATE(state, path, bounce) == 1)
     {
       const uint32_t prev_vis_handle = INTEGRATOR_STATE(state, guiding, prev_cell_idx);

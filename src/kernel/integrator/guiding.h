@@ -849,6 +849,48 @@ ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
   }
 }
 
+/* Shared multi-bounce guiding weight guard constants & helpers.
+ * 1 / unguided_throughput tracks the exact cumulative product of (p_unguided / q_mix) across
+ * prior bounces on this path prefix. Uses Cycles' canonical unclamped sentinel (< FLT_MAX,
+ * matching integrator.cpp and adrrs.h) so mixed surface/volume paths always make identical
+ * clamped-vs-unclamped decisions. */
+ccl_device_forceinline bool guiding_has_indirect_clamp(KernelGlobals kg)
+{
+  return (kernel_data.integrator.sample_clamp_indirect < FLT_MAX);
+}
+
+ccl_device_forceinline bool guiding_weight_guard_eval(const bool has_indirect_clamp,
+                                                      const float unguided_throughput,
+                                                      ccl_private float *out_taper,
+                                                      ccl_private float *out_alpha_cap)
+{
+  const float ung_lo = has_indirect_clamp ? 0.60f : 0.30f;
+  const float ung_hi = has_indirect_clamp ? 0.90f : 0.70f;
+  if (!(unguided_throughput > ung_lo)) {
+    *out_taper = 0.0f;
+    *out_alpha_cap = 0.0f;
+    return false;
+  }
+  *out_taper = smoothstep(ung_lo, ung_hi, unguided_throughput);
+  *out_alpha_cap = fmaxf(0.0f, 1.0f - (ung_lo / unguided_throughput) - 1.0e-6f);
+  return true;
+}
+
+/* Safe update for path.unguided_throughput across guided surface and volume bounces.
+ * Any non-finite or non-positive ratio fails safe to the lower clamp (1e-4f), which disables
+ * further guiding on this path prefix while keeping Russian Roulette strictly positive and
+ * unbiased (never 0.0f, which would trigger an uncompensated hard kill in path_state.h). */
+ccl_device_forceinline float guiding_update_unguided_throughput(const float prev_ung,
+                                                                const float guided_pdf,
+                                                                const float unguided_pdf)
+{
+  if (!(prev_ung > 0.0f) || !(guided_pdf > 0.0f) || !(unguided_pdf > 0.0f)) {
+    return 1.0e-4f;
+  }
+  const float next_ung = prev_ung * (guided_pdf / unguided_pdf);
+  return isfinite_safe(next_ung) ? clamp(next_ung, 1.0e-4f, 1.0e6f) : 1.0e-4f;
+}
+
 /* Build parallax-shifted incident radiance lobes and analytical vMF x BSDF product lobes. */
 ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
                                                  const uint32_t cell_handle,
@@ -872,14 +914,13 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   {
     return false;
   }
-  /* Cumulative multi-bounce guiding weight guard: 1 / unguided_throughput tracks the exact
-   * product of (p_bsdf / q_mix) across prior bounces on this path prefix. Smoothly taper alpha
-   * to zero once cumulative boost reaches ~3.3x (unclamped) or ~1.67x (indirect clamped), and
-   * bound alpha <= 1 - (ung_lo / unguided_throughput) so unguided_throughput * (1 - alpha) >= ung_lo. */
-  const bool has_clamp = (kernel_data.integrator.sample_clamp_indirect < 1.0e8f);
-  const float ung_lo = has_clamp ? 0.60f : 0.30f;
-  const float ung_hi = has_clamp ? 0.90f : 0.70f;
-  if (!(unguided_throughput > ung_lo)) {
+  /* Cumulative multi-bounce guiding weight guard shared identically with volume guiding:
+   * smoothly taper alpha to zero once cumulative boost reaches ~3.3x (unclamped) or ~1.67x
+   * (indirect clamped), and bound alpha <= 1 - (ung_lo / unguided_throughput). */
+  const bool has_clamp = guiding_has_indirect_clamp(kg);
+  float ung_taper = 0.0f;
+  float alpha_cap = 0.0f;
+  if (!guiding_weight_guard_eval(has_clamp, unguided_throughput, &ung_taper, &alpha_cap)) {
     return false;
   }
 
@@ -903,8 +944,6 @@ ccl_device_noinline bool guiding_surface_dist_init(KernelGlobals kg,
   /* Scale alpha by fraction of non-singular closures that are guidable (rough >= threshold),
    * and apply the smooth post-bounce weight guard. */
   const float guidable_frac = clamp(guidable_prob / non_sing_prob, 0.0f, 1.0f);
-  const float ung_taper = smoothstep(ung_lo, ung_hi, unguided_throughput);
-  const float alpha_cap = fmaxf(0.0f, 1.0f - (ung_lo / unguided_throughput) - 1.0e-6f);
   const float alpha = clamp(
       cell_alpha * guidable_frac * ung_taper, 0.0f, fminf(GUIDING_ALPHA_MAX, alpha_cap));
   if (alpha <= 1.0e-4f) {
@@ -1195,7 +1234,7 @@ ccl_device_guiding_cold void guiding_splat_radiance(KernelGlobals kg,
   if (is_trained && rcell->irradiance_est > 1.0e-4f) {
     max_w = fmaxf(rcell->irradiance_est * 64.0f, 1.0e4f);
   }
-  if (kernel_data.integrator.sample_clamp_indirect < 1.0e18f) {
+  if (guiding_has_indirect_clamp(kg)) {
     max_w = fminf(max_w, kernel_data.integrator.sample_clamp_indirect * 8.0f);
   }
   const float w_raw = fminf(radiance_w_in, max_w);
@@ -2842,17 +2881,16 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
   if ((kernel_data.integrator.guiding_runtime_flags & GUIDING_RUNTIME_VOLUME) == 0) {
     return false;
   }
-  /* Cumulative multi-bounce guiding weight guard: 1 / unguided_throughput tracks the exact
-   * product of (p_phase / q_mix) across prior bounces on this path prefix. Smoothly taper alpha
-   * to zero once a path's cumulative guiding boost approaches ~3x (or ~1.5x under indirect
-   * clamping), preventing exponential (1/(1-alpha))^N fireflies and indirect-clamping energy
-   * loss across 64-bounce clouds while remaining 100% deterministic from the prior path prefix
-   * (exact NEE/forward MIS parity!). */
-  const bool has_indirect_clamp = (kernel_data.integrator.sample_clamp_indirect < 1.0e18f);
-  const float ung_lo = has_indirect_clamp ? 0.65f : 0.35f;
-  const float ung_span = has_indirect_clamp ? 0.30f : 0.45f;
-  const float weight_guard = clamp((unguided_throughput - ung_lo) / ung_span, 0.0f, 1.0f);
-  if (weight_guard <= 1.0e-4f) {
+  /* Cumulative multi-bounce guiding weight guard shared identically with surface guiding:
+   * uses Cycles' canonical < FLT_MAX sentinel and 0.60/0.30 floors (0.90/0.70 hi) so mixed
+   * surface/volume paths make consistent guiding decisions across bounces. */
+  const bool has_indirect_clamp = guiding_has_indirect_clamp(kg);
+  float weight_guard = 0.0f;
+  float alpha_cap = 0.0f;
+  if (!guiding_weight_guard_eval(
+          has_indirect_clamp, unguided_throughput, &weight_guard, &alpha_cap) ||
+      weight_guard <= 1.0e-4f)
+  {
     return false;
   }
 
@@ -2904,7 +2942,7 @@ ccl_device_noinline bool guiding_volume_dist_init(KernelGlobals kg,
   const float alpha = clamp(
       cell_alpha * cell_conf * aniso_scale * weight_guard * (1.0f - 0.45f * sim_t),
       0.0f,
-      max_alpha);
+      fminf(max_alpha, alpha_cap));
   if (alpha <= 1.0e-4f) {
     return false;
   }

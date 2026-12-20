@@ -482,14 +482,19 @@ ccl_device_forceinline float subsurface_dwivedi_guided_fraction(const float cur_
                                                                 const float cur_anisotropy,
                                                                 const float dwivedi_back_bias)
 {
-  /* Similarity-scaled anisotropic Dwivedi guiding fraction: when illumination steering identifies
-   * a strong lighting gradient across isotropic or moderately anisotropic SSS (|g| < 0.85, e.g.
-   * g = 0.4 skin or g = 0.5 jade), raise early-bounce Dwivedi usage smoothly to 50%-75% while
-   * tapering off over |g| in [0.55, 0.85]. Shared identically in sampling & one-sample MIS PDF. */
-  if (fabsf(dwivedi_back_bias) > 0.5f && fabsf(cur_anisotropy) < 0.85f) {
-    const float aniso_taper = 1.0f - smoothstep(0.55f, 0.85f, fabsf(cur_anisotropy));
-    const float min_guided = 0.50f + 0.25f * saturatef(0.5f * (dwivedi_back_bias - 1.0f));
-    return fmaxf(cur_guided_fraction, min_guided * aniso_taper);
+  /* Similarity-scaled anisotropic Dwivedi guiding fraction: smoothly ramp early-bounce
+   * Dwivedi usage across weak-to-strong illumination asymmetry (|dwivedi_back_bias| in
+   * [0.15, 1.0]) on isotropic or moderately anisotropic SSS (|g| < 0.85, e.g. g = 0.4 skin
+   * or g = 0.5 jade), tapering off over |g| in [0.55, 0.85]. Zero perturbation when guiding
+   * is off or illumination is near-uniform (|dwivedi_back_bias| <= 0.15). Shared identically
+   * in sampling & one-sample MIS PDF, and hoisted out of the random-walk bounce loop. */
+  const float abs_bias = fabsf(dwivedi_back_bias);
+  const float abs_g = fabsf(cur_anisotropy);
+  if (abs_bias > 0.15f && abs_g < 0.85f) {
+    const float bias_t = smoothstep(0.15f, 1.0f, abs_bias);
+    const float aniso_taper = 1.0f - smoothstep(0.55f, 0.85f, abs_g);
+    const float target = (0.50f + 0.25f * saturatef(0.5f * (abs_bias - 1.0f))) * aniso_taper;
+    return mix(cur_guided_fraction, fmaxf(cur_guided_fraction, target), bias_t);
   }
   return cur_guided_fraction;
 }
@@ -709,29 +714,42 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   }
 #  endif
 
+  /* Hoist Dwivedi guided fraction and distance-only regime check out of the bounce loop:
+   * both depend only on the active medium and per-walk dwivedi_back_bias (recomputed only
+   * when nested SSS switches media). For bounces > SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL,
+   * cur_anisotropy == 0 and cur_guided_fraction == 0.75f >= max target, so 0.75f is exact. */
+  float eff_guided_fraction_org = subsurface_dwivedi_guided_fraction(
+      guided_fraction_org, anisotropy_org, dwivedi_back_bias);
+  bool aniso_dist_only_org = (fabsf(anisotropy_org) >= 0.05f) &&
+                             (eff_guided_fraction_org > guided_fraction_org);
+
   for (int bounce = start_bounce; bounce < BSSRDF_MAX_BOUNCES; bounce++) {
     rng_state.rng_offset += PRNG_BOUNCE_NUM;
 
 #  ifdef SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL
     float cur_anisotropy;
-    float cur_guided_fraction;
+    float eff_guided_fraction;
+    bool aniso_dist_only;
     Spectrum cur_sigma_s;
     Spectrum cur_sigma_t;
     if (bounce <= SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) {
       cur_anisotropy = anisotropy_org;
-      cur_guided_fraction = guided_fraction_org;
+      eff_guided_fraction = eff_guided_fraction_org;
+      aniso_dist_only = aniso_dist_only_org;
       cur_sigma_t = sigma_t_org;
       cur_sigma_s = sigma_s_org;
     }
     else {
       cur_anisotropy = 0.0f;
-      cur_guided_fraction = 0.75f;
+      eff_guided_fraction = 0.75f;
+      aniso_dist_only = false;
       cur_sigma_t = sigma_t_star;
       cur_sigma_s = sigma_s_star;
     }
 #  else
     const float cur_anisotropy = anisotropy_org;
-    const float cur_guided_fraction = guided_fraction_org;
+    const float eff_guided_fraction = eff_guided_fraction_org;
+    const bool aniso_dist_only = aniso_dist_only_org;
     const Spectrum cur_sigma_t = sigma_t_org;
     const Spectrum cur_sigma_s = sigma_s_org;
 #  endif
@@ -750,8 +768,6 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
 
     const bool sample_scatter_dir = !skip_scatter_dir;
     const bool use_two_way = have_opposite_interface || steered_two_way;
-    const float eff_guided_fraction = subsurface_dwivedi_guided_fraction(
-        cur_guided_fraction, cur_anisotropy, dwivedi_back_bias);
     if (sample_scatter_dir) {
       const bool guided = (path_state_rng_1D(kg, &rng_state, PRNG_SUBSURFACE_GUIDE_STRATEGY) <
                            eff_guided_fraction);
@@ -782,8 +798,6 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
        * free-flight distance only: eliminates compounding (1 / (1 - eff_guided_fraction))^k
        * directional MIS variance against the forward HG cone while preserving exact one-sample
        * MIS (forward_pdf_factor = backward_pdf_factor = 1.0f). */
-      const bool aniso_dist_only = (fabsf(cur_anisotropy) >= 0.05f) &&
-                                   (eff_guided_fraction > cur_guided_fraction);
       if (guided && !aniso_dist_only) {
         cos_theta = sample_phase_dwivedi(diffusion_length, phase_log, rand_scatter.x);
         if (guide_backward) {
@@ -989,6 +1003,10 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
                                      guided_fraction_org);
               (void)tmp_t_star;
               (void)tmp_s_star;
+              eff_guided_fraction_org = subsurface_dwivedi_guided_fraction(
+                  guided_fraction_org, anisotropy_org, dwivedi_back_bias);
+              aniso_dist_only_org = (fabsf(anisotropy_org) >= 0.05f) &&
+                                    (eff_guided_fraction_org > guided_fraction_org);
             }
           }
         }

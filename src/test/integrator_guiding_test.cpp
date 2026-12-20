@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <thread>
 #include <type_traits>
@@ -57,6 +58,7 @@
 #include "kernel/film/adaptive_sampling.h"
 #include "kernel/film/volume_guiding_denoise.h"
 #include "kernel/light/tree.h"
+#include "kernel/light/sample.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -5927,25 +5929,275 @@ static void run_test_bounce0_vis_gating_and_forward_mis_parity()
   guiding_record_surface_segment(kg, &st, &sd);
   TEST_EXPECT_TRUE(st.guiding.current_cell_idx == GUIDING_CELL_INVALID);
 
-  /* Forward-MIS parity check: with an occluded cluster mask on h_train, bounce == 1 && dt == 0
-   * reads h_train's occluded mask (matching bounce == 0 NEE), whereas bounce == 2 or dt > 0
-   * uses the unpruned mask 0xFFFFFFFFu (matching bounce >= 1 NEE and volume segments). */
+  /* Forward-MIS parity check through PRODUCTION entry points (lamp, background, triangle):
+   * build a real 3-emitter light tree (local lamp, emissive triangle, distant background) with a
+   * non-uniform visibility mask on h_train, and verify that bounce == 1 matches bounce-0 NEE
+   * masked PDF even when ray.previous_dt holds stale nonzero or NaN values from a recycled slot,
+   * while bounce == 2 and volume-scatter bounce == 1 cleanly drop the visibility mask. */
   const uint32_t fidx = GUIDING_HANDLE_GET_INDEX(h_train);
-  fread[fidx].light_tree_vis_mask = 0x0000000Fu;
-  vread[fidx] = GuidingVisRead{{0x0000FFFFu, 0u, 0u, 0u}};
+  const uint32_t vis_mask = 0x0000000Fu;
+  const GuidingVisRead vis_q = {{0x0000FFFFu, 0u, 0u, 0u}};
+  fread[fidx].light_tree_vis_mask = vis_mask;
+  vread[fidx] = vis_q;
   st.guiding.prev_cell_idx = h_train;
 
-  auto resolve_forward_vis_mask = [&](const uint bounce, const float dt) -> uint32_t {
-    st.path.bounce = bounce;
-    const uint32_t prev_h = st.guiding.prev_cell_idx;
-    return ((kg->data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
-            kg->data.integrator.use_guiding && dt == 0.0f && st.path.bounce == 1) ?
-               guiding_get_light_tree_vis_mask(kg, prev_h) :
-               0xFFFFFFFFu;
+  std::vector<KernelLight> klights(2);
+  std::memset(klights.data(), 0, sizeof(KernelLight) * klights.size());
+  /* Light 0: visible local point lamp in cluster 0 (vis_mask = 0x0000000Fu). */
+  klights[0].type = LIGHT_POINT;
+  klights[0].co = make_float3(0.0f, 0.0f, 3.0f);
+  klights[0].object_id = 0;
+  klights[0].strength[0] = klights[0].strength[1] = klights[0].strength[2] = 10.0f;
+  /* Light 1: occluded background light in distant cluster (vis_mask = 0x80000000u). */
+  klights[1].type = LIGHT_BACKGROUND;
+  klights[1].object_id = 1;
+  klights[1].strength[0] = klights[1].strength[1] = klights[1].strength[2] = 10.0f;
+
+  /* Emissive triangle mesh (object 2, prim 0) in cluster 1 (occluded: vis_mask = 0x000000F0u). */
+  std::vector<packed_float3> tri_verts = {
+      packed_float3(make_float3(-0.5f, -0.5f, 3.0f)),
+      packed_float3(make_float3(0.5f, -0.5f, 3.0f)),
+      packed_float3(make_float3(0.0f, 0.5f, 3.0f)),
   };
-  TEST_EXPECT_TRUE(resolve_forward_vis_mask(1u, 0.0f) == 0x0000000Fu);
-  TEST_EXPECT_TRUE(resolve_forward_vis_mask(2u, 0.0f) == 0xFFFFFFFFu);
-  TEST_EXPECT_TRUE(resolve_forward_vis_mask(1u, 0.5f) == 0xFFFFFFFFu);
+  std::vector<KernelObject> kobjects(3);
+  std::memset(kobjects.data(), 0, sizeof(KernelObject) * kobjects.size());
+  std::vector<packed_uint3> tri_vindex = {packed_uint3(0u, 1u, 2u)};
+  std::vector<uint> object_flag = {0u, 0u, SD_OBJECT_TRANSFORM_APPLIED};
+  std::vector<uint> object_lookup_offset = {0u, 0u, 0u};
+  std::vector<uint> object_prim_offset = {0u, 0u, 0u};
+  std::vector<uint> triangle_to_tree = {3u};
+  std::vector<uint> light_to_tree = {0u, 2u, 1u};
+  std::vector<float2> bg_marginal_cdf = {make_float2(1.0f, 0.0f), make_float2(1.0f, 1.0f)};
+  std::vector<float2> bg_cond_cdf = {make_float2(1.0f, 0.0f), make_float2(1.0f, 1.0f)};
+
+  std::vector<KernelLightTreeEmitter> kemitters(4);
+  std::memset(kemitters.data(), 0, sizeof(KernelLightTreeEmitter) * kemitters.size());
+  /* Emitter 0: lamp 0, leaf 2, bit_trail = 0b00 (left of root, left of inner 1). */
+  kemitters[0].energy = 10.0f;
+  kemitters[0].theta_o = M_PI_F;
+  kemitters[0].theta_e = M_PI_2_F;
+  kemitters[0].light.id = ~0;
+  kemitters[0].object_id = 0;
+  kemitters[0].bit_trail = 0u;
+  /* Emitter 1: top-level mesh emitter for object 2, pointing to subtree node 5. */
+  kemitters[1].energy = 10.0f;
+  kemitters[1].theta_o = M_PI_F;
+  kemitters[1].theta_e = M_PI_2_F;
+  kemitters[1].mesh.object_id = 2;
+  kemitters[1].mesh.node_id = 5;
+  kemitters[1].object_id = OBJECT_NONE;
+  kemitters[1].bit_trail = 2u;
+  /* Emitter 2: background light 1, distant leaf 4, bit_trail = 0b1 (right of root). */
+  kemitters[2].energy = 10.0f;
+  kemitters[2].theta_o = M_PI_F;
+  kemitters[2].theta_e = M_PI_2_F;
+  kemitters[2].light.id = ~1;
+  kemitters[2].object_id = 1;
+  kemitters[2].bit_trail = 1u;
+  /* Emitter 3: triangle prim 0 inside mesh subtree leaf 5. */
+  kemitters[3].energy = 10.0f;
+  kemitters[3].theta_o = M_PI_F;
+  kemitters[3].theta_e = M_PI_2_F;
+  kemitters[3].triangle.id = 0;
+  kemitters[3].triangle.emission_sampling = EMISSION_SAMPLING_FRONT_BACK;
+  kemitters[3].object_id = 2;
+  kemitters[3].bit_trail = 0u;
+
+  std::vector<KernelLightTreeNode> knodes(6);
+  std::memset(knodes.data(), 0, sizeof(KernelLightTreeNode) * knodes.size());
+  /* Leaf 2: visible local lamp (cluster 0, vis_mask 0x0000000Fu). */
+  knodes[2].type = LIGHT_TREE_LEAF;
+  knodes[2].num_emitters = 1;
+  knodes[2].leaf.first_emitter = 0;
+  knodes[2].energy = 10.0f;
+  knodes[2].bbox.min = make_float3(-0.25f, -0.25f, 2.75f);
+  knodes[2].bbox.max = make_float3(0.25f, 0.25f, 3.25f);
+  knodes[2].bcone.axis = make_float3(0.0f, 0.0f, -1.0f);
+  knodes[2].bcone.theta_o = M_PI_F;
+  knodes[2].bcone.theta_e = M_PI_2_F;
+  knodes[2].vis_cluster_code = 8u;
+  knodes[2].vis_mask = 0x0000000Fu;
+  /* Leaf 3: occluded emissive mesh (cluster 1, vis_mask 0x000000F0u). */
+  knodes[3].type = LIGHT_TREE_LEAF;
+  knodes[3].num_emitters = 1;
+  knodes[3].leaf.first_emitter = 1;
+  knodes[3].energy = 10.0f;
+  knodes[3].bbox.min = make_float3(-0.5f, -0.5f, 2.9f);
+  knodes[3].bbox.max = make_float3(0.5f, 0.5f, 3.1f);
+  knodes[3].bcone.axis = make_float3(0.0f, 0.0f, -1.0f);
+  knodes[3].bcone.theta_o = M_PI_F;
+  knodes[3].bcone.theta_e = M_PI_2_F;
+  knodes[3].vis_cluster_code = 9u;
+  knodes[3].vis_mask = 0x000000F0u;
+  /* Leaf 4: occluded distant background (cluster 63, vis_mask 0x80000000u). */
+  knodes[4].type = LIGHT_TREE_DISTANT;
+  knodes[4].num_emitters = 1;
+  knodes[4].leaf.first_emitter = 2;
+  knodes[4].energy = 10.0f;
+  knodes[4].bcone.axis = make_float3(0.0f, 0.0f, -1.0f);
+  knodes[4].bcone.theta_o = M_PI_F;
+  knodes[4].bcone.theta_e = M_PI_2_F;
+  knodes[4].vis_cluster_code = 63u;
+  knodes[4].vis_mask = 0x80000000u;
+  /* Subtree leaf 5: emissive triangle 3 for mesh object 2 (top-level bit_trail = 2u). */
+  knodes[5] = knodes[3];
+  knodes[5].leaf.first_emitter = 3;
+  knodes[5].bit_trail = 2u;
+  /* Inner 1: local subtree (leaf 2 + leaf 3). */
+  knodes[1].type = LIGHT_TREE_INNER;
+  knodes[1].num_emitters = -1;
+  knodes[1].inner.left_child = 2;
+  knodes[1].inner.right_child = 3;
+  knodes[1].energy = 20.0f;
+  knodes[1].bbox.min = min(knodes[2].bbox.min, knodes[3].bbox.min);
+  knodes[1].bbox.max = max(knodes[2].bbox.max, knodes[3].bbox.max);
+  knodes[1].bcone.axis = make_float3(0.0f, 0.0f, -1.0f);
+  knodes[1].bcone.theta_o = M_PI_F;
+  knodes[1].bcone.theta_e = M_PI_2_F;
+  knodes[1].vis_cluster_code = 1u;
+  knodes[1].vis_mask = knodes[2].vis_mask | knodes[3].vis_mask;
+  /* Root 0: inner 1 + distant leaf 4. */
+  knodes[0].type = LIGHT_TREE_INNER;
+  knodes[0].num_emitters = -1;
+  knodes[0].inner.left_child = 1;
+  knodes[0].inner.right_child = 4;
+  knodes[0].energy = 30.0f;
+  knodes[0].bbox = knodes[1].bbox;
+  knodes[0].bcone = knodes[1].bcone;
+  knodes[0].vis_cluster_code = 1u;
+  knodes[0].vis_mask = knodes[1].vis_mask | knodes[4].vis_mask;
+
+  kg_val.lights.data = klights.data();
+  kg_val.lights.width = (int)klights.size();
+  kg_val.light_tree_emitters.data = kemitters.data();
+  kg_val.light_tree_emitters.width = (int)kemitters.size();
+  kg_val.light_tree_nodes.data = knodes.data();
+  kg_val.light_tree_nodes.width = (int)knodes.size();
+  kg_val.light_to_tree.data = light_to_tree.data();
+  kg_val.light_to_tree.width = (int)light_to_tree.size();
+  kg_val.object_lookup_offset.data = object_lookup_offset.data();
+  kg_val.object_lookup_offset.width = (int)object_lookup_offset.size();
+  kg_val.object_prim_offset.data = object_prim_offset.data();
+  kg_val.object_prim_offset.width = (int)object_prim_offset.size();
+  kg_val.triangle_to_tree.data = triangle_to_tree.data();
+  kg_val.triangle_to_tree.width = (int)triangle_to_tree.size();
+  kg_val.tri_verts.data = tri_verts.data();
+  kg_val.tri_verts.width = (int)tri_verts.size();
+  kg_val.tri_vindex.data = tri_vindex.data();
+  kg_val.tri_vindex.width = (int)tri_vindex.size();
+  kg_val.objects.data = kobjects.data();
+  kg_val.objects.width = (int)kobjects.size();
+  kg_val.object_flag.data = object_flag.data();
+  kg_val.object_flag.width = (int)object_flag.size();
+  kg_val.light_background_marginal_cdf.data = bg_marginal_cdf.data();
+  kg_val.light_background_marginal_cdf.width = (int)bg_marginal_cdf.size();
+  kg_val.light_background_conditional_cdf.data = bg_cond_cdf.data();
+  kg_val.light_background_conditional_cdf.width = (int)bg_cond_cdf.size();
+  kg_val.data.integrator.num_lights = 2;
+  kg_val.data.integrator.num_distant_lights = 1;
+  kg_val.data.background.use_mis = 1;
+  kg_val.data.background.object_index = 1;
+  kg_val.data.background.map_res_x = 1;
+  kg_val.data.background.map_res_y = 1;
+
+  const float3 ray_D = normalize(make_float3(0.35f, 0.25f, 0.90f));
+  st.ray.P = P;
+  st.ray.D = ray_D;
+  st.path.mis_origin_n = N;
+  st.path.mis_ray_pdf = 1.0f;
+
+  ShaderData tri_sd{};
+  tri_sd.object = 2;
+  tri_sd.prim = 0;
+  tri_sd.type = PRIMITIVE_TRIANGLE;
+  tri_sd.shader_flag = SD_MIS_FRONT | SD_MIS_BACK;
+  tri_sd.time = 0.0f;
+  tri_sd.P = make_float3(0.0f, 0.0f, 3.0f);
+  tri_sd.wi = normalize(P - tri_sd.P);
+  tri_sd.Ng = make_float3(0.0f, 0.0f, -1.0f);
+  tri_sd.ray_length = len(tri_sd.P - P);
+  const float tri_geom_pdf = triangle_light_pdf(kg, &tri_sd, tri_sd.ray_length);
+  const float bg_geom_pdf = background_light_pdf(kg, P, ray_D);
+  TEST_EXPECT_TRUE(tri_geom_pdf > 0.0f);
+  TEST_EXPECT_TRUE(bg_geom_pdf > 0.0f);
+
+  const float lamp_masked_pdf = light_tree_pdf(
+      kg, P, N, 0.0f, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 0, 0u, OBJECT_NONE, vis_mask, &vis_q);
+  const float lamp_unmasked_pdf = light_tree_pdf(
+      kg, P, N, 0.0f, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 0, 0u, OBJECT_NONE, 0xFFFFFFFFu, nullptr);
+  const float tri_masked_pdf = tri_geom_pdf *
+      light_tree_pdf(kg, P, N, 0.0f, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 2, 3u, OBJECT_NONE, vis_mask, &vis_q);
+  const float tri_unmasked_pdf = tri_geom_pdf *
+      light_tree_pdf(kg, P, N, 0.0f, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 2, 3u, OBJECT_NONE, 0xFFFFFFFFu, nullptr);
+  const float bg_masked_pdf = bg_geom_pdf *
+      light_tree_pdf(kg, P, N, 0.0f, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 0, 2u, OBJECT_NONE, vis_mask, &vis_q);
+  const float bg_unmasked_pdf = bg_geom_pdf *
+      light_tree_pdf(kg, P, N, 0.0f, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 0, 2u, OBJECT_NONE, 0xFFFFFFFFu, nullptr);
+  /* Confirm the visibility mask meaningfully separates masked vs unmasked PDFs. */
+  TEST_EXPECT_TRUE(lamp_masked_pdf > lamp_unmasked_pdf * 2.0f);
+  TEST_EXPECT_TRUE(tri_masked_pdf < tri_unmasked_pdf * 0.25f);
+  TEST_EXPECT_TRUE(bg_masked_pdf < bg_unmasked_pdf * 0.25f);
+
+  /* Stale ray.previous_dt values (0.0, stale 0.5 from prior volume scatter, and NaN from
+   * uninitialized slot) MUST ALL produce exact bounce-0 masked PDF parity at bounce == 1. */
+  const float stale_dts[3] = {0.0f, 0.5f, std::numeric_limits<float>::quiet_NaN()};
+  for (int i = 0; i < 3; ++i) {
+    st.path.bounce = 1;
+    st.ray.previous_dt = stale_dts[i];
+    float nee_lamp = 0.0f;
+    float nee_tri = 0.0f;
+    float nee_bg = 0.0f;
+    (void)light_sample_mis_weight_forward_lamp(
+        kg, &st, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 0, 1.0f, P, &nee_lamp);
+    (void)light_sample_mis_weight_forward_surface(
+        kg, &st, PATH_RAY_VISIBILITY_DIFFUSE, 0u, &tri_sd, &nee_tri);
+    (void)light_sample_mis_weight_forward_background(
+        kg, &st, PATH_RAY_VISIBILITY_DIFFUSE, 0u, &nee_bg);
+    TEST_EXPECT_NEAR(nee_lamp, lamp_masked_pdf, 1.0e-6f);
+    TEST_EXPECT_NEAR(nee_tri, tri_masked_pdf, 1.0e-6f);
+    TEST_EXPECT_NEAR(nee_bg, bg_masked_pdf, 1.0e-6f);
+  }
+
+  /* bounce == 2 must use unmasked PDF (matching bounce >= 1 NEE). */
+  {
+    st.path.bounce = 2;
+    st.ray.previous_dt = 0.0f;
+    float nee_lamp = 0.0f;
+    float nee_tri = 0.0f;
+    float nee_bg = 0.0f;
+    (void)light_sample_mis_weight_forward_lamp(
+        kg, &st, PATH_RAY_VISIBILITY_DIFFUSE, 0u, 0, 1.0f, P, &nee_lamp);
+    (void)light_sample_mis_weight_forward_surface(
+        kg, &st, PATH_RAY_VISIBILITY_DIFFUSE, 0u, &tri_sd, &nee_tri);
+    (void)light_sample_mis_weight_forward_background(
+        kg, &st, PATH_RAY_VISIBILITY_DIFFUSE, 0u, &nee_bg);
+    TEST_EXPECT_NEAR(nee_lamp, lamp_unmasked_pdf, 1.0e-6f);
+    TEST_EXPECT_NEAR(nee_tri, tri_unmasked_pdf, 1.0e-6f);
+    TEST_EXPECT_NEAR(nee_bg, bg_unmasked_pdf, 1.0e-6f);
+  }
+
+  /* Volume-scatter bounce == 1 must drop the surface visibility mask cleanly via
+   * PATH_RAY_VISIBILITY_VOLUME_SCATTER (matching light_tree_pdf<true>). */
+  {
+    st.path.bounce = 1;
+    st.ray.previous_dt = 0.5f;
+    st.path.mis_origin_n = make_float3(0.0f, 0.0f, 0.25f);
+    float nee_vol = 0.0f;
+    (void)light_sample_mis_weight_forward_lamp(
+        kg, &st, PATH_RAY_VISIBILITY_VOLUME_SCATTER, 0u, 0, 1.0f, P, &nee_vol);
+    const float expected_vol = light_tree_pdf(kg,
+                                              P,
+                                              st.path.mis_origin_n,
+                                              0.5f,
+                                              PATH_RAY_VISIBILITY_VOLUME_SCATTER,
+                                              0u,
+                                              0,
+                                              0u,
+                                              OBJECT_NONE,
+                                              0xFFFFFFFFu,
+                                              nullptr);
+    TEST_EXPECT_NEAR(nee_vol, expected_vol, 1.0e-6f);
+  }
 }
 
 static void run_test_light_tree_eval_vis_weight_parity()
@@ -6216,6 +6468,334 @@ static void run_test_cpu_adrrs_split_stack_null_safety_and_move_ownership()
   TEST_EXPECT_TRUE(dst.ao.shadow_path.queued_kernel == 0);
 }
 
+static void run_test_review_correctness_and_spec_reconciliation()
+{
+  /* 1. ADRRS low-throughput (<= 1e-7f) compensated RR unbiasedness (replaces uncompensated 1e-7
+   *    hard kill). Includes K = 1, 2, 4 split-divided throughputs, subnormal positive throughput,
+   *    and exact-zero termination. */
+  {
+    KernelGlobalsCPU base_kg{};
+    base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+    base_kg.data.integrator.use_guiding = 1;
+    base_kg.data.integrator.min_bounce = 0;
+    base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ADRRS |
+                                                    GUIDING_RUNTIME_SURFACE;
+    Profiler prof;
+    ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+    KernelGlobals kg = &kg_val;
+
+    IntegratorStateCPU st{};
+    st.path.bounce = 4;
+    st.path.flag = 0u;
+    st.path.unguided_throughput = 1.0f;
+    st.guiding.adrrs_ref_energy = 1.0f;
+
+    /* Exact zero throughput still terminates cleanly with 0.0f (zero bias). */
+    st.path.throughput = zero_spectrum();
+    TEST_EXPECT_NEAR(path_state_continuation_probability(kg, &st, st.path.flag), 0.0f, 1.0e-12f);
+
+    /* Subnormal positive throughput with worst-case 1e-4f unguided_throughput never underflows
+     * to an uncompensated hard kill. */
+    st.path.throughput = make_spectrum(1.0e-38f);
+    st.path.unguided_throughput = 1.0e-4f;
+    TEST_EXPECT_TRUE(path_state_continuation_probability(kg, &st, st.path.flag) >= 1.0e-6f);
+
+    /* Above 1e-7f with locked ADRRS ref energy still defers to shade_surface (returns 1.0f). */
+    st.path.unguided_throughput = 1.0f;
+    st.path.throughput = make_spectrum(2.0e-7f);
+    TEST_EXPECT_NEAR(path_state_continuation_probability(kg, &st, st.path.flag), 1.0f, 1.0e-6f);
+
+    /* High-spp Monte Carlo bias test for throughput <= 1e-7f at K = 1, 2, 4 with bright
+     * remaining radiance L = 1e8f. */
+    std::mt19937 rng(0xC0FFEE42u);
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+    const float L_rem = 1.0e8f;
+    const int ks[3] = {1, 2, 4};
+    for (int ki = 0; ki < 3; ++ki) {
+      const int K = ks[ki];
+      const float tp = 8.0e-8f / float(K);
+      st.path.throughput = make_spectrum(tp);
+      const float p_cont = path_state_continuation_probability(kg, &st, st.path.flag);
+      TEST_EXPECT_TRUE(p_cont > 1.0e-5f && p_cont < 1.0e-2f);
+      const double expected = double(tp) * double(L_rem);
+      const int N_trials = 600000;
+      double sum = 0.0;
+      double sum_sq = 0.0;
+      for (int i = 0; i < N_trials; ++i) {
+        const double contrib = (uni(rng) < p_cont) ? (double(tp) / double(p_cont)) * double(L_rem) :
+                                                     0.0;
+        sum += contrib;
+        sum_sq += contrib * contrib;
+      }
+      const double mean = sum / double(N_trials);
+      const double var = std::max(0.0, (sum_sq / double(N_trials)) - mean * mean);
+      const double se = std::sqrt(var / double(N_trials));
+      TEST_EXPECT_TRUE(std::fabs(mean - expected) <= 3.5 * se + 1.0e-3);
+    }
+  }
+
+  /* 2. Non-finite / non-positive pdf_ratio safe fallback (1e-4f, never 1e6f and never 0.0f) +
+   *    3. Unified surface/volume weight guard across < FLT_MAX and 0.60/0.30 floors. */
+  {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    TEST_EXPECT_NEAR(guiding_update_unguided_throughput(1.0f, qnan, 1.0f), 1.0e-4f, 1.0e-9f);
+    TEST_EXPECT_NEAR(guiding_update_unguided_throughput(1.0f, 1.0f, qnan), 1.0e-4f, 1.0e-9f);
+    TEST_EXPECT_NEAR(guiding_update_unguided_throughput(1.0f, pinf, 1.0f), 1.0e-4f, 1.0e-9f);
+    TEST_EXPECT_NEAR(guiding_update_unguided_throughput(1.0f, -pinf, 1.0f), 1.0e-4f, 1.0e-9f);
+    TEST_EXPECT_NEAR(guiding_update_unguided_throughput(1.0f, 1.0f, 0.0f), 1.0e-4f, 1.0e-9f);
+    TEST_EXPECT_NEAR(guiding_update_unguided_throughput(1.0f, 1.0f, 1.0e-40f), 1.0e-4f, 1.0e-9f);
+    TEST_EXPECT_NEAR(
+        guiding_update_unguided_throughput(1.0e30f, 1.0e20f, 1.0f), 1.0e-4f, 1.0e-9f);
+    TEST_EXPECT_NEAR(guiding_update_unguided_throughput(0.8f, 0.5f, 1.0f), 0.4f, 1.0e-6f);
+
+    /* Build a trained surface+volume cell to verify both init paths behave identically on the
+     * fail-safe fallback and at sample_clamp_indirect = 1e10f (between old 1e8 and 1e18). */
+    std::vector<GuidingCoarseCell> cread(64);
+    std::vector<GuidingCoarseStats> cwrite(64);
+    std::vector<GuidingReadCell> fread(256);
+    std::vector<GuidingWriteStats> fwrite(256);
+    std::vector<GuidingVisStats> vstats(256);
+    std::vector<GuidingVisRead> vread(256);
+    std::vector<uint32_t> acoarse(64, 0u);
+    std::vector<uint32_t> afine(256, 0u);
+    std::vector<uint32_t> acounts(2, 0u);
+
+    KernelGlobalsCPU base_kg{};
+    base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING;
+    base_kg.data.integrator.use_guiding = 1;
+    base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_SURFACE |
+                                                    GUIDING_RUNTIME_VOLUME;
+    base_kg.data.integrator.guiding_grid_min_cell = make_float4(-4.0f, -4.0f, -4.0f, 0.5f);
+    base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 5.0f, 0.0f);
+    base_kg.data.integrator.guiding_coarse_capacity = (uint32_t)cread.size();
+    base_kg.data.integrator.guiding_fine_capacity = (uint32_t)fread.size();
+    base_kg.data.integrator.sample_clamp_indirect = 1.0e10f;
+    base_kg.guiding_coarse_read.data = cread.data();
+    base_kg.guiding_coarse_read.width = (int)cread.size();
+    base_kg.guiding_coarse_write.data = cwrite.data();
+    base_kg.guiding_coarse_write.width = (int)cwrite.size();
+    base_kg.guiding_cells_read.data = fread.data();
+    base_kg.guiding_cells_read.width = (int)fread.size();
+    base_kg.guiding_cells_write.data = fwrite.data();
+    base_kg.guiding_cells_write.width = (int)fwrite.size();
+    base_kg.guiding_vis_stats.data = vstats.data();
+    base_kg.guiding_vis_stats.width = (int)vstats.size();
+    base_kg.guiding_vis_read.data = vread.data();
+    base_kg.guiding_vis_read.width = (int)vread.size();
+    base_kg.guiding_active_coarse.data = acoarse.data();
+    base_kg.guiding_active_coarse.width = (int)acoarse.size();
+    base_kg.guiding_active_fine.data = afine.data();
+    base_kg.guiding_active_fine.width = (int)afine.size();
+    base_kg.guiding_active_counts.data = acounts.data();
+    base_kg.guiding_active_counts.width = (int)acounts.size();
+
+    Profiler prof;
+    ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+    KernelGlobals kg = &kg_val;
+    const float3 P = make_float3(0.25f, 0.25f, 0.25f);
+    const float3 N = make_float3(0.0f, 0.0f, 1.0f);
+    float3 surf_center = zero_float3();
+    const uint32_t h_surf = guiding_resolve_cell(kg, P, N, false, true, &surf_center);
+    const uint32_t h_vol = guiding_resolve_cell(kg, P, zero_float3(), true, true, nullptr);
+    TEST_EXPECT_TRUE(h_surf != GUIDING_CELL_INVALID && h_vol != GUIDING_CELL_INVALID);
+
+    auto populate_cell = [&](uint32_t h) {
+      GuidingReadCell &c = fread[GUIDING_HANDLE_GET_INDEX(h)];
+      c.flags |= GUIDING_CELL_FLAG_TRAINED;
+      c.guiding_alpha = 0.70f;
+      c.sample_count = 64.0f;
+      c.lobes[0].mu_oct = guiding_oct_encode(N);
+      c.lobes[0].kappa = 16.0f;
+      c.lobes[0].weight = 1.0f;
+      c.lobes[0].inv_mean_dist = 0.0f;
+    };
+    populate_cell(h_surf);
+    populate_cell(h_vol);
+
+    GuidingSurfaceDist sdist{};
+    GuidingVolumeDist vdist{};
+
+    /* Fail-safe value 1e-4f disables BOTH surface and volume guiding, while RR stays positive. */
+    const float fail_ung = guiding_update_unguided_throughput(1.0f, qnan, 1.0f);
+    TEST_EXPECT_TRUE(
+        !guiding_surface_dist_init(kg, h_surf, P, surf_center, N, 2.1885f, 1.0f, 1.0f, fail_ung, &sdist));
+    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg, P, N, 0.0f, 1, fail_ung, &vdist));
+    IntegratorStateCPU st{};
+    st.path.bounce = 4;
+    st.path.throughput = make_spectrum(0.25f);
+    st.path.unguided_throughput = fail_ung;
+    TEST_EXPECT_TRUE(path_state_continuation_probability(kg, &st, 0u) > 0.0f);
+
+    /* Mixed surface -> volume path at sample_clamp_indirect = 1.0e10f (< FLT_MAX => clamped!):
+     * BOTH reject unguided_throughput = 0.60f and BOTH accept 0.75f with alpha <= 1 - 0.60/0.75. */
+    kg_val.data.integrator.sample_clamp_indirect = 1.0e10f;
+    TEST_EXPECT_TRUE(
+        !guiding_surface_dist_init(kg, h_surf, P, surf_center, N, 2.1885f, 1.0f, 1.0f, 0.60f, &sdist));
+    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg, P, N, 0.0f, 1, 0.60f, &vdist));
+    TEST_EXPECT_TRUE(
+        guiding_surface_dist_init(kg, h_surf, P, surf_center, N, 2.1885f, 1.0f, 1.0f, 0.75f, &sdist));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P, N, 0.0f, 1, 0.75f, &vdist));
+    TEST_EXPECT_TRUE(sdist.alpha <= (1.0f - 0.60f / 0.75f) + 1.0e-5f);
+    TEST_EXPECT_TRUE(vdist.alpha <= (1.0f - 0.60f / 0.75f) + 1.0e-5f);
+
+    /* At FLT_MAX (unclamped): BOTH reject 0.30f and BOTH accept 0.50f with alpha <= 1 - 0.30/0.50. */
+    kg_val.data.integrator.sample_clamp_indirect = FLT_MAX;
+    TEST_EXPECT_TRUE(
+        !guiding_surface_dist_init(kg, h_surf, P, surf_center, N, 2.1885f, 1.0f, 1.0f, 0.30f, &sdist));
+    TEST_EXPECT_TRUE(!guiding_volume_dist_init(kg, P, N, 0.0f, 1, 0.30f, &vdist));
+    TEST_EXPECT_TRUE(
+        guiding_surface_dist_init(kg, h_surf, P, surf_center, N, 2.1885f, 1.0f, 1.0f, 0.50f, &sdist));
+    TEST_EXPECT_TRUE(guiding_volume_dist_init(kg, P, N, 0.0f, 1, 0.50f, &vdist));
+    TEST_EXPECT_TRUE(sdist.alpha <= (1.0f - 0.30f / 0.50f) + 1.0e-5f);
+    TEST_EXPECT_TRUE(vdist.alpha <= (1.0f - 0.30f / 0.50f) + 1.0e-5f);
+  }
+
+  /* 4. Multi-wave CPU-interleaved vs. GPU-batch partial-visibility wave-aging parity:
+   *    Cluster 0 starts with 0/15 false occlusion in Wave 1 (q = 0, full 20:1 pruning) while
+   *    Cluster 1 is fully visible (15/15). Over Waves 2..6, Cluster 0 receives 20 rays/wave
+   *    with 25% passing (first 15 attempts see 4 passes on Waves 2..6). Wave aging reopens 5
+   *    slots/wave (15 -> 10) and lifts Cluster 0 identically under CPU-interleaved and
+   *    GPU-batched execution without RESCUE_ZERO_PASS_BIT. */
+  {
+    auto run_vis_sim = [](const bool gpu_batch, std::vector<uint32_t> &out_q0, std::vector<uint32_t> &out_masks) {
+      std::vector<GuidingCoarseCell> cread(64);
+      std::vector<GuidingCoarseStats> cwrite(64);
+      std::vector<GuidingReadCell> fread(64);
+      std::vector<GuidingWriteStats> fwrite(64);
+      std::vector<GuidingVisStats> vstats(64);
+      std::vector<GuidingVisRead> vread(64);
+      std::vector<uint32_t> acoarse(64, 0u);
+      std::vector<uint32_t> afine(64, 0u);
+      std::vector<uint32_t> acounts(2, 0u);
+
+      KernelGlobalsCPU base_kg{};
+      base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
+      base_kg.data.integrator.use_guiding = 1;
+      base_kg.data.integrator.train_guiding = 1;
+      base_kg.data.integrator.use_light_tree = 1;
+      base_kg.data.integrator.guiding_coarse_capacity = 64u;
+      base_kg.data.integrator.guiding_fine_capacity = 64u;
+      base_kg.data.integrator.num_distant_lights = 0;
+      base_kg.guiding_coarse_read.data = cread.data();
+      base_kg.guiding_coarse_read.width = 64;
+      base_kg.guiding_coarse_write.data = cwrite.data();
+      base_kg.guiding_coarse_write.width = 64;
+      base_kg.guiding_cells_read.data = fread.data();
+      base_kg.guiding_cells_read.width = 64;
+      base_kg.guiding_cells_write.data = fwrite.data();
+      base_kg.guiding_cells_write.width = 64;
+      base_kg.guiding_vis_stats.data = vstats.data();
+      base_kg.guiding_vis_stats.width = 64;
+      base_kg.guiding_vis_read.data = vread.data();
+      base_kg.guiding_vis_read.width = 64;
+      base_kg.guiding_active_coarse.data = acoarse.data();
+      base_kg.guiding_active_coarse.width = 64;
+      base_kg.guiding_active_fine.data = afine.data();
+      base_kg.guiding_active_fine.width = 64;
+      base_kg.guiding_active_counts.data = acounts.data();
+      base_kg.guiding_active_counts.width = 2;
+
+      Profiler prof;
+      ThreadKernelGlobalsCPU kg_val(base_kg, nullptr, prof, 0);
+      KernelGlobals kg = &kg_val;
+
+      const uint32_t cidx = 1u;
+      fread[cidx].key_lo = 12345u;
+      fread[cidx].key_hi = 1u;
+      fread[cidx].flags = GUIDING_CELL_FLAG_TRAINED;
+      /* code 32 => bit 0 (cluster 0), code 33 => bit 1 (cluster 1) when num_distant_lights == 0. */
+      const uint32_t code0 = 32u;
+      const uint32_t code1 = 33u;
+
+      for (int wave = 0; wave < 6; ++wave) {
+        std::vector<bool> pass0(20, false);
+        std::vector<bool> pass1(20, true);
+        if (wave >= 1) {
+          /* Deterministic 25% passing pattern across the 20 rays (including within first 5). */
+          for (int r = 0; r < 20; ++r) {
+            pass0[r] = ((r % 4) == 0);
+          }
+        }
+        if (gpu_batch) {
+          std::vector<uint32_t> f0(20, 0u), f1(20, 0u);
+          for (int r = 0; r < 20; ++r) {
+            f0[r] = guiding_record_light_tree_attempt_cell(kg, cidx, code0);
+            f1[r] = guiding_record_light_tree_attempt_cell(kg, cidx, code1);
+          }
+          for (int r = 0; r < 20; ++r) {
+            if (pass0[r] && (f0[r] & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+              guiding_record_light_tree_pass_cell(kg, cidx, code0);
+            }
+            if (pass1[r] && (f1[r] & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+              guiding_record_light_tree_pass_cell(kg, cidx, code1);
+            }
+          }
+        }
+        else {
+          for (int r = 0; r < 20; ++r) {
+            const uint32_t fl0 = guiding_record_light_tree_attempt_cell(kg, cidx, code0);
+            if (pass0[r] && (fl0 & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+              guiding_record_light_tree_pass_cell(kg, cidx, code0);
+            }
+            const uint32_t fl1 = guiding_record_light_tree_attempt_cell(kg, cidx, code1);
+            if (pass1[r] && (fl1 & GUIDING_VIS_ATTEMPT_RECORDED_BIT) != 0u) {
+              guiding_record_light_tree_pass_cell(kg, cidx, code1);
+            }
+          }
+        }
+        integrator_guiding_update_em(kg, cidx, 4 * (wave + 1));
+        out_q0.push_back(vread[cidx].words[0] & 0xFu);
+        out_masks.push_back(fread[cidx].light_tree_vis_mask);
+      }
+    };
+
+    std::vector<uint32_t> q0_cpu, mask_cpu, q0_gpu, mask_gpu;
+    run_vis_sim(false, q0_cpu, mask_cpu);
+    run_vis_sim(true, q0_gpu, mask_gpu);
+    TEST_EXPECT_TRUE(q0_cpu.size() == 6 && q0_gpu.size() == 6);
+    /* Wave 1: 0/15 false occlusion sets q = 0 (20:1 pruning) and clears bit 0. */
+    TEST_EXPECT_TRUE(q0_cpu[0] == 0u);
+    TEST_EXPECT_TRUE((mask_cpu[0] & 1u) == 0u);
+    /* Waves 2..6: wave aging lifts cluster 0 out of q = 0 into fractional weighting (0 < q < 15,
+     * keeping bit 0 cleared so GuidingVisRead fractional nibbles are fetched) and converges
+     * toward sqrt(0.25) = 0.50 (q >= 6). */
+    TEST_EXPECT_TRUE(q0_cpu[1] > 0u);
+    TEST_EXPECT_TRUE((mask_cpu[1] & 1u) == 0u);
+    TEST_EXPECT_TRUE(q0_cpu[5] >= 6u && q0_cpu[5] < 15u);
+    /* Exact wave-by-wave CPU-interleaved vs. GPU-batch parity! */
+    for (size_t w = 0; w < 6; ++w) {
+      TEST_EXPECT_TRUE(q0_cpu[w] == q0_gpu[w]);
+      TEST_EXPECT_TRUE(mask_cpu[w] == mask_gpu[w]);
+    }
+  }
+
+  /* 5. Smooth-ramp Dwivedi guided_fraction weak-bias, continuity & front/back symmetry check. */
+  {
+    const float stock_g04 = 1.0f - fmaxf(0.5f, powf(0.40f, 0.125f));
+    /* Zero perturbation when |dwivedi_back_bias| <= 0.15 (unguided or near-uniform lighting). */
+    TEST_EXPECT_NEAR(subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 0.0f), stock_g04, 1.0e-6f);
+    TEST_EXPECT_NEAR(subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 0.10f), stock_g04, 1.0e-6f);
+    TEST_EXPECT_NEAR(subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, -0.15f), stock_g04, 1.0e-6f);
+
+    /* Smooth monotonic ramp across weak/moderate asymmetry (0.3, 0.49, 0.51, 1.0) with no cliff. */
+    const float f_03 = subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 0.30f);
+    const float f_49 = subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 0.49f);
+    const float f_51 = subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 0.51f);
+    const float f_10 = subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 1.00f);
+    TEST_EXPECT_TRUE(f_03 > stock_g04 && f_03 < f_49);
+    TEST_EXPECT_TRUE(f_49 < f_51 && f_51 < f_10);
+    TEST_EXPECT_TRUE(fabsf(f_51 - f_49) < 0.03f);
+    TEST_EXPECT_NEAR(f_10, 0.50f, 1.0e-5f);
+
+    /* Front-lit / back-lit symmetry on |dwivedi_back_bias|. */
+    TEST_EXPECT_NEAR(subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, -2.2f),
+                     subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, 2.2f),
+                     1.0e-6f);
+    TEST_EXPECT_NEAR(subsurface_dwivedi_guided_fraction(stock_g04, 0.40f, -2.2f), 0.65f, 1.0e-5f);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -6366,6 +6946,11 @@ TEST(IntegratorGuiding, CpuAdrrsSplitStackNullSafetyAndMoveOwnership)
 {
   run_test_cpu_adrrs_split_stack_null_safety_and_move_ownership();
 }
+
+TEST(IntegratorGuidingStandalone, ReviewCorrectnessAndSpecReconciliation)
+{
+  run_test_review_correctness_and_spec_reconciliation();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -6403,6 +6988,7 @@ int main()
   ccl::run_test_post_training_surface_bounce_prev_cell_gating();
   ccl::run_test_cpu_integrator_state_compact_without_inline_split_stack();
   ccl::run_test_cpu_adrrs_split_stack_null_safety_and_move_ownership();
+  ccl::run_test_review_correctness_and_spec_reconciliation();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

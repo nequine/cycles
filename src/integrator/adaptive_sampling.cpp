@@ -16,7 +16,7 @@ int AdaptiveSampling::step_for_sample(const int sample) const
     return 1;
   }
   int step = adaptive_step;
-  const int max_step = max(adaptive_step, 256);
+  const int max_step = max(adaptive_step, 64);
   while (step < max_step && sample >= step * 16) {
     step <<= 1;
   }

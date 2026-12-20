@@ -496,8 +496,11 @@ ccl_device_noinline ADRRSDecision adrrs_evaluate_surface_continuation_impl(
     return out;
   }
 
-  const float unguided_scale = INTEGRATOR_STATE(state, path, unguided_throughput);
-  const float p_tp = min(sqrtf(reduce_max(fabs(throughput * unguided_scale))), 1.0f);
+  const float unguided_scale = fmaxf(INTEGRATOR_STATE(state, path, unguided_throughput), 1.0e-4f);
+  const float max_tp = reduce_max(fabs(throughput));
+  const float p_tp = (max_tp > 0.0f) ?
+                         fmaxf(min(sqrtf(max_tp) * sqrtf(unguided_scale), 1.0f), 1.0e-6f) :
+                         0.0f;
   const float cell_conf = adrrs_cell_confidence(cell_trained, cell_samples);
   const bool do_rr_bounce = (bounce > kernel_data.integrator.min_bounce);
 
