@@ -85,6 +85,23 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return _lightsDirty.load(std::memory_order_acquire);
   }
 
+  void MarkSceneOrderDirty()
+  {
+    _sceneOrderDirty.store(true, std::memory_order_release);
+  }
+
+  bool IsSceneOrderDirty() const
+  {
+    return _sceneOrderDirty.load(std::memory_order_acquire);
+  }
+
+  bool HasPendingDeletedNodes() const
+  {
+    return _hasDeletedNodes.load(std::memory_order_acquire);
+  }
+
+  void CanonicalizeSceneOrder();
+
   void IncrementTileWriteSerial()
   {
     _tileWriteSerial.fetch_add(1, std::memory_order_release);
@@ -171,6 +188,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
       _materialGeometries;
   std::unordered_map<CCL_NS::Geometry *, PXR_NS::SdfPath> _geometryMaterial;
   std::atomic<bool> _lightsDirty{true};
+  std::atomic<bool> _sceneOrderDirty{false};
+  std::atomic<bool> _hasDeletedNodes{false};
   std::atomic<int> _tileWriteSerial{0};
   CCL_NS::Shader *_combinedBackgroundShader = nullptr;
 

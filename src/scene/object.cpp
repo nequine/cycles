@@ -34,6 +34,8 @@
 
 #include "kernel/geom/attribute.h"
 
+#include <cstring>
+
 CCL_NAMESPACE_BEGIN
 
 /* Global state of object transform update. */
@@ -1028,6 +1030,22 @@ void ObjectManager::device_update(Device *device,
       }
     });
 
+    int bg_env_index = OBJECT_NONE;
+    int bg_fallback_index = OBJECT_NONE;
+    const Object *bg_env_object = nullptr;
+    const Object *bg_fallback_object = nullptr;
+    auto is_better_bg_name = [](const Object *candidate, const Object *current) -> bool {
+      if (!current) {
+        return true;
+      }
+      if (candidate->name == current->name) {
+        return false;
+      }
+      const char *ca = candidate->name.c_str();
+      const char *cb = current->name.c_str();
+      return std::strcmp(ca ? ca : "", cb ? cb : "") < 0;
+    };
+
     int index = 0;
     for (Object *object : scene->objects) {
       object->index = index++;
@@ -1042,15 +1060,29 @@ void ObjectManager::device_update(Device *device,
         dscene->volume_step_size.tag_modified();
       }
 
-      /* Update world object index. */
+      /* Update world object index. Prefer enabled env domes (light_set_membership != 0) over
+       * camera-only domes (light_set_membership == 0), matching HdCyclesSession and LightManager. */
       if (!object->get_geometry()->is_light()) {
         continue;
       }
 
       const Light *light = static_cast<const Light *>(object->get_geometry());
-      if (light->is_background_light()) {
-        dscene->data.background.object_index = object->index;
+      if (light->is_background_light() && light->get_is_enabled()) {
+        if (object->get_light_set_membership() != 0) {
+          if (is_better_bg_name(object, bg_env_object)) {
+            bg_env_object = object;
+            bg_env_index = object->index;
+          }
+        }
+        else if (is_better_bg_name(object, bg_fallback_object)) {
+          bg_fallback_object = object;
+          bg_fallback_index = object->index;
+        }
       }
+    }
+    const int bg_index = (bg_env_index != OBJECT_NONE) ? bg_env_index : bg_fallback_index;
+    if (bg_index != OBJECT_NONE) {
+      dscene->data.background.object_index = bg_index;
     }
   }
 

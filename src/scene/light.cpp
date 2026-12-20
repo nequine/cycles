@@ -24,6 +24,8 @@
 #include "util/path.h"
 #include "util/progress.h"
 
+#include <cstring>
+
 CCL_NAMESPACE_BEGIN
 
 static void shade_background_pixels(Device *device,
@@ -1216,11 +1218,28 @@ void LightManager::device_update_background(Device *device,
 {
   KernelIntegrator *kintegrator = &dscene->data.integrator;
   KernelBackground *kbackground = &dscene->data.background;
-  BackgroundLight *background_light = nullptr;
+  BackgroundLight *env_background_light = nullptr;
+  const Object *env_background_object = nullptr;
+  BackgroundLight *fallback_background_light = nullptr;
+  const Object *fallback_background_object = nullptr;
+  bool env_background_mis = false;
+  bool fallback_background_mis = false;
 
-  bool background_mis = false;
+  auto is_better_bg_name = [](const Object *candidate, const Object *current) -> bool {
+    if (!current) {
+      return true;
+    }
+    if (candidate->name == current->name) {
+      return false;
+    }
+    const char *ca = candidate->name.c_str();
+    const char *cb = current->name.c_str();
+    return std::strcmp(ca ? ca : "", cb ? cb : "") < 0;
+  };
 
-  /* find background light */
+  /* find background light (prefer enabled env domes with non-zero light_set_membership over
+   * camera-only domes with light_set_membership == 0, matching HdCyclesSession and
+   * ObjectManager). */
   for (Object *object : scene->objects) {
     if (!object->get_geometry()->is_light()) {
       continue;
@@ -1228,10 +1247,26 @@ void LightManager::device_update_background(Device *device,
 
     Light *light = static_cast<Light *>(object->get_geometry());
     if (light->is_background_light() && light->is_enabled) {
-      background_light = static_cast<BackgroundLight *>(light);
-      background_mis |= light->use_mis;
+      if (object->get_light_set_membership() != 0) {
+        if (is_better_bg_name(object, env_background_object)) {
+          env_background_object = object;
+          env_background_light = static_cast<BackgroundLight *>(light);
+        }
+        env_background_mis |= light->use_mis;
+      }
+      else {
+        if (is_better_bg_name(object, fallback_background_object)) {
+          fallback_background_object = object;
+          fallback_background_light = static_cast<BackgroundLight *>(light);
+        }
+        fallback_background_mis |= light->use_mis;
+      }
     }
   }
+
+  BackgroundLight *background_light = env_background_light ? env_background_light :
+                                                             fallback_background_light;
+  const bool background_mis = env_background_light ? env_background_mis : fallback_background_mis;
 
   kbackground->portal_weight = kintegrator->num_portals > 0 ? 1.0f : 0.0f;
   kbackground->map_weight = background_mis ? 1.0f : 0.0f;

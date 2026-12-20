@@ -935,9 +935,11 @@ void HdCyclesLight::Initialize(HdRenderParam *renderParam)
   _object->set_visibility(PATH_RAY_VISIBILITY_ALL & ~PATH_RAY_VISIBILITY_CAMERA);
 
   Shader *const shader = lock.scene->create_node<Shader>();
+  shader->name = ustring(GetId().GetString());
   array<Node *> used_shaders;
   used_shaders.push_back_slow(shader);
   _light->set_used_shaders(used_shaders);
+  static_cast<HdCyclesSession *>(renderParam)->MarkSceneOrderDirty();
 
   /* Create default shader graph */
   PopulateShaderGraph(HdContainerDataSourceHandle(), renderParam);

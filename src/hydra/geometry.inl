@@ -439,6 +439,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         _instances[i] = lock.scene->create_node<Object>();
         InitializeInstance(static_cast<int>(i), geomRandomId);
       }
+      if (newSize > oldSize) {
+        static_cast<HdCyclesSession *>(renderParam)->MarkSceneOrderDirty();
+      }
     }
     instances_dirty = true;
   }
@@ -639,7 +642,8 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeLocked(HdRenderParam *renderP
     return;
   }
 
-  Scene *const scene = static_cast<const HdCyclesSession *>(renderParam)->session->scene.get();
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
+  Scene *const scene = session->session->scene.get();
 
   // Create geometry
   _geom = scene->create_node<CyclesBase>();
@@ -648,12 +652,14 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeLocked(HdRenderParam *renderP
   // Create default instance
   _instances.push_back(scene->create_node<Object>());
   InitializeInstance(0, randomId);
+  session->MarkSceneOrderDirty();
 }
 
 template<typename Base, typename CyclesBase>
 void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index, uint randomId)
 {
   Object *instance = _instances[index];
+  instance->name = _geom->name;
   instance->set_geometry(_geom);
 
   // Value is set in Sync()

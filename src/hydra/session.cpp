@@ -15,6 +15,9 @@
 #include "scene/shader_nodes.h"
 #include "session/session.h"
 
+#include <algorithm>
+#include <cstring>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 namespace {
@@ -35,6 +38,59 @@ SceneParams make_hydra_scene_params(const SessionParams &params)
   scene_params.background = params.background;
   scene_params.bvh_type = params.background ? BVH_TYPE_STATIC : BVH_TYPE_DYNAMIC;
   return scene_params;
+}
+
+/* Lexicographical ustring comparison: independent of OIIO interned pointer addresses / ASLR. */
+int compare_ustring_lex(const ustring &a, const ustring &b)
+{
+  if (a == b) {
+    return 0;
+  }
+  const char *ca = a.c_str();
+  const char *cb = b.c_str();
+  return std::strcmp(ca ? ca : "", cb ? cb : "");
+}
+
+void canonicalize_shaders(Scene *scene)
+{
+  auto shader_rank = [scene](const Shader *s) -> int {
+    if (s == scene->default_surface) {
+      return 0;
+    }
+    if (s == scene->default_volume) {
+      return 1;
+    }
+    if (s == scene->default_light) {
+      return 2;
+    }
+    if (s == scene->default_background) {
+      return 3;
+    }
+    if (s == scene->default_empty) {
+      return 4;
+    }
+    if (s == scene->default_gsplat) {
+      return 5;
+    }
+    return 6;
+  };
+
+  auto shader_less = [&](const Shader *a, const Shader *b) -> bool {
+    const int ra = shader_rank(a);
+    const int rb = shader_rank(b);
+    if (ra != rb) {
+      return ra < rb;
+    }
+    if (ra < 6) {
+      return false;
+    }
+    return compare_ustring_lex(a->name, b->name) < 0;
+  };
+
+  if (!std::is_sorted(scene->shaders.begin(), scene->shaders.end(), shader_less)) {
+    scene->shaders.stable_sort(shader_less);
+    scene->shader_manager->tag_update(scene, ShaderManager::UPDATE_ALL);
+  }
 }
 
 }  // namespace
@@ -115,35 +171,47 @@ HdCyclesSession::~HdCyclesSession()
 void HdCyclesSession::DeleteNode(Object *node)
 {
   _deletedObjects.insert(node);
+  _hasDeletedNodes.store(true, std::memory_order_release);
 }
 
 void HdCyclesSession::DeleteNode(Geometry *node)
 {
   _deletedGeometry.insert(node);
+  _hasDeletedNodes.store(true, std::memory_order_release);
 }
 
 void HdCyclesSession::DeleteNode(Shader *node)
 {
   _deletedShaders.insert(node);
+  _hasDeletedNodes.store(true, std::memory_order_release);
 }
 
 void HdCyclesSession::FlushDeletedNodes()
 {
   Scene *const scene = session->scene.get();
+  bool deleted_any = false;
 
   /* Batch deletion to avoid quadratic cost, in dependency order: objects reference
    * geometry, geometry references shaders. */
   if (!_deletedObjects.empty()) {
     scene->delete_nodes(_deletedObjects);
     _deletedObjects.clear();
+    deleted_any = true;
   }
   if (!_deletedGeometry.empty()) {
     scene->delete_nodes(_deletedGeometry);
     _deletedGeometry.clear();
+    deleted_any = true;
   }
   if (!_deletedShaders.empty()) {
     scene->delete_nodes(_deletedShaders);
     _deletedShaders.clear();
+    deleted_any = true;
+  }
+  _hasDeletedNodes.store(false, std::memory_order_release);
+  if (deleted_any) {
+    /* Scene::delete_nodes uses swap-with-last erase, which can disturb canonical order. */
+    _sceneOrderDirty.store(true, std::memory_order_release);
   }
 }
 
@@ -176,6 +244,9 @@ void HdCyclesSession::FlushRemovedNodes()
   if (!geometry.empty()) {
     scene->delete_nodes(geometry);
   }
+  if (!objects.empty() || !geometry.empty()) {
+    _sceneOrderDirty.store(true, std::memory_order_release);
+  }
 }
 
 bool HdCyclesSession::HasPendingRemovedNodes() const
@@ -196,6 +267,9 @@ Shader *HdCyclesSession::AcquireSharedShader(const std::string &digest)
 
 void HdCyclesSession::RegisterSharedShader(const std::string &digest, Shader *shader)
 {
+  if (shader) {
+    shader->name = ustring("shared:" + digest);
+  }
   auto &entry = _sharedShaders[digest];
   entry.shader = shader;
   entry.refCount++;
@@ -308,12 +382,49 @@ void HdCyclesSession::RebindMaterialGeometries(const SdfPath &materialId,
   }
 }
 
+void HdCyclesSession::CanonicalizeSceneOrder()
+{
+  _sceneOrderDirty.store(false, std::memory_order_release);
+  Scene *const scene = session->scene.get();
+
+  canonicalize_shaders(scene);
+
+  auto geom_less = [](const Geometry *a, const Geometry *b) -> bool {
+    return compare_ustring_lex(a->name, b->name) < 0;
+  };
+  if (!std::is_sorted(scene->geometry.begin(), scene->geometry.end(), geom_less)) {
+    scene->geometry.stable_sort(geom_less);
+    scene->geometry_manager->tag_update(scene, GeometryManager::UPDATE_ALL);
+  }
+
+  auto object_less = [](const Object *a, const Object *b) -> bool {
+    const int name_cmp = compare_ustring_lex(a->name, b->name);
+    if (name_cmp != 0) {
+      return name_cmp < 0;
+    }
+    const Geometry *ga = a->get_geometry();
+    const Geometry *gb = b->get_geometry();
+    const int geom_cmp = compare_ustring_lex(ga ? ga->name : ustring(), gb ? gb->name : ustring());
+    if (geom_cmp != 0) {
+      return geom_cmp < 0;
+    }
+    return a->get_random_id() < b->get_random_id();
+  };
+  if (!std::is_sorted(scene->objects.begin(), scene->objects.end(), object_less)) {
+    scene->objects.stable_sort(object_less);
+    scene->object_manager->tag_update(scene, ObjectManager::UPDATE_ALL);
+    scene->geometry_manager->tag_update(scene, GeometryManager::OBJECT_MANAGER);
+    scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
+  }
+}
+
 void HdCyclesSession::UpdateScene()
 {
   _lightsDirty.store(false, std::memory_order_release);
   Scene *const scene = session->scene.get();
 
   FlushDeletedNodes();
+  CanonicalizeSceneOrder();
 
   // Update background depending on presence of a background light
   if (scene->light_manager->need_update()) {
@@ -322,14 +433,14 @@ void HdCyclesSession::UpdateScene()
      * the production dual-dome pattern (e.g. Moana's sky_dome_env_llc +
      * sky_dome_cam_llc where the camera dome excludes the scene via
      * collection:lightLink:excludes and therefore has light_set_membership==0).
-     * When both an env dome and a camera-only dome are enabled, mix them
-     * via LightPath::Is Camera Ray so env lights the scene while cam fills
-     * the visible sky. */
+     * Because CanonicalizeSceneOrder() has already sorted scene->objects into
+     * canonical SdfPath order, the first enabled env dome and camera dome are
+     * deterministic across parallel Hydra sync arrival orders. */
     Light *env_dome = nullptr;
     Light *cam_dome = nullptr;
     bool have_lights = false;
     for (Object *object : scene->objects) {
-      if (!object->get_geometry()->is_light()) {
+      if (!object->get_geometry() || !object->get_geometry()->is_light()) {
         continue;
       }
 
@@ -405,6 +516,7 @@ void HdCyclesSession::UpdateScene()
         if (!_combinedBackgroundShader) {
           _combinedBackgroundShader = scene->create_node<Shader>();
           _combinedBackgroundShader->name = "hdcycles_combined_background";
+          canonicalize_shaders(scene);
         }
         LightPathNode *lp = combined->create_node<LightPathNode>();
         MixClosureNode *mix = combined->create_node<MixClosureNode>();

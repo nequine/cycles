@@ -1515,10 +1515,12 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       if (wasShared) {
         if (session->ReleaseSharedShader(oldDigest, oldShader) && !session->keep_nodes) {
           lock.scene->delete_node(oldShader);
+          session->MarkSceneOrderDirty();
         }
       }
       else if (!session->keep_nodes) {
         lock.scene->delete_node(oldShader);
+        session->MarkSceneOrderDirty();
       }
     };
 
@@ -1543,6 +1545,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
           else {
             session->ReleaseSharedShader(_shaderDigest, _shader);
             session->RegisterSharedShader(digest, _shader);
+            session->MarkSceneOrderDirty();
             _shaderDigest = digest;
             _shader->tag_update(lock.scene);
           }
@@ -1619,6 +1622,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
           _shader->set_graph(std::move(graph));
           _shader->tag_update(lock.scene);
           session->RegisterSharedShader(digest, _shader);
+          session->MarkSceneOrderDirty();
           _shaderDigest = digest;
           _shaderShared = true;
         }
@@ -1627,9 +1631,11 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
           std::string oldDigest = std::move(_shaderDigest);
           const bool wasShared = _shaderShared;
           Shader *newShader = lock.scene->create_node<Shader>();
+          newShader->name = ustring("shared:" + digest);
           newShader->set_graph(std::move(graph));
           newShader->tag_update(lock.scene);
           session->RegisterSharedShader(digest, newShader);
+          session->MarkSceneOrderDirty();
           _shader = newShader;
           _shaderDigest = digest;
           _shaderShared = true;
@@ -1642,6 +1648,8 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
       else {
         if (!_shader) {
           _shader = lock.scene->create_node<Shader>();
+          _shader->name = ustring(id.GetString());
+          session->MarkSceneOrderDirty();
         }
         _shader->set_graph(std::move(graph));
         _shader->tag_update(lock.scene);

@@ -465,7 +465,11 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
 {
   TF_UNUSED(tracker);
 
-  if (!_renderParam->HasPendingRemovedNodes() && !_renderParam->AreLightsDirty()) {
+  if (!_renderParam->HasPendingRemovedNodes() &&
+      !_renderParam->HasPendingDeletedNodes() &&
+      !_renderParam->IsSceneOrderDirty() &&
+      !_renderParam->AreLightsDirty())
+  {
     return;
   }
 
