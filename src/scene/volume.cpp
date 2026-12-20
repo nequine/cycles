@@ -1577,7 +1577,12 @@ void VolumeManager::device_update(Device *device,
     update_root_indices_ = false;
   }
   else if (update_root_indices_) {
-    update_root_indices(dscene, scene);
+    /* Object index reassignment (e.g. `erase_by_swap` when deleting a non-volume object) can
+     * change `ordered_octrees()` order, so re-flatten the already-built octrees (which also
+     * updates `volume_tree_root_ids`) to keep `volume_tree_roots` and `volume_tree_root_ids`
+     * consistent without rebuilding octrees. */
+    update_num_octree_nodes();
+    flatten_octree(dscene, scene);
     update_root_indices_ = false;
   }
 

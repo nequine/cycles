@@ -431,6 +431,129 @@ TEST(VolumeManagerDeterminism, OrderedOctreesAndFlatteningIdenticalUnderReversed
   }
 }
 
+TEST(VolumeManagerDeterminism, NonVolumeDeletionPreservesRootIndexToRootMapping)
+{
+  Stats stats;
+  Profiler profiler;
+  unique_ptr<Device> device = make_cpu_device(stats, profiler, /*threads=*/2);
+  EXPECT_TRUE(device != nullptr);
+  if (!device) {
+    return;
+  }
+
+  SceneParams scene_params;
+  scene_params.background = true;
+  scene_params.bvh_type = BVH_TYPE_DYNAMIC;
+  Scene scene(scene_params, device.get());
+  scene.integrator->set_volume_ray_marching(false);
+
+  auto make_vol_shader = [&](const char *name, const float3 color, const float density) {
+    Shader *sh = scene.create_node<Shader>();
+    sh->name = ustring(name);
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    ScatterVolumeNode *vol = graph->create_node<ScatterVolumeNode>();
+    vol->set_color(color);
+    vol->set_density(density);
+    graph->connect(vol->output("Volume"), graph->output()->input("Volume"));
+    sh->set_graph(std::move(graph));
+    sh->tag_update(&scene);
+    return sh;
+  };
+
+  Shader *sh_a = make_vol_shader("vol_shader_a", make_float3(0.3f, 0.5f, 0.7f), 1.5f);
+  Shader *sh_b = make_vol_shader("vol_shader_b", make_float3(0.8f, 0.2f, 0.4f), 3.0f);
+
+  array<Node *> surface_shaders(1);
+  surface_shaders[0] = scene.default_surface;
+  array<Node *> shaders_a(1);
+  shaders_a[0] = sh_a;
+  array<Node *> shaders_b(1);
+  shaders_b[0] = sh_b;
+
+  /* Distinct non-volume mesh + two volume meshes with distinct bounds so both shader ID and
+   * octree root scale/translation uniquely identify each object's octree. */
+  const float3 a_min = make_float3(-1.0f, -1.0f, -1.0f);
+  const float3 a_max = make_float3(1.0f, 1.0f, 1.0f);
+  const float3 b_min = make_float3(0.0f, 0.0f, 0.0f);
+  const float3 b_max = make_float3(4.0f, 4.0f, 4.0f);
+
+  Mesh *non_vol_mesh = make_box_mesh(
+      &scene, "non_vol_box", make_float3(-0.5f, -0.5f, -0.5f), make_float3(0.5f, 0.5f, 0.5f),
+      surface_shaders);
+  Mesh *vol_mesh_a = make_box_mesh(&scene, "vol_box_a", a_min, a_max, shaders_a);
+  Mesh *vol_mesh_b = make_box_mesh(&scene, "vol_box_b", b_min, b_max, shaders_b);
+
+  /* Frame 1 object layout: [non_vol (0), vol_A (1), vol_B (2)]. */
+  Object *non_vol_obj = scene.create_node<Object>();
+  non_vol_obj->name = ustring("non_vol_obj");
+  non_vol_obj->set_geometry(non_vol_mesh);
+  non_vol_obj->set_tfm(transform_translate(make_float3(-5.0f, 0.0f, 0.0f)));
+
+  Object *vol_obj_a = scene.create_node<Object>();
+  vol_obj_a->name = ustring("vol_obj_a");
+  vol_obj_a->set_geometry(vol_mesh_a);
+  vol_obj_a->set_tfm(transform_identity());
+
+  Object *vol_obj_b = scene.create_node<Object>();
+  vol_obj_b->name = ustring("vol_obj_b");
+  vol_obj_b->set_geometry(vol_mesh_b);
+  vol_obj_b->set_tfm(transform_translate(make_float3(10.0f, 0.0f, 0.0f)));
+
+  auto check_object_octree_root = [&](const Object *ob,
+                                      const Shader *expected_shader,
+                                      const float3 expected_min,
+                                      const float3 expected_max) {
+    const int obj_idx = ob->get_device_index();
+    EXPECT_GE(obj_idx, 0);
+    EXPECT_TRUE(size_t(obj_idx) < scene.dscene.volume_tree_root_ids.size());
+    if (obj_idx < 0 || size_t(obj_idx) >= scene.dscene.volume_tree_root_ids.size()) {
+      return;
+    }
+    const int root_idx = scene.dscene.volume_tree_root_ids[obj_idx];
+    EXPECT_GE(root_idx, 0);
+    EXPECT_TRUE(size_t(root_idx) < scene.dscene.volume_tree_roots.size());
+    if (root_idx < 0 || size_t(root_idx) >= scene.dscene.volume_tree_roots.size()) {
+      return;
+    }
+    const KernelOctreeRoot &kroot = scene.dscene.volume_tree_roots[root_idx];
+    const float3 expected_scale = 1.0f / (expected_max - expected_min);
+    const float3 expected_translation = -expected_min * expected_scale + 1.0f;
+    EXPECT_EQ(kroot.shader, expected_shader->id);
+    EXPECT_NEAR(kroot.scale.x, expected_scale.x, 1e-5f);
+    EXPECT_NEAR(kroot.scale.y, expected_scale.y, 1e-5f);
+    EXPECT_NEAR(kroot.scale.z, expected_scale.z, 1e-5f);
+    EXPECT_NEAR(kroot.translation.x, expected_translation.x, 1e-5f);
+    EXPECT_NEAR(kroot.translation.y, expected_translation.y, 1e-5f);
+    EXPECT_NEAR(kroot.translation.z, expected_translation.z, 1e-5f);
+  };
+
+  Progress progress;
+  scene.device_update(device.get(), progress);
+
+  EXPECT_EQ(non_vol_obj->get_device_index(), 0);
+  EXPECT_EQ(vol_obj_a->get_device_index(), 1);
+  EXPECT_EQ(vol_obj_b->get_device_index(), 2);
+  check_object_octree_root(vol_obj_a, sh_a, a_min, a_max);
+  check_object_octree_root(vol_obj_b, sh_b, b_min, b_max);
+
+  /* Frame 2: delete non-volume object via Scene::delete_node.
+   * `erase_by_swap` moves `vol_obj_b` into slot 0 -> objects = [vol_B (0), vol_A (1)].
+   * VolumeManager does NOT trigger `need_rebuild_` because the deleted object has no volume;
+   * ObjectManager triggers `tag_update_indices()` (`update_root_indices_ = true`). */
+  scene.delete_node(non_vol_obj);
+  scene.device_update(device.get(), progress);
+
+  EXPECT_EQ(scene.objects.size(), size_t(2));
+  EXPECT_EQ(vol_obj_b->get_device_index(), 0);
+  EXPECT_EQ(vol_obj_a->get_device_index(), 1);
+  EXPECT_EQ(scene.dscene.volume_tree_root_ids.size(), size_t(2));
+  EXPECT_EQ(scene.dscene.volume_tree_roots.size(), size_t(2));
+
+  /* Both surviving volume objects must resolve to their own octree root (shader + bounds). */
+  check_object_octree_root(vol_obj_a, sh_a, a_min, a_max);
+  check_object_octree_root(vol_obj_b, sh_b, b_min, b_max);
+}
+
 TEST(ParallelDeviceUpdate, ObjectManagerTransformsAndInteractiveMotionAreDeterministic)
 {
   Stats stats;
