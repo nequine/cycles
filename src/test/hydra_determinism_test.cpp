@@ -154,6 +154,20 @@ Shader *make_diffuse_shader(Scene *scene, const char *name, const float3 color)
   return shader;
 }
 
+Shader *make_emission_shader(Scene *scene, const char *name, const float3 color)
+{
+  Shader *shader = scene->create_node<Shader>();
+  shader->name = ustring(name);
+  unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+  EmissionNode *em = graph->create_node<EmissionNode>();
+  em->set_color(color);
+  em->set_strength(1.0f);
+  graph->connect(em->output("Emission"), graph->output()->input("Surface"));
+  shader->set_graph(std::move(graph));
+  shader->tag_update(scene);
+  return shader;
+}
+
 Mesh *make_triangle_mesh(Scene *scene, const char *name, Shader *shader)
 {
   Mesh *mesh = scene->create_node<Mesh>();
@@ -340,10 +354,12 @@ TEST(HydraDeterminism, CanonicalOrderingUnderShuffledInsertionAndIdempotentSecon
 
   {
     const HdCycles::SceneLock lock_a(&session_a);
+    session_a.MarkSceneOrderDirty();
     session_a.UpdateScene();
   }
   {
     const HdCycles::SceneLock lock_b(&session_b);
+    session_b.MarkSceneOrderDirty();
     session_b.UpdateScene();
   }
 
@@ -467,6 +483,7 @@ TEST(HydraDeterminism, DualDomeWithLightLinkingBothOrders)
     Progress progress;
     {
       const HdCycles::SceneLock lock(&hd_session);
+      hd_session.MarkSceneOrderDirty();
       hd_session.UpdateScene();
       /* Run full scene->device_update so SVM shader tables and CPU kernels are initialized,
        * then run object_manager->device_update and light_manager->device_update_background
@@ -583,6 +600,7 @@ TEST(HydraDeterminism, DualDomeWithoutLightLinkingDeterministicByName)
     Progress progress;
     {
       const HdCycles::SceneLock lock(&hd_session);
+      hd_session.MarkSceneOrderDirty();
       hd_session.UpdateScene();
       scene->device_update(hd_session.session->device.get(), progress);
       dome_a.light->set_is_enabled(true);
@@ -635,6 +653,7 @@ TEST(HydraDeterminism, DisabledDomeNeverOverwritesBackgroundObjectIndex)
   Progress progress;
   {
     const HdCycles::SceneLock lock(&hd_session);
+    hd_session.MarkSceneOrderDirty();
     hd_session.UpdateScene();
     scene->object_manager->device_update(
         hd_session.session->device.get(), &scene->dscene, scene, progress);
@@ -716,6 +735,148 @@ TEST(HydraDeterminism, CommitResourcesFlushesDeletedObjectsWithoutDirtyLights)
   EXPECT_EQ(scene->objects.size(), 1u);
   if (scene->objects.size() == 1u) {
     EXPECT_EQ(scene->objects[0], obj0);
+  }
+}
+
+TEST(HydraDeterminism, ShaderReorderInvalidatesPackedShaderIdsAcrossDeviceTables)
+{
+  const SessionParams params = make_cpu_headless_params();
+  EXPECT_NE(params.device.type, DEVICE_NONE);
+  if (params.device.type == DEVICE_NONE) {
+    return;
+  }
+
+  HdCycles::HdCyclesSession hd_session(params);
+  Scene *scene = hd_session.session->scene.get();
+
+  /* Frame 1: create mesh shader, point light shader, and dome light shader with names starting
+   * at "/World/Z_*" so a frame-2 shader named "/World/A_New" will sort before all three and
+   * shift their shader->id values by +1. */
+  Shader *mat_z = make_diffuse_shader(scene, "/World/Z_Mat", make_float3(0.8f, 0.2f, 0.1f));
+  Mesh *mesh_z = make_triangle_mesh(scene, "/World/Z_Mesh", mat_z);
+  Object *mesh_obj = scene->create_node<Object>();
+  mesh_obj->name = ustring("/World/Z_Mesh");
+  mesh_obj->set_geometry(mesh_z);
+  mesh_obj->set_random_id(1u);
+  mesh_obj->tag_update(scene);
+
+  Shader *pt_shader = make_emission_shader(scene, "/World/Z_Light", make_float3(1.0f, 1.0f, 1.0f));
+  PointLight *pt_light = scene->create_node<PointLight>();
+  pt_light->name = ustring("/World/Z_Light");
+  pt_light->set_strength(make_float3(5.0f, 5.0f, 5.0f));
+  pt_light->set_radius(0.25f);
+  pt_light->set_is_enabled(true);
+  {
+    array<Node *> used_shaders(1);
+    used_shaders[0] = pt_shader;
+    pt_shader->tag_used(scene);
+    pt_light->set_used_shaders(used_shaders);
+  }
+  pt_light->tag_update(scene);
+
+  Object *pt_obj = scene->create_node<Object>();
+  pt_obj->name = ustring("/World/Z_Light");
+  pt_obj->set_geometry(pt_light);
+  pt_obj->set_tfm(transform_translate(make_float3(0.0f, 2.0f, 0.0f)));
+  pt_obj->set_random_id(2u);
+  pt_obj->tag_update(scene);
+
+  DomeNodes dome_z = add_dome_light(
+      scene, "/World/Z_Dome", make_float3(0.2f, 0.4f, 0.8f), ~0ULL, true, true);
+
+  Progress progress;
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    hd_session.MarkSceneOrderDirty();
+    hd_session.UpdateScene();
+    scene->device_update(hd_session.session->device.get(), progress);
+  }
+
+  const int mat_z_id_f1 = mat_z->id;
+  const int pt_id_f1 = pt_shader->id;
+  const int dome_id_f1 = dome_z.shader->id;
+  EXPECT_TRUE(mat_z_id_f1 >= 6);
+  EXPECT_TRUE(pt_id_f1 >= 6);
+  EXPECT_TRUE(dome_id_f1 >= 6);
+
+  /* Verify Frame 1 packed device tables match Frame 1 shader IDs. */
+  EXPECT_EQ(scene->dscene.tri_shader.size(), 1u);
+  if (scene->dscene.tri_shader.size() == 1u) {
+    EXPECT_EQ(static_cast<int>(scene->dscene.tri_shader[0] & SHADER_MASK), mat_z_id_f1);
+  }
+  EXPECT_EQ(static_cast<int>(scene->dscene.data.background.surface_shader & SHADER_MASK),
+            dome_id_f1);
+  bool found_pt_f1 = false;
+  for (size_t i = 0; i < scene->dscene.lights.size(); ++i) {
+    if (scene->dscene.lights[i].type == LIGHT_POINT) {
+      EXPECT_EQ(static_cast<int>(scene->dscene.lights[i].shader_id & SHADER_MASK), pt_id_f1);
+      found_pt_f1 = true;
+    }
+  }
+  EXPECT_TRUE(found_pt_f1);
+
+  /* Frame 2: add a new shader that sorts BEFORE all three existing shaders, WITHOUT touching
+   * mesh_z, pt_light, dome_z, or scene->background directly. */
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    Shader *mat_a = make_diffuse_shader(scene, "/World/A_NewEarlyShader", make_float3(0.1f, 0.9f, 0.1f));
+    mat_a->tag_used(scene);
+    hd_session.MarkSceneOrderDirty();
+    hd_session.UpdateScene();
+    scene->device_update(hd_session.session->device.get(), progress);
+  }
+
+  /* All three existing shader IDs must have shifted by +1. */
+  EXPECT_EQ(mat_z->id, mat_z_id_f1 + 1);
+  EXPECT_EQ(pt_shader->id, pt_id_f1 + 1);
+  EXPECT_EQ(dome_z.shader->id, dome_id_f1 + 1);
+
+  /* Every downstream device table must reflect the NEW shifted shader IDs! */
+  EXPECT_EQ(scene->dscene.tri_shader.size(), 1u);
+  if (scene->dscene.tri_shader.size() == 1u) {
+    EXPECT_EQ(static_cast<int>(scene->dscene.tri_shader[0] & SHADER_MASK), mat_z->id);
+  }
+  EXPECT_EQ(static_cast<int>(scene->dscene.data.background.surface_shader & SHADER_MASK),
+            dome_z.shader->id);
+  bool found_pt_f2 = false;
+  for (size_t i = 0; i < scene->dscene.lights.size(); ++i) {
+    if (scene->dscene.lights[i].type == LIGHT_POINT) {
+      EXPECT_EQ(static_cast<int>(scene->dscene.lights[i].shader_id & SHADER_MASK), pt_shader->id);
+      found_pt_f2 = true;
+    }
+  }
+  EXPECT_TRUE(found_pt_f2);
+}
+
+TEST(HydraDeterminism, UpdateSceneSkipsCanonicalizeWhenSceneOrderClean)
+{
+  const SessionParams params = make_cpu_headless_params();
+  if (params.device.type == DEVICE_NONE) {
+    return;
+  }
+
+  HdCycles::HdCyclesSession hd_session(params);
+  Scene *scene = hd_session.session->scene.get();
+
+  /* Insert two shaders in reverse order without marking scene order dirty. */
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    make_diffuse_shader(scene, "/World/Shader_Z", make_float3(1.0f, 0.0f, 0.0f));
+    make_diffuse_shader(scene, "/World/Shader_A", make_float3(0.0f, 1.0f, 0.0f));
+    EXPECT_FALSE(hd_session.IsSceneOrderDirty());
+
+    /* UpdateScene() when _sceneOrderDirty is false must NOT scan/sort scene->shaders. */
+    hd_session.MarkLightsDirty();
+    hd_session.UpdateScene();
+    EXPECT_EQ(std::string(scene->shaders[6]->name.c_str()), std::string("/World/Shader_Z"));
+    EXPECT_EQ(std::string(scene->shaders[7]->name.c_str()), std::string("/World/Shader_A"));
+
+    /* Once marked dirty, UpdateScene() canonicalizes them. */
+    hd_session.MarkSceneOrderDirty();
+    hd_session.UpdateScene();
+    EXPECT_FALSE(hd_session.IsSceneOrderDirty());
+    EXPECT_EQ(std::string(scene->shaders[6]->name.c_str()), std::string("/World/Shader_A"));
+    EXPECT_EQ(std::string(scene->shaders[7]->name.c_str()), std::string("/World/Shader_Z"));
   }
 }
 

@@ -13,6 +13,7 @@
 #include "scene/light.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
+#include "scene/volume.h"
 #include "session/session.h"
 
 #include <algorithm>
@@ -90,6 +91,14 @@ void canonicalize_shaders(Scene *scene)
   if (!std::is_sorted(scene->shaders.begin(), scene->shaders.end(), shader_less)) {
     scene->shaders.stable_sort(shader_less);
     scene->shader_manager->tag_update(scene, ShaderManager::UPDATE_ALL);
+    /* Reordering scene->shaders shifts shader->id for existing shaders; invalidate every
+     * downstream consumer that bakes shader->id into device tables (tri_shader, curves,
+     * points_shader, background.surface_shader/volume_shader, klights[].shader_id, and
+     * volume octree roots). */
+    scene->geometry_manager->tag_update(scene, GeometryManager::UPDATE_ALL);
+    scene->background->tag_modified();
+    scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
+    scene->volume_manager->tag_update();
   }
 }
 
@@ -413,7 +422,9 @@ void HdCyclesSession::CanonicalizeSceneOrder()
   if (!std::is_sorted(scene->objects.begin(), scene->objects.end(), object_less)) {
     scene->objects.stable_sort(object_less);
     scene->object_manager->tag_update(scene, ObjectManager::UPDATE_ALL);
-    scene->geometry_manager->tag_update(scene, GeometryManager::OBJECT_MANAGER);
+    /* GeometryManager::UPDATE_ALL guarantees a full top-level BVH rebuild in sync with the new
+     * object->index values even when no separate OBJECT_ADDED/REMOVED tag accompanied the sort. */
+    scene->geometry_manager->tag_update(scene, GeometryManager::UPDATE_ALL);
     scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
   }
 }
@@ -424,7 +435,9 @@ void HdCyclesSession::UpdateScene()
   Scene *const scene = session->scene.get();
 
   FlushDeletedNodes();
-  CanonicalizeSceneOrder();
+  if (IsSceneOrderDirty()) {
+    CanonicalizeSceneOrder();
+  }
 
   // Update background depending on presence of a background light
   if (scene->light_manager->need_update()) {
@@ -445,7 +458,15 @@ void HdCyclesSession::UpdateScene()
       }
 
       Light *light = static_cast<Light *>(object->get_geometry());
-      if (!light->get_is_enabled()) {
+      /* LightManager::test_enabled_lights() repurposes BackgroundLight::is_enabled to track
+       * whether a background MIS map is needed (clearing it to false for solid-color domes after
+       * the first device_update), whereas Hydra disables invisible dome lights by setting both
+       * is_enabled=false and strength=0. Check strength for background lights so a subsequent
+       * UpdateScene() does not drop an active solid-color dome. */
+      const bool light_active = light->is_background_light() ?
+                                    (light->get_is_enabled() || !is_zero(light->get_strength())) :
+                                    light->get_is_enabled();
+      if (!light_active) {
         continue;
       }
 
