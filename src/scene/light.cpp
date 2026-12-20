@@ -528,7 +528,7 @@ void LightManager::test_enabled_lights(Scene *scene)
     light->is_enabled = light->has_contribution(scene, object);
     has_portal |= light->is_portal_light();
 
-    if (light->is_background_light()) {
+    if (light->is_background_light() && light->is_enabled) {
       background_lights.push_back(static_cast<BackgroundLight *>(light));
     }
 

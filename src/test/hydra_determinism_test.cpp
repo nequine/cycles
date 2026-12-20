@@ -141,6 +141,23 @@ Shader *make_constant_bg_shader(Scene *scene, const char *name, const float3 col
   return shader;
 }
 
+Shader *make_spatial_bg_shader(Scene *scene, const char *name)
+{
+  Shader *shader = scene->create_node<Shader>();
+  shader->name = ustring(name);
+  unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+  TextureCoordinateNode *texcoord = graph->create_node<TextureCoordinateNode>();
+  NoiseTextureNode *noise = graph->create_node<NoiseTextureNode>();
+  BackgroundNode *bg = graph->create_node<BackgroundNode>();
+  bg->set_strength(1.0f);
+  graph->connect(texcoord->output("Generated"), noise->input("Vector"));
+  graph->connect(noise->output("Color"), bg->input("Color"));
+  graph->connect(bg->output("Background"), graph->output()->input("Surface"));
+  shader->set_graph(std::move(graph));
+  shader->tag_update(scene);
+  return shader;
+}
+
 Shader *make_diffuse_shader(Scene *scene, const char *name, const float3 color)
 {
   Shader *shader = scene->create_node<Shader>();
@@ -806,6 +823,7 @@ TEST(HydraDeterminism, ShaderReorderInvalidatesPackedShaderIdsAcrossDeviceTables
   }
   EXPECT_EQ(static_cast<int>(scene->dscene.data.background.surface_shader & SHADER_MASK),
             dome_id_f1);
+  EXPECT_EQ(scene->dscene.data.background.object_index, dome_z.object->index);
   bool found_pt_f1 = false;
   for (size_t i = 0; i < scene->dscene.lights.size(); ++i) {
     if (scene->dscene.lights[i].type == LIGHT_POINT) {
@@ -838,6 +856,7 @@ TEST(HydraDeterminism, ShaderReorderInvalidatesPackedShaderIdsAcrossDeviceTables
   }
   EXPECT_EQ(static_cast<int>(scene->dscene.data.background.surface_shader & SHADER_MASK),
             dome_z.shader->id);
+  EXPECT_EQ(scene->dscene.data.background.object_index, dome_z.object->index);
   bool found_pt_f2 = false;
   for (size_t i = 0; i < scene->dscene.lights.size(); ++i) {
     if (scene->dscene.lights[i].type == LIGHT_POINT) {
@@ -878,6 +897,94 @@ TEST(HydraDeterminism, UpdateSceneSkipsCanonicalizeWhenSceneOrderClean)
     EXPECT_EQ(std::string(scene->shaders[6]->name.c_str()), std::string("/World/Shader_A"));
     EXPECT_EQ(std::string(scene->shaders[7]->name.c_str()), std::string("/World/Shader_Z"));
   }
+}
+
+TEST(HydraDeterminism, InvisibleDomeNotResurrectedByHdrDomeOnFrame2ShaderReorder)
+{
+  const SessionParams params = make_cpu_headless_params();
+  EXPECT_NE(params.device.type, DEVICE_NONE);
+  if (params.device.type == DEVICE_NONE) {
+    return;
+  }
+
+  HdCycles::HdCyclesSession hd_session(params);
+  Scene *scene = hd_session.session->scene.get();
+
+  /* ALab pattern: invisible dome "/Lights/lgt_LightDome" (strength=0, use_mis=true) sorts
+   * lexicographically BEFORE active HDR dome "/Lights/lgt_env_dome" ('L' < 'e'). */
+  DomeNodes invisible_dome = add_dome_light(
+      scene, "/Lights/lgt_LightDome", make_float3(0.0f, 0.0f, 0.0f), ~0ULL, false, true);
+
+  DomeNodes active_hdr_dome;
+  active_hdr_dome.shader = make_spatial_bg_shader(scene, "/Lights/lgt_env_dome");
+  active_hdr_dome.light = scene->create_node<BackgroundLight>();
+  active_hdr_dome.light->name = ustring("/Lights/lgt_env_dome");
+  active_hdr_dome.light->set_strength(one_float3());
+  active_hdr_dome.light->set_is_enabled(true);
+  active_hdr_dome.light->set_use_mis(true);
+  {
+    array<Node *> used_shaders(1);
+    used_shaders[0] = active_hdr_dome.shader;
+    active_hdr_dome.shader->tag_used(scene);
+    active_hdr_dome.light->set_used_shaders(used_shaders);
+  }
+  active_hdr_dome.light->tag_update(scene);
+
+  active_hdr_dome.object = scene->create_node<Object>();
+  active_hdr_dome.object->name = ustring("/Lights/lgt_env_dome");
+  active_hdr_dome.object->set_geometry(active_hdr_dome.light);
+  active_hdr_dome.object->set_light_set_membership(~0ULL);
+  active_hdr_dome.object->set_random_id(hash_uint2(hash_string("/Lights/lgt_env_dome"), 0));
+  active_hdr_dome.object->tag_update(scene);
+  scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
+
+  /* Also add a mesh/shader so Frame 2 can trigger canonicalize_shaders(). */
+  Shader *mat_z = make_diffuse_shader(scene, "/World/Z_Mat", make_float3(0.5f, 0.5f, 0.5f));
+  Mesh *mesh_z = make_triangle_mesh(scene, "/World/Z_Mesh", mat_z);
+  Object *mesh_obj = scene->create_node<Object>();
+  mesh_obj->name = ustring("/World/Z_Mesh");
+  mesh_obj->set_geometry(mesh_z);
+  mesh_obj->set_random_id(1u);
+  mesh_obj->tag_update(scene);
+
+  Progress progress;
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    hd_session.MarkSceneOrderDirty();
+    hd_session.UpdateScene();
+    scene->device_update(hd_session.session->device.get(), progress);
+  }
+
+  /* Frame 1: active HDR dome selected, invisible dome NOT resurrected by test_enabled_lights(). */
+  EXPECT_TRUE(active_hdr_dome.shader->has_surface_spatial_varying);
+  EXPECT_FALSE(invisible_dome.light->get_is_enabled());
+  EXPECT_TRUE(active_hdr_dome.light->get_is_enabled());
+  EXPECT_EQ(scene->background->get_shader(scene), active_hdr_dome.shader);
+  EXPECT_EQ(scene->dscene.data.background.object_index, active_hdr_dome.object->index);
+  EXPECT_EQ(static_cast<int>(scene->dscene.data.background.surface_shader & SHADER_MASK),
+            active_hdr_dome.shader->id);
+
+  /* Frame 2: insert a new early-sorting shader to trigger canonicalize_shaders() + light_manager
+   * UPDATE_ALL; UpdateScene() must keep active_hdr_dome and never hijack background with
+   * invisible_dome. */
+  const int hdr_id_f1 = active_hdr_dome.shader->id;
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    Shader *mat_a = make_diffuse_shader(
+        scene, "/A_EarlyShader", make_float3(0.2f, 0.8f, 0.2f));
+    mat_a->tag_used(scene);
+    hd_session.MarkSceneOrderDirty();
+    hd_session.UpdateScene();
+    scene->device_update(hd_session.session->device.get(), progress);
+  }
+
+  EXPECT_EQ(active_hdr_dome.shader->id, hdr_id_f1 + 1);
+  EXPECT_FALSE(invisible_dome.light->get_is_enabled());
+  EXPECT_TRUE(active_hdr_dome.light->get_is_enabled());
+  EXPECT_EQ(scene->background->get_shader(scene), active_hdr_dome.shader);
+  EXPECT_EQ(scene->dscene.data.background.object_index, active_hdr_dome.object->index);
+  EXPECT_EQ(static_cast<int>(scene->dscene.data.background.surface_shader & SHADER_MASK),
+            active_hdr_dome.shader->id);
 }
 
 #endif /* CYCLES_HAS_HYDRA_SESSION */

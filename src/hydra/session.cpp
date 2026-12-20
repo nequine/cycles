@@ -460,11 +460,11 @@ void HdCyclesSession::UpdateScene()
       Light *light = static_cast<Light *>(object->get_geometry());
       /* LightManager::test_enabled_lights() repurposes BackgroundLight::is_enabled to track
        * whether a background MIS map is needed (clearing it to false for solid-color domes after
-       * the first device_update), whereas Hydra disables invisible dome lights by setting both
-       * is_enabled=false and strength=0. Check strength for background lights so a subsequent
-       * UpdateScene() does not drop an active solid-color dome. */
+       * the first device_update). Hydra encodes dome light activity via strength (zero_float3()
+       * when invisible/disabled, one_float3() when active — see hydra/light.cpp), matching
+       * Light::has_contribution(). */
       const bool light_active = light->is_background_light() ?
-                                    (light->get_is_enabled() || !is_zero(light->get_strength())) :
+                                    !is_zero(light->get_strength()) :
                                     light->get_is_enabled();
       if (!light_active) {
         continue;

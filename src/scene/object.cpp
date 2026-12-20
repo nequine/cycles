@@ -1067,7 +1067,10 @@ void ObjectManager::device_update(Device *device,
       }
 
       const Light *light = static_cast<const Light *>(object->get_geometry());
-      if (light->is_background_light() && light->get_is_enabled()) {
+      /* Use !is_zero(strength) (matching Light::has_contribution() and HdCyclesSession) rather
+       * than get_is_enabled(), because LightManager::test_enabled_lights() clears is_enabled on
+       * active solid-color domes after frame 1 when no background MIS map is needed. */
+      if (light->is_background_light() && !is_zero(light->get_strength())) {
         if (object->get_light_set_membership() != 0) {
           if (is_better_bg_name(object, bg_env_object)) {
             bg_env_object = object;
