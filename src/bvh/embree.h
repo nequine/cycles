@@ -80,6 +80,12 @@ class BVHEmbree : public BVH {
   vector<uint8_t> attachable_;
   vector<uint8_t> attached_;
   vector<uint16_t> sss_group_indices_;
+  /* Per-object packed instance count recorded when add_instance_array()
+   * allocates the Embree RTC_GEOMETRY_TYPE_INSTANCE_ARRAY transform buffer
+   * (0 for unpacked objects). A change in count or packed/unpacked state
+   * invalidates attach_set_matches() so refit() never writes past the
+   * allocated buffer or leaves stale trailing instances. */
+  vector<size_t> packed_instance_counts_;
 
   /* The one cull predicate. build and attach_set_matches must agree on it,
    * so it is written once here rather than twice. */

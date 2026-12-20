@@ -407,13 +407,13 @@ add_subdirectory(session)
 add_subdirectory(subd)
 add_subdirectory(util)
 
+if(WITH_CYCLES_HYDRA_RENDER_DELEGATE OR (WITH_CYCLES_STANDALONE AND WITH_USD))
+  add_subdirectory(hydra)
+endif()
+
 # TODO(sergey): Make this to work with standalone repository.
 if(WITH_GTESTS OR BUILD_TESTING)
   add_subdirectory(test)
-endif()
-
-if(WITH_CYCLES_HYDRA_RENDER_DELEGATE OR (WITH_CYCLES_STANDALONE AND WITH_USD))
-  add_subdirectory(hydra)
 endif()
 
 if(NOT WITH_BLENDER)

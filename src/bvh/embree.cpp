@@ -135,7 +135,9 @@ bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
   if (!params.top_level) {
     return true;
   }
-  if (attachable_.size() != objects.size() || sss_group_indices_.size() != objects.size()) {
+  if (attachable_.size() != objects.size() || sss_group_indices_.size() != objects.size() ||
+      packed_instance_counts_.size() != objects.size())
+  {
     return false;
   }
   for (size_t i = 0; i < objects.size(); i++) {
@@ -144,6 +146,16 @@ bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
     }
     if (sss_group_indices_[i] != objects[i]->sss_group_index) {
       return false;
+    }
+    if (attachable_[i]) {
+      const size_t packed_count = (objects[i]->get_geometry() &&
+                                   objects[i]->get_geometry()->is_instanced() &&
+                                   objects[i]->is_packed()) ?
+                                      objects[i]->instance_tfm.size() :
+                                      0;
+      if (packed_count != packed_instance_counts_[i]) {
+        return false;
+      }
     }
   }
   return true;
@@ -257,6 +269,7 @@ void BVHEmbree::build(Progress &progress,
   attachable_.assign(objects.size(), 0);
   attached_.assign(objects.size(), 0);
   sss_group_indices_.assign(objects.size(), 0);
+  packed_instance_counts_.assign(objects.size(), 0);
 
   int i = 0;
   for (Object *ob : objects) {
@@ -566,6 +579,7 @@ void BVHEmbree::add_instance_array(Object *ob, const int i)
   rtcCommitGeometry(geom_id);
   rtcAttachGeometryByID(scene, geom_id, i * 2);
   attached_[i] = 1;
+  packed_instance_counts_[i] = num_instances;
   rtcReleaseGeometry(geom_id);
 }
 #endif
@@ -1054,7 +1068,9 @@ void BVHEmbree::refit(Progress &progress)
    * (zero-size bounds) is traceable now — which is precisely the update that
    * asks for a refit. attached_ is the record of what exists; a slot that is
    * not in it has no geometry to update. */
-  if (attached_.size() != objects.size()) {
+  if (attached_.size() != objects.size() ||
+      (params.top_level && packed_instance_counts_.size() != objects.size()))
+  {
     return;
   }
 
@@ -1074,10 +1090,20 @@ void BVHEmbree::refit(Progress &progress)
       RTCGeometry geom = rtcGetGeometry(scene, geom_id);
       if (geom) {
         if (ob->is_packed()) {
+          const size_t num_instances = ob->instance_tfm.size();
+          if (packed_instance_counts_[i] != num_instances) {
+            /* Refit cannot resize an Embree RTC_GEOMETRY_TYPE_INSTANCE_ARRAY
+             * transform buffer in place. Callers must gate refit on
+             * attach_set_matches() and rebuild when packed count changes. */
+            LOG_WARNING << "BVHEmbree::refit: packed instance count mismatch at slot " << i
+                        << " (built " << packed_instance_counts_[i] << ", current "
+                        << num_instances << "); skipping transform copy.";
+            geom_id += 2;
+            continue;
+          }
           void *const transforms = rtcGetGeometryBufferData(
               geom, RTC_BUFFER_TYPE_TRANSFORM, 0);
           if (transforms) {
-            const size_t num_instances = ob->instance_tfm.size();
             char *const dst = static_cast<char *>(transforms);
             const Transform *const src = ob->instance_tfm.data();
             parallel_for(blocked_range<size_t>(0, num_instances, 65536),
@@ -1091,6 +1117,13 @@ void BVHEmbree::refit(Progress &progress)
           }
         }
         else {
+          if (packed_instance_counts_[i] != 0) {
+            LOG_WARNING << "BVHEmbree::refit: object slot " << i
+                        << " transitioned from packed (" << packed_instance_counts_[i]
+                        << ") to unpacked; skipping transform update.";
+            geom_id += 2;
+            continue;
+          }
           rtcSetGeometryTransform(
               geom, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, (const float *)&ob->get_tfm());
         }

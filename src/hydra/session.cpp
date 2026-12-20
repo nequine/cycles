@@ -29,6 +29,14 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
     {TfToken("denoisingAlbedo"), PASS_DENOISING_ALBEDO},
 };
 
+SceneParams make_hydra_scene_params(const SessionParams &params)
+{
+  SceneParams scene_params;
+  scene_params.background = params.background;
+  scene_params.bvh_type = params.background ? BVH_TYPE_STATIC : BVH_TYPE_DYNAMIC;
+  return scene_params;
+}
+
 }  // namespace
 
 SceneLock::SceneLock(const HdRenderParam *renderParam)
@@ -45,7 +53,9 @@ HdCyclesSession::HdCyclesSession(Session *session_, const bool keep_nodes)
 }
 
 HdCyclesSession::HdCyclesSession(const SessionParams &params)
-    : session(new Session(params, SceneParams())), keep_nodes(false), _ownCyclesSession(true)
+    : session(new Session(params, make_hydra_scene_params(params))),
+      keep_nodes(false),
+      _ownCyclesSession(true)
 {
   Scene *const scene = session->scene.get();
 
