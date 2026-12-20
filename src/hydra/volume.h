@@ -21,8 +21,13 @@ class HdCyclesVolume final : public HdCyclesGeometry<PXR_NS::HdVolume, CCL_NS::V
 
  private:
   void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
+                HdCyclesSession *session,
                 PXR_NS::HdDirtyBits dirtyBits,
                 bool &rebuild) override;
+
+  void PopulatePostLocked(CCL_NS::Scene *scene) override;
+
+  bool _needsMergeGrids = false;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

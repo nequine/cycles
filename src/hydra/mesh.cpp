@@ -210,6 +210,18 @@ HdDirtyBits HdCyclesMesh::_PropagateDirtyBits(HdDirtyBits bits) const
 
 void HdCyclesMesh::Gather(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits)
 {
+  _gathered = Gathered();
+
+  /* Match Populate(): when primvars change on a subdivided or true-displacement
+   * mesh, topology/points/normals must be re-gathered so Populate() does not
+   * clear the mesh and read empty _gathered arrays. */
+  if (_geom && (dirtyBits & HdChangeTracker::DirtyPrimvar) &&
+      (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE || _geom->has_true_displacement()))
+  {
+    dirtyBits |= HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPoints |
+                 HdChangeTracker::DirtyNormals;
+  }
+
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
 
   if (HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
@@ -285,6 +297,15 @@ void HdCyclesMesh::Gather(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits)
       }
     }
     _topology.SetGeomSubsets(geomSubsetsList);
+
+    /* Resolve geomSubset material Sprims unlocked during Gather so Phase-1
+     * PopulateShadersLocked() only binds shaders under SceneLock. */
+    _gathered.subsetMaterials.reserve(geomSubsetsList.size());
+    for (const HdGeomSubset &subset : geomSubsetsList) {
+      const auto *const mat = static_cast<const HdCyclesMaterial *>(
+          sceneDelegate->GetRenderIndex().GetSprim(HdPrimTypeTokens->material, subset.materialId));
+      _gathered.subsetMaterials.push_back(mat);
+    }
 
     /* The same predicate the commit uses to pick the subdivision type —
      * it decides whether subdiv tags are gathered (and whether the
@@ -439,10 +460,73 @@ void HdCyclesMesh::Gather(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits)
   }
 }
 
-void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
+void HdCyclesMesh::PopulateShadersLocked(HdSceneDelegate *sceneDelegate,
+                                         HdDirtyBits /*dirtyBits*/,
+                                         Scene *scene)
 {
+  if (!_gathered.topology) {
+    return;
+  }
+
+  const HdGeomSubsets &geomSubsets = _topology.GetGeomSubsets();
+  _gathered.subsetShaderIndices.clear();
+
+  /* Copy (never std::move!) _geom->get_used_shaders() so set_used_shaders()
+   * properly dereferences all old shaders and references the new ones under
+   * SceneLock without leaking Shader::ref_count. */
+  array<Node *> usedShaders = _geom->get_used_shaders();
+  if (usedShaders.empty()) {
+    usedShaders.push_back_slow(scene->default_surface);
+  }
+  const size_t prevCount = usedShaders.size();
+  usedShaders.resize(1);
+
+  if (!geomSubsets.empty()) {
+    _gathered.subsetShaderIndices.reserve(geomSubsets.size());
+    std::unordered_map<SdfPath, int, SdfPath::Hash> materials;
+
+    for (size_t i = 0; i < geomSubsets.size(); ++i) {
+      const HdGeomSubset &geomSubset = geomSubsets[i];
+      TF_VERIFY(geomSubset.type == HdGeomSubset::TypeFaceSet);
+
+      int shaderIdx = 0;
+      const auto it = materials.find(geomSubset.materialId);
+      if (it != materials.end()) {
+        shaderIdx = it->second;
+      }
+      else {
+        const HdCyclesMaterial *material = (i < _gathered.subsetMaterials.size()) ?
+                                               _gathered.subsetMaterials[i] :
+                                               static_cast<const HdCyclesMaterial *>(
+                                                   sceneDelegate->GetRenderIndex().GetSprim(
+                                                       HdPrimTypeTokens->material,
+                                                       geomSubset.materialId));
+        if (material && material->GetCyclesShader()) {
+          Shader *subsetShader = material->GetCyclesShader();
+          subsetShader->tag_used(scene);
+          shaderIdx = static_cast<int>(usedShaders.size());
+          usedShaders.push_back_slow(subsetShader);
+          materials.emplace(geomSubset.materialId, shaderIdx);
+        }
+      }
+      _gathered.subsetShaderIndices.push_back(shaderIdx);
+    }
+  }
+
+  if (!geomSubsets.empty() || prevCount > 1) {
+    _geom->set_used_shaders(usedShaders);
+  }
+}
+
+void HdCyclesMesh::Populate(HdSceneDelegate * /*sceneDelegate*/,
+                            HdCyclesSession *session,
+                            HdDirtyBits dirtyBits,
+                            bool &rebuild)
+{
+  _needsAttrTagUpdate = false;
+
   /* Rebuild subdivision and displacement from the authored geometry when primvars change.
-   * Decided here, under the scene lock, because displacement depends on shader state. */
+   * Gather() applied the exact same condition so _gathered holds fresh topology/points/normals. */
   if ((dirtyBits & HdChangeTracker::DirtyPrimvar) &&
       (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE || _geom->has_true_displacement()))
   {
@@ -451,7 +535,7 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
   }
 
   if (HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
-    PopulateTopology(sceneDelegate);
+    PopulateTopology();
   }
 
   if (dirtyBits & HdChangeTracker::DirtyPoints) {
@@ -465,7 +549,7 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
 
   // Must happen after topology update, so that appropriate attribute set can be selected
   if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
-    PopulatePrimvars();
+    PopulatePrimvars(session);
   }
 
   rebuild = (_geom->triangles_is_modified()) || (_geom->subd_start_corner_is_modified()) ||
@@ -481,6 +565,24 @@ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBit
   _gathered.normalsData = VtVec3fArray();
   _gathered.primvars.clear();
   _gathered.primvars.shrink_to_fit();
+  _gathered.subsetMaterials.clear();
+  _gathered.subsetMaterials.shrink_to_fit();
+  _gathered.subsetShaderIndices.clear();
+  _gathered.subsetShaderIndices.shrink_to_fit();
+}
+
+void HdCyclesMesh::PopulatePostLocked(Scene *scene)
+{
+  if (_needsAttrTagUpdate) {
+    _needsAttrTagUpdate = false;
+    /* An attribute-only edit does not need a BVH update; tangent computation
+     * queries need_attribute(scene, ...) and tag_update touches geometry_manager,
+     * so both run under Phase-3 SceneLock. */
+    _geom->add_vertex_normals();
+    _geom->update_tangents(scene, true);
+    _geom->update_tangents(scene, false);
+    _geom->tag_update(scene, false);
+  }
 }
 
 void HdCyclesMesh::PopulatePoints()
@@ -549,10 +651,8 @@ void HdCyclesMesh::PopulateNormals()
   }
 }
 
-void HdCyclesMesh::PopulatePrimvars()
+void HdCyclesMesh::PopulatePrimvars(HdCyclesSession *session)
 {
-  Scene *const scene = (Scene *)_geom->get_owner();
-
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
   AttributeSet &attributes = subdivision ? _geom->subd_attributes : _geom->attributes;
 
@@ -601,8 +701,8 @@ void HdCyclesMesh::PopulatePrimvars()
     }
 
     // Skip attributes that are not needed
-    if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
-        _geom->need_attribute(scene, name))
+    if ((std != ATTR_STD_NONE && session->NeedAttributeForGeometry(_geom, std)) ||
+        session->NeedAttributeForGeometry(_geom, name))
     {
       /* Constant texture coordinates may be scalars; attribute storage uses arrays. */
       if (role == HdPrimvarRoleTokens->textureCoordinate &&
@@ -687,15 +787,13 @@ void HdCyclesMesh::PopulatePrimvars()
   }
 
   if (!subdivision && !_geom->is_modified()) {
-    /* An attribute-only edit does not need a BVH update. */
-    _geom->add_vertex_normals();
-    _geom->update_tangents(scene, true);
-    _geom->update_tangents(scene, false);
-    _geom->tag_update(scene, false);
+    /* An attribute-only edit does not need a BVH update; defer tangent
+     * generation and tag_update(scene, false) to Phase-3 PopulatePostLocked(). */
+    _needsAttrTagUpdate = true;
   }
 }
 
-void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+void HdCyclesMesh::PopulateTopology()
 {
   // Clear geometry before populating it again with updated topology
   _geom->clear(true);
@@ -715,43 +813,20 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
 
   // Initialize lookup table from polygon face to material shader index
+  // (subset shader bindings were already applied under Phase-1 SceneLock).
   VtIntArray faceShaders(_topology.GetNumFaces(), 0);
 
   const HdGeomSubsets &geomSubsets = _topology.GetGeomSubsets();
-  if (!geomSubsets.empty()) {
-    array<Node *> usedShaders = std::move(_geom->get_used_shaders());
-    // Remove any previous materials except for the material assigned to the prim
-    usedShaders.resize(1);
-
-    std::unordered_map<SdfPath, int, SdfPath::Hash> materials;
-
-    for (const HdGeomSubset &geomSubset : geomSubsets) {
-      TF_VERIFY(geomSubset.type == HdGeomSubset::TypeFaceSet);
-
-      int shader = 0;
-      const auto it = materials.find(geomSubset.materialId);
-      if (it != materials.end()) {
-        shader = it->second;
-      }
-      else {
-        const auto *const material = static_cast<const HdCyclesMaterial *>(
-            sceneDelegate->GetRenderIndex().GetSprim(HdPrimTypeTokens->material,
-                                                     geomSubset.materialId));
-
-        if (material && material->GetCyclesShader()) {
-          shader = static_cast<int>(usedShaders.size());
-          usedShaders.push_back_slow(material->GetCyclesShader());
-
-          materials.emplace(geomSubset.materialId, shader);
-        }
-      }
-
-      for (const int face : geomSubset.indices) {
-        faceShaders[face] = shader;
+  for (size_t i = 0; i < geomSubsets.size(); ++i) {
+    const HdGeomSubset &geomSubset = geomSubsets[i];
+    const int shaderIdx = (i < _gathered.subsetShaderIndices.size()) ?
+                              _gathered.subsetShaderIndices[i] :
+                              0;
+    for (const int face : geomSubset.indices) {
+      if (face >= 0 && static_cast<size_t>(face) < faceShaders.size()) {
+        faceShaders[face] = shaderIdx;
       }
     }
-
-    _geom->set_used_shaders(usedShaders);
   }
 
   const VtIntArray vertIndx = _topology.GetFaceVertexIndices();

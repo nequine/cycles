@@ -243,9 +243,8 @@ void Scene::device_update(Device *device_, Progress &progress)
     const uint64_t kernel_features = dscene.data.kernel_features;
     scene_updated_while_loading_kernels = false;
     if (!kernels_loaded || loaded_kernel_features != kernel_features) {
-      mutex.unlock();
+      const ScopedKernelLoadGuard kernel_load_guard(this);
       kernels_reloaded |= load_kernels(progress);
-      mutex.lock();
     }
 
     if (progress.get_cancel() || device->have_error()) {

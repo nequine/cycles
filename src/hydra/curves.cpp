@@ -37,7 +37,10 @@ HdDirtyBits HdCyclesCurves::_PropagateDirtyBits(HdDirtyBits bits) const
   return bits;
 }
 
-void HdCyclesCurves::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
+void HdCyclesCurves::Populate(HdSceneDelegate *sceneDelegate,
+                              HdCyclesSession *session,
+                              HdDirtyBits dirtyBits,
+                              bool &rebuild)
 {
   if (HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
     PopulateTopology(sceneDelegate);
@@ -52,7 +55,7 @@ void HdCyclesCurves::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   }
 
   if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
-    PopulatePrimvars(sceneDelegate);
+    PopulatePrimvars(sceneDelegate, session);
   }
 
   rebuild = (_geom->position_is_modified()) || (_geom->radius_is_modified());
@@ -113,10 +116,8 @@ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
   }
 }
 
-void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
+void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate, HdCyclesSession *session)
 {
-  Scene *const scene = (Scene *)_geom->get_owner();
-
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
 
@@ -158,8 +159,8 @@ void HdCyclesCurves::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       // Skip attributes that are not needed
-      if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
-          _geom->need_attribute(scene, name))
+      if ((std != ATTR_STD_NONE && session->NeedAttributeForGeometry(_geom, std)) ||
+          session->NeedAttributeForGeometry(_geom, name))
       {
         AttributeElement elem = interpolation.second;
         if (std == ATTR_STD_VERTEX_NORMAL) {

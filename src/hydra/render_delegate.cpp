@@ -723,6 +723,7 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
       if (const SocketType *socket = scene->integrator->type->find_input(socketName)) {
         const SceneLock lock(_renderParam.get());
         SetNodeValue(scene->integrator, *socket, value);
+        _renderParam->MarkGlobalAttributesDirty();
         ++_settingsVersion;
       }
     }

@@ -18,6 +18,8 @@
 #include "util/unique_ptr.h"
 #include "util/unique_ptr_vector.h"
 
+#include <atomic>
+
 CCL_NAMESPACE_BEGIN
 
 class AttributeRequestSet;
@@ -197,6 +199,37 @@ class Scene : public NodeOwner {
   thread_mutex mutex;
   bool scene_updated_while_loading_kernels = false;
 
+  /* True while device_update() has temporarily released `mutex` to load/compile
+   * kernels. Callers such as HdCyclesRenderPass::_Execute() check this to avoid
+   * misinterpreting the unlock window as an idle scene and firing a spurious reset. */
+  bool is_loading_kernels() const
+  {
+    return loading_kernels_.load(std::memory_order_acquire);
+  }
+
+  /* RAII guard for the load_kernels() unlock window in Scene::device_update().
+   * Sets loading_kernels_ = true BEFORE unlocking mutex and resets it to false
+   * only AFTER re-acquiring mutex so there is never an unlocked window with
+   * loading_kernels_ == false. */
+  struct ScopedKernelLoadGuard {
+    Scene *scene;
+
+    explicit ScopedKernelLoadGuard(Scene *scene_) : scene(scene_)
+    {
+      scene->loading_kernels_.store(true, std::memory_order_release);
+      scene->mutex.unlock();
+    }
+
+    ~ScopedKernelLoadGuard()
+    {
+      scene->mutex.lock();
+      scene->loading_kernels_.store(false, std::memory_order_release);
+    }
+
+    ScopedKernelLoadGuard(const ScopedKernelLoadGuard &) = delete;
+    ScopedKernelLoadGuard &operator=(const ScopedKernelLoadGuard &) = delete;
+  };
+
   /* scene update statistics */
   unique_ptr<SceneUpdateStats> update_stats;
 
@@ -293,6 +326,7 @@ class Scene : public NodeOwner {
 
   bool kernels_loaded;
   uint64_t loaded_kernel_features;
+  std::atomic<bool> loading_kernels_{false};
 
   void update_kernel_features();
 

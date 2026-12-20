@@ -17,9 +17,15 @@
 #include "session/session.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cstring>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+struct HdCyclesSession::GlobalAttrSnapshot {
+  std::bitset<ATTR_STD_NUM> std_attrs;
+  unordered_set<ustring> named_attrs;
+};
 
 namespace {
 
@@ -162,6 +168,8 @@ HdCyclesSession::HdCyclesSession(const SessionParams &params)
     scene->default_surface->set_graph(std::move(graph));
     scene->default_surface->tag_update(scene);
   }
+
+  RefreshGlobalAttributesLocked(scene);
 }
 
 HdCyclesSession::~HdCyclesSession()
@@ -216,6 +224,7 @@ void HdCyclesSession::FlushDeletedNodes()
     scene->delete_nodes(_deletedShaders);
     _deletedShaders.clear();
     deleted_any = true;
+    _globalAttrsDirty.store(true, std::memory_order_release);
   }
   _hasDeletedNodes.store(false, std::memory_order_release);
   if (deleted_any) {
@@ -562,7 +571,95 @@ void HdCyclesSession::UpdateScene()
     }
 
     scene->background->tag_update(scene);
+    _globalAttrsDirty.store(true, std::memory_order_release);
   }
+
+  EnsureGlobalAttributesLocked(scene);
+}
+
+void HdCyclesSession::RefreshGlobalAttributesLocked(const Scene *scene)
+{
+  auto snap = std::make_shared<GlobalAttrSnapshot>();
+  if (scene) {
+    for (int s = ATTR_STD_NONE + 1; s < ATTR_STD_NUM; ++s) {
+      if (scene->need_global_attribute(static_cast<AttributeStandard>(s))) {
+        snap->std_attrs.set(static_cast<size_t>(s));
+      }
+    }
+    for (const Shader *shader : scene->shaders) {
+      if (!shader) {
+        continue;
+      }
+      for (const AttributeRequest &req : shader->global_attributes.requests) {
+        if (req.std != ATTR_STD_NONE && req.std < ATTR_STD_NUM) {
+          snap->std_attrs.set(static_cast<size_t>(req.std));
+        }
+        if (!req.name.empty()) {
+          snap->named_attrs.insert(req.name);
+        }
+      }
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(_globalAttrsMutex);
+    _globalAttrSnapshot = std::move(snap);
+  }
+  _globalAttrsDirty.store(false, std::memory_order_release);
+}
+
+bool HdCyclesSession::NeedAttributeForGeometry(const Geometry *geom, AttributeStandard std) const
+{
+  if (std == ATTR_STD_NONE || static_cast<size_t>(std) >= ATTR_STD_NUM) {
+    return false;
+  }
+
+  std::shared_ptr<const GlobalAttrSnapshot> snap;
+  {
+    std::lock_guard<std::mutex> lock(_globalAttrsMutex);
+    snap = _globalAttrSnapshot;
+  }
+  if (snap && snap->std_attrs.test(static_cast<size_t>(std))) {
+    return true;
+  }
+
+  if (geom) {
+    for (const Node *node : geom->get_used_shaders()) {
+      const Shader *shader = static_cast<const Shader *>(node);
+      if (shader && shader->attributes.find(std)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+bool HdCyclesSession::NeedAttributeForGeometry(const Geometry *geom, ustring name) const
+{
+  if (name.empty()) {
+    return false;
+  }
+
+  std::shared_ptr<const GlobalAttrSnapshot> snap;
+  {
+    std::lock_guard<std::mutex> lock(_globalAttrsMutex);
+    snap = _globalAttrSnapshot;
+  }
+  if (snap && snap->named_attrs.find(name) != snap->named_attrs.end()) {
+    return true;
+  }
+
+  if (geom) {
+    for (const Node *node : geom->get_used_shaders()) {
+      const Shader *shader = static_cast<const Shader *>(node);
+      if (shader && shader->attributes.find(name)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBindings)
@@ -598,6 +695,8 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
     pass->set_mode(mode);
     pass->set_name(ustring(aovBinding.aovName.GetString()));
   }
+
+  RefreshGlobalAttributesLocked(scene);
 }
 
 void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)

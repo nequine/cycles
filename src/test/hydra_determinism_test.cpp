@@ -3,14 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #ifdef CYCLES_HYDRA_DETERMINISM_STANDALONE_MAIN
+#  include <atomic>
 #  include <cmath>
 #  include <cstdio>
 #  include <cstring>
 #  include <iostream>
 #  include <sstream>
+#  include <stdexcept>
 #  include <string>
+#  include <thread>
 #  include <vector>
 #else
+#  include <atomic>
+#  include <stdexcept>
+#  include <thread>
 #  include <gtest/gtest.h>
 #endif
 
@@ -29,8 +35,42 @@
 #include "util/transform.h"
 
 #ifdef CYCLES_HAS_HYDRA_SESSION
+#  include "hydra/instancer.h"
+#  include "hydra/material.h"
+#  include "hydra/mesh.h"
 #  include "hydra/render_delegate.h"
+#  include "hydra/render_pass.h"
 #  include "hydra/session.h"
+
+#  include <pxr/base/gf/matrix4d.h>
+#  include <pxr/base/gf/vec2f.h>
+#  include <pxr/base/gf/vec3f.h>
+#  include <pxr/imaging/hd/geomSubsetSchema.h>
+#  include <pxr/imaging/hd/instancedBySchema.h>
+#  include <pxr/imaging/hd/instancerTopologySchema.h>
+#  include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
+#  include <pxr/imaging/hd/legacyTaskFactory.h>
+#  include <pxr/imaging/hd/legacyTaskSchema.h>
+#  include <pxr/imaging/hd/materialBindingSchema.h>
+#  include <pxr/imaging/hd/materialBindingsSchema.h>
+#  include <pxr/imaging/hd/materialConnectionSchema.h>
+#  include <pxr/imaging/hd/materialNetworkSchema.h>
+#  include <pxr/imaging/hd/materialNodeParameterSchema.h>
+#  include <pxr/imaging/hd/materialNodeSchema.h>
+#  include <pxr/imaging/hd/materialSchema.h>
+#  include <pxr/imaging/hd/meshSchema.h>
+#  include <pxr/imaging/hd/meshTopologySchema.h>
+#  include <pxr/imaging/hd/primvarSchema.h>
+#  include <pxr/imaging/hd/primvarsSchema.h>
+#  include <pxr/imaging/hd/renderIndex.h>
+#  include <pxr/imaging/hd/renderPassState.h>
+#  include <pxr/imaging/hd/retainedDataSource.h>
+#  include <pxr/imaging/hd/retainedSceneIndex.h>
+#  include <pxr/imaging/hd/rprimCollection.h>
+#  include <pxr/imaging/hd/task.h>
+#  include <pxr/imaging/hd/tokens.h>
+#  include <pxr/imaging/hd/xformSchema.h>
+#  include <pxr/imaging/pxOsd/tokens.h>
 #endif
 
 #ifdef CYCLES_HYDRA_DETERMINISM_STANDALONE_MAIN
@@ -985,6 +1025,898 @@ TEST(HydraDeterminism, InvisibleDomeNotResurrectedByHdrDomeOnFrame2ShaderReorder
   EXPECT_EQ(scene->dscene.data.background.object_index, active_hdr_dome.object->index);
   EXPECT_EQ(static_cast<int>(scene->dscene.data.background.surface_shader & SHADER_MASK),
             active_hdr_dome.shader->id);
+}
+
+namespace {
+
+class TestSyncTask : public PXR_NS::HdTask {
+ public:
+  TestSyncTask(PXR_NS::HdSceneDelegate * /*delegate*/, const PXR_NS::SdfPath &id)
+      : PXR_NS::HdTask(id),
+        _tags({PXR_NS::HdRenderTagTokens->geometry, PXR_NS::HdRenderTagTokens->render})
+  {
+  }
+
+  void Sync(PXR_NS::HdSceneDelegate * /*delegate*/,
+            PXR_NS::HdTaskContext * /*ctx*/,
+            PXR_NS::HdDirtyBits * /*dirtyBits*/) override
+  {
+  }
+  void Prepare(PXR_NS::HdTaskContext * /*ctx*/, PXR_NS::HdRenderIndex * /*ri*/) override {}
+  void Execute(PXR_NS::HdTaskContext * /*ctx*/) override {}
+
+  const PXR_NS::TfTokenVector &GetRenderTags() const override
+  {
+    return _tags;
+  }
+
+ private:
+  PXR_NS::TfTokenVector _tags;
+};
+
+struct RetainedHydraHarness {
+  std::unique_ptr<HdCycles::HdCyclesDelegate> delegate;
+  std::unique_ptr<PXR_NS::HdRenderIndex> render_index;
+  PXR_NS::HdRetainedSceneIndexRefPtr scene_index;
+  PXR_NS::HdRprimCollection collection;
+  PXR_NS::SdfPath task_path;
+
+  RetainedHydraHarness()
+      : collection(PXR_NS::HdTokens->geometry,
+                   PXR_NS::HdReprSelector(PXR_NS::HdReprTokens->smoothHull)),
+        task_path("/_test/SyncTask")
+  {
+    PXR_NS::HdRenderSettingsMap settings;
+    settings[HdCycles::HdCyclesRenderSettingsTokens->device] = PXR_NS::VtValue(std::string("CPU"));
+    settings[HdCycles::HdCyclesRenderSettingsTokens->threads] = PXR_NS::VtValue(2);
+    delegate = std::make_unique<HdCycles::HdCyclesDelegate>(settings);
+    render_index.reset(PXR_NS::HdRenderIndex::New(delegate.get(), {}));
+    scene_index = PXR_NS::HdRetainedSceneIndex::New();
+
+    const PXR_NS::TfTokenVector render_tags = {
+        PXR_NS::HdRenderTagTokens->geometry, PXR_NS::HdRenderTagTokens->render};
+    PXR_NS::HdContainerDataSourceHandle task_ds =
+        PXR_NS::HdLegacyTaskSchema::Builder()
+            .SetFactory(
+                PXR_NS::HdRetainedTypedSampledDataSource<PXR_NS::HdLegacyTaskFactorySharedPtr>::New(
+                    PXR_NS::HdMakeLegacyTaskFactory<TestSyncTask>()))
+            .SetCollection(
+                PXR_NS::HdRetainedTypedSampledDataSource<PXR_NS::HdRprimCollection>::New(
+                    collection))
+            .SetRenderTags(
+                PXR_NS::HdRetainedTypedSampledDataSource<PXR_NS::TfTokenVector>::New(render_tags))
+            .Build();
+    scene_index->AddPrims(
+        {{task_path,
+          PXR_NS::HdPrimTypeTokens->task,
+          PXR_NS::HdRetainedContainerDataSource::New(
+              PXR_NS::HdLegacyTaskSchema::GetSchemaToken(), task_ds)}});
+
+    render_index->InsertSceneIndex(scene_index, PXR_NS::SdfPath::AbsoluteRootPath(), false);
+  }
+
+  HdCycles::HdCyclesSession *hd_session() const
+  {
+    return static_cast<HdCycles::HdCyclesSession *>(delegate->GetRenderParam());
+  }
+
+  Scene *scene() const
+  {
+    return hd_session()->session->scene.get();
+  }
+
+  void sync_all()
+  {
+    render_index->EnqueueCollectionToSync(collection);
+    PXR_NS::HdTaskContext ctx;
+    PXR_NS::HdTaskSharedPtrVector tasks;
+    if (PXR_NS::HdTaskSharedPtr const &task = render_index->GetTask(task_path)) {
+      tasks.push_back(task);
+    }
+    render_index->SyncAll(&tasks, &ctx);
+    delegate->CommitResources(&render_index->GetChangeTracker());
+  }
+};
+
+PXR_NS::HdContainerDataSourceHandle make_preview_material_ds(const PXR_NS::GfVec3f &diffuse_color,
+                                                             const float displacement = 0.0f)
+{
+  using namespace PXR_NS;
+  std::vector<TfToken> param_names;
+  std::vector<HdDataSourceBaseHandle> param_values;
+  param_names.push_back(TfToken("diffuseColor"));
+  param_values.push_back(
+      HdMaterialNodeParameterSchema::Builder()
+          .SetValue(HdRetainedTypedSampledDataSource<GfVec3f>::New(diffuse_color))
+          .Build());
+  if (displacement != 0.0f) {
+    param_names.push_back(TfToken("displacement"));
+    param_values.push_back(
+        HdMaterialNodeParameterSchema::Builder()
+            .SetValue(HdRetainedTypedSampledDataSource<float>::New(displacement))
+            .Build());
+  }
+
+  HdContainerDataSourceHandle params_ds = HdRetainedContainerDataSource::New(
+      param_names.size(), param_names.data(), param_values.data());
+
+  HdContainerDataSourceHandle node_ds =
+      HdMaterialNodeSchema::Builder()
+          .SetNodeIdentifier(HdRetainedTypedSampledDataSource<TfToken>::New(
+              TfToken("UsdPreviewSurface")))
+          .SetParameters(params_ds)
+          .Build();
+
+  const TfToken node_key("/Surface");
+  HdDataSourceBaseHandle node_val = node_ds;
+  HdContainerDataSourceHandle nodes_ds =
+      HdRetainedContainerDataSource::New(1, &node_key, &node_val);
+
+  std::vector<TfToken> term_names;
+  std::vector<HdDataSourceBaseHandle> term_vals;
+  term_names.push_back(HdMaterialTerminalTokens->surface);
+  term_vals.push_back(
+      HdMaterialConnectionSchema::Builder()
+          .SetUpstreamNodePath(HdRetainedTypedSampledDataSource<TfToken>::New(node_key))
+          .SetUpstreamNodeOutputName(HdRetainedTypedSampledDataSource<TfToken>::New(
+              TfToken("surface")))
+          .Build());
+  if (displacement != 0.0f) {
+    term_names.push_back(HdMaterialTerminalTokens->displacement);
+    term_vals.push_back(
+        HdMaterialConnectionSchema::Builder()
+            .SetUpstreamNodePath(HdRetainedTypedSampledDataSource<TfToken>::New(node_key))
+            .SetUpstreamNodeOutputName(HdRetainedTypedSampledDataSource<TfToken>::New(
+                TfToken("displacement")))
+            .Build());
+  }
+  HdContainerDataSourceHandle terminals_ds = HdRetainedContainerDataSource::New(
+      term_names.size(), term_names.data(), term_vals.data());
+
+  HdContainerDataSourceHandle network_ds =
+      HdMaterialNetworkSchema::Builder()
+          .SetNodes(nodes_ds)
+          .SetTerminals(terminals_ds)
+          .Build();
+
+  const TfToken ctx_key = HdMaterialSchemaTokens->universalRenderContext;
+  HdDataSourceBaseHandle ctx_val = network_ds;
+  HdContainerDataSourceHandle mat_ds =
+      HdRetainedContainerDataSource::New(1, &ctx_key, &ctx_val);
+
+  return HdRetainedContainerDataSource::New(HdMaterialSchema::GetSchemaToken(), mat_ds);
+}
+
+PXR_NS::HdContainerDataSourceHandle make_material_bindings_ds(const PXR_NS::SdfPath &mat_path)
+{
+  using namespace PXR_NS;
+  HdContainerDataSourceHandle binding =
+      HdMaterialBindingSchema::Builder()
+          .SetPath(HdRetainedTypedSampledDataSource<SdfPath>::New(mat_path))
+          .Build();
+  const TfToken purpose = HdMaterialBindingsSchemaTokens->allPurpose;
+  HdDataSourceBaseHandle val = binding;
+  return HdRetainedContainerDataSource::New(1, &purpose, &val);
+}
+
+class MutableVec3fArrayDataSource final : public PXR_NS::HdTypedSampledDataSource<PXR_NS::VtVec3fArray> {
+ public:
+  HD_DECLARE_DATASOURCE(MutableVec3fArrayDataSource);
+
+  explicit MutableVec3fArrayDataSource(PXR_NS::VtVec3fArray value) : _value(std::move(value)) {}
+
+  void SetValue(PXR_NS::VtVec3fArray value)
+  {
+    _value = std::move(value);
+  }
+
+  PXR_NS::VtValue GetValue(Time /*shutterOffset*/) override
+  {
+    return PXR_NS::VtValue(_value);
+  }
+
+  PXR_NS::VtVec3fArray GetTypedValue(Time /*shutterOffset*/) override
+  {
+    return _value;
+  }
+
+  bool GetContributingSampleTimesForInterval(Time /*startTime*/,
+                                             Time /*endTime*/,
+                                             std::vector<Time> * /*outSampleTimes*/) override
+  {
+    return false;
+  }
+
+ private:
+  PXR_NS::VtVec3fArray _value;
+};
+
+PXR_NS::HdContainerDataSourceHandle make_cube_mesh_ds(
+    const PXR_NS::SdfPath &mat_path,
+    const PXR_NS::TfToken &subdiv_scheme,
+    const int refine_level,
+    const PXR_NS::GfVec3f &display_color,
+    MutableVec3fArrayDataSource::Handle *out_color_ds = nullptr)
+{
+  using namespace PXR_NS;
+  const VtIntArray counts = {4, 4, 4, 4, 4, 4};
+  const VtIntArray indices = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 5, 4,
+                              1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7};
+  const VtVec3fArray points = {
+      GfVec3f(-0.5f, -0.5f, -0.5f), GfVec3f(0.5f, -0.5f, -0.5f),
+      GfVec3f(0.5f, 0.5f, -0.5f),   GfVec3f(-0.5f, 0.5f, -0.5f),
+      GfVec3f(-0.5f, -0.5f, 0.5f),  GfVec3f(0.5f, -0.5f, 0.5f),
+      GfVec3f(0.5f, 0.5f, 0.5f),    GfVec3f(-0.5f, 0.5f, 0.5f),
+  };
+
+  HdContainerDataSourceHandle topo_ds =
+      HdMeshTopologySchema::Builder()
+          .SetFaceVertexCounts(HdRetainedTypedSampledDataSource<VtIntArray>::New(counts))
+          .SetFaceVertexIndices(HdRetainedTypedSampledDataSource<VtIntArray>::New(indices))
+          .SetOrientation(HdRetainedTypedSampledDataSource<TfToken>::New(HdTokens->rightHanded))
+          .Build();
+
+  HdContainerDataSourceHandle mesh_ds =
+      HdMeshSchema::Builder()
+          .SetTopology(topo_ds)
+          .SetSubdivisionScheme(HdRetainedTypedSampledDataSource<TfToken>::New(subdiv_scheme))
+          .Build();
+
+  HdContainerDataSourceHandle display_style_ds =
+      HdLegacyDisplayStyleSchema::Builder()
+          .SetRefineLevel(HdRetainedTypedSampledDataSource<int>::New(refine_level))
+          .Build();
+
+  HdContainerDataSourceHandle points_pv =
+      HdPrimvarSchema::Builder()
+          .SetPrimvarValue(HdRetainedTypedSampledDataSource<VtVec3fArray>::New(points))
+          .SetInterpolation(HdRetainedTypedSampledDataSource<TfToken>::New(
+              HdPrimvarSchemaTokens->vertex))
+          .SetRole(HdRetainedTypedSampledDataSource<TfToken>::New(HdPrimvarRoleTokens->point))
+          .Build();
+
+  VtVec3fArray colors = {display_color};
+  auto color_ds = MutableVec3fArrayDataSource::New(colors);
+  if (out_color_ds) {
+    *out_color_ds = color_ds;
+  }
+  HdContainerDataSourceHandle color_pv =
+      HdPrimvarSchema::Builder()
+          .SetPrimvarValue(color_ds)
+          .SetInterpolation(HdRetainedTypedSampledDataSource<TfToken>::New(
+              HdPrimvarSchemaTokens->constant))
+          .SetRole(HdRetainedTypedSampledDataSource<TfToken>::New(HdPrimvarRoleTokens->color))
+          .Build();
+
+  const TfToken pv_names[2] = {HdTokens->points, HdTokens->displayColor};
+  HdDataSourceBaseHandle pv_vals[2] = {points_pv, color_pv};
+  HdContainerDataSourceHandle primvars_ds =
+      HdRetainedContainerDataSource::New(2, pv_names, pv_vals);
+
+  HdContainerDataSourceHandle xform_ds =
+      HdXformSchema::Builder()
+          .SetMatrix(HdRetainedTypedSampledDataSource<GfMatrix4d>::New(GfMatrix4d(1.0)))
+          .Build();
+
+  std::vector<TfToken> names = {
+      HdMeshSchema::GetSchemaToken(),
+      HdLegacyDisplayStyleSchema::GetSchemaToken(),
+      HdPrimvarsSchema::GetSchemaToken(),
+      HdXformSchema::GetSchemaToken(),
+  };
+  std::vector<HdDataSourceBaseHandle> vals = {
+      mesh_ds,
+      display_style_ds,
+      primvars_ds,
+      xform_ds,
+  };
+  if (!mat_path.IsEmpty()) {
+    names.push_back(HdMaterialBindingsSchema::GetSchemaToken());
+    vals.push_back(make_material_bindings_ds(mat_path));
+  }
+  return HdRetainedContainerDataSource::New(names.size(), names.data(), vals.data());
+}
+
+PXR_NS::HdContainerDataSourceHandle make_geom_subset_ds(const PXR_NS::VtIntArray &face_indices,
+                                                        const PXR_NS::SdfPath &mat_path)
+{
+  using namespace PXR_NS;
+  HdContainerDataSourceHandle subset_ds =
+      HdGeomSubsetSchema::Builder()
+          .SetType(HdRetainedTypedSampledDataSource<TfToken>::New(
+              HdGeomSubsetSchemaTokens->typeFaceSet))
+          .SetIndices(HdRetainedTypedSampledDataSource<VtIntArray>::New(face_indices))
+          .Build();
+  const TfToken names[2] = {
+      HdGeomSubsetSchema::GetSchemaToken(),
+      HdMaterialBindingsSchema::GetSchemaToken(),
+  };
+  HdDataSourceBaseHandle vals[2] = {subset_ds, make_material_bindings_ds(mat_path)};
+  return HdRetainedContainerDataSource::New(2, names, vals);
+}
+
+PXR_NS::HdContainerDataSourceHandle make_instancer_ds(
+    const PXR_NS::SdfPath &proto_path,
+    const PXR_NS::VtVec3fArray &translations,
+    const PXR_NS::VtVec3fArray *scales,
+    const PXR_NS::SdfPath &instanced_by_path = PXR_NS::SdfPath())
+{
+  using namespace PXR_NS;
+  VtArray<SdfPath> protos = {proto_path};
+  VtIntArray proto_indices;
+  for (size_t i = 0; i < translations.size(); ++i) {
+    proto_indices.push_back(static_cast<int>(i));
+  }
+  HdDataSourceBaseHandle idx_elem =
+      HdRetainedTypedSampledDataSource<VtIntArray>::New(proto_indices);
+  HdVectorDataSourceHandle indices_vec = HdRetainedSmallVectorDataSource::New(1, &idx_elem);
+
+  HdContainerDataSourceHandle topo_ds =
+      HdInstancerTopologySchema::Builder()
+          .SetPrototypes(HdRetainedTypedSampledDataSource<VtArray<SdfPath>>::New(protos))
+          .SetInstanceIndices(indices_vec)
+          .Build();
+
+  std::vector<TfToken> pv_names;
+  std::vector<HdDataSourceBaseHandle> pv_vals;
+  pv_names.push_back(HdInstancerTokens->instanceTranslations);
+  pv_vals.push_back(
+      HdPrimvarSchema::Builder()
+          .SetPrimvarValue(HdRetainedTypedSampledDataSource<VtVec3fArray>::New(translations))
+          .SetInterpolation(HdRetainedTypedSampledDataSource<TfToken>::New(
+              HdPrimvarSchemaTokens->instance))
+          .Build());
+  if (scales) {
+    pv_names.push_back(HdInstancerTokens->instanceScales);
+    pv_vals.push_back(
+        HdPrimvarSchema::Builder()
+            .SetPrimvarValue(HdRetainedTypedSampledDataSource<VtVec3fArray>::New(*scales))
+            .SetInterpolation(HdRetainedTypedSampledDataSource<TfToken>::New(
+                HdPrimvarSchemaTokens->instance))
+            .Build());
+  }
+  HdContainerDataSourceHandle primvars_ds =
+      HdRetainedContainerDataSource::New(pv_names.size(), pv_names.data(), pv_vals.data());
+
+  HdContainerDataSourceHandle xform_ds =
+      HdXformSchema::Builder()
+          .SetMatrix(HdRetainedTypedSampledDataSource<GfMatrix4d>::New(GfMatrix4d(1.0)))
+          .Build();
+
+  std::vector<TfToken> names = {
+      HdInstancerTopologySchema::GetSchemaToken(),
+      HdPrimvarsSchema::GetSchemaToken(),
+      HdXformSchema::GetSchemaToken(),
+  };
+  std::vector<HdDataSourceBaseHandle> vals = {topo_ds, primvars_ds, xform_ds};
+  if (!instanced_by_path.IsEmpty()) {
+    VtArray<SdfPath> parent_paths = {instanced_by_path};
+    HdContainerDataSourceHandle instanced_by_ds =
+        HdInstancedBySchema::Builder()
+            .SetPaths(HdRetainedTypedSampledDataSource<VtArray<SdfPath>>::New(parent_paths))
+            .Build();
+    names.push_back(HdInstancedBySchema::GetSchemaToken());
+    vals.push_back(instanced_by_ds);
+  }
+  return HdRetainedContainerDataSource::New(names.size(), names.data(), vals.data());
+}
+
+}  // namespace
+
+TEST(HydraDeterminism, GeomSubsetsShaderRefCountAndConcurrentSync)
+{
+  using namespace PXR_NS;
+  RetainedHydraHarness h;
+
+  const SdfPath mat_base("/Mat/Base");
+  const SdfPath mat_sub_a("/Mat/SubA");
+  const SdfPath mat_sub_b("/Mat/SubB");
+  const SdfPath mesh_path("/World/SubsetMesh");
+  const SdfPath subset_path("/World/SubsetMesh/Sub0");
+
+  h.scene_index->AddPrims({
+      {mat_base, HdPrimTypeTokens->material, make_preview_material_ds(GfVec3f(0.8f, 0.2f, 0.1f))},
+      {mat_sub_a, HdPrimTypeTokens->material, make_preview_material_ds(GfVec3f(0.1f, 0.8f, 0.2f))},
+      {mat_sub_b, HdPrimTypeTokens->material, make_preview_material_ds(GfVec3f(0.1f, 0.2f, 0.9f))},
+  });
+  h.sync_all();
+
+  auto *sprim_base = static_cast<const HdCycles::HdCyclesMaterial *>(
+      h.render_index->GetSprim(HdPrimTypeTokens->material, mat_base));
+  auto *sprim_a = static_cast<const HdCycles::HdCyclesMaterial *>(
+      h.render_index->GetSprim(HdPrimTypeTokens->material, mat_sub_a));
+  auto *sprim_b = static_cast<const HdCycles::HdCyclesMaterial *>(
+      h.render_index->GetSprim(HdPrimTypeTokens->material, mat_sub_b));
+  EXPECT_TRUE(sprim_base && sprim_a && sprim_b);
+  if (!sprim_base || !sprim_a || !sprim_b) {
+    return;
+  }
+
+  Shader *shader_base = sprim_base->GetCyclesShader();
+  Shader *shader_a = sprim_a->GetCyclesShader();
+  Shader *shader_b = sprim_b->GetCyclesShader();
+  EXPECT_TRUE(shader_base && shader_a && shader_b);
+  EXPECT_NE(shader_base, shader_a);
+  EXPECT_NE(shader_a, shader_b);
+
+  const int base_rc0 = shader_base->reference_count();
+  const int sub_a_rc0 = shader_a->reference_count();
+  const int sub_b_rc0 = shader_b->reference_count();
+  EXPECT_EQ(base_rc0, 0);
+  EXPECT_EQ(sub_a_rc0, 0);
+  EXPECT_EQ(sub_b_rc0, 0);
+
+  /* Sync 1: single mesh with geomSubset bound to Mat/SubA. */
+  h.scene_index->AddPrims({
+      {mesh_path,
+       HdPrimTypeTokens->mesh,
+       make_cube_mesh_ds(mat_base, PxOsdOpenSubdivTokens->none, 0, GfVec3f(1, 1, 1))},
+      {subset_path, HdPrimTypeTokens->geomSubset, make_geom_subset_ds({0, 1, 2}, mat_sub_a)},
+  });
+  h.sync_all();
+
+  EXPECT_EQ(shader_base->reference_count(), base_rc0 + 1);
+  EXPECT_EQ(shader_a->reference_count(), sub_a_rc0 + 1);
+  EXPECT_EQ(shader_b->reference_count(), sub_b_rc0);
+
+  /* Sync 2: rebind geomSubset from Mat/SubA -> Mat/SubB and dirty topology. */
+  h.scene_index->AddPrims({
+      {subset_path, HdPrimTypeTokens->geomSubset, make_geom_subset_ds({0, 1, 2}, mat_sub_b)},
+  });
+  h.scene_index->DirtyPrims({{mesh_path, HdDataSourceLocatorSet(HdMeshSchema::GetTopologyLocator())}});
+  h.sync_all();
+
+  EXPECT_EQ(shader_base->reference_count(), base_rc0 + 1);
+  EXPECT_EQ(shader_a->reference_count(), sub_a_rc0);
+  EXPECT_EQ(shader_b->reference_count(), sub_b_rc0 + 1);
+
+  /* Remove mesh + flush deferred nodes: refcounts must return to exact baseline. */
+  h.scene_index->RemovePrims({subset_path, mesh_path});
+  h.sync_all();
+
+  EXPECT_EQ(shader_base->reference_count(), base_rc0);
+  EXPECT_EQ(shader_a->reference_count(), sub_a_rc0);
+  EXPECT_EQ(shader_b->reference_count(), sub_b_rc0);
+
+  /* Concurrent multi-mesh sync sharing subset shaders across TBB workers. */
+  constexpr int kNumMeshes = 16;
+  HdRetainedSceneIndex::AddedPrimEntries add_entries;
+  for (int i = 0; i < kNumMeshes; ++i) {
+    const SdfPath mp("/World/ParMesh_" + std::to_string(i));
+    const SdfPath sp = mp.AppendChild(TfToken("Sub0"));
+    add_entries.push_back(
+        {mp,
+         HdPrimTypeTokens->mesh,
+         make_cube_mesh_ds(mat_base, PxOsdOpenSubdivTokens->none, 0, GfVec3f(1, 1, 1))});
+    add_entries.push_back(
+        {sp, HdPrimTypeTokens->geomSubset, make_geom_subset_ds({0, 1}, (i % 2 == 0) ? mat_sub_a : mat_sub_b)});
+  }
+  h.scene_index->AddPrims(add_entries);
+  h.sync_all();
+
+  EXPECT_EQ(shader_base->reference_count(), base_rc0 + kNumMeshes);
+  EXPECT_EQ(shader_a->reference_count(), sub_a_rc0 + kNumMeshes / 2);
+  EXPECT_EQ(shader_b->reference_count(), sub_b_rc0 + kNumMeshes / 2);
+
+  /* Swap every mesh's subset material concurrently. */
+  HdRetainedSceneIndex::AddedPrimEntries swap_entries;
+  HdSceneIndexObserver::DirtiedPrimEntries dirty_entries;
+  for (int i = 0; i < kNumMeshes; ++i) {
+    const SdfPath mp("/World/ParMesh_" + std::to_string(i));
+    const SdfPath sp = mp.AppendChild(TfToken("Sub0"));
+    swap_entries.push_back(
+        {sp, HdPrimTypeTokens->geomSubset, make_geom_subset_ds({0, 1}, (i % 2 == 0) ? mat_sub_b : mat_sub_a)});
+    dirty_entries.push_back({mp, HdDataSourceLocatorSet(HdMeshSchema::GetTopologyLocator())});
+  }
+  h.scene_index->AddPrims(swap_entries);
+  h.scene_index->DirtyPrims(dirty_entries);
+  h.sync_all();
+
+  EXPECT_EQ(shader_base->reference_count(), base_rc0 + kNumMeshes);
+  EXPECT_EQ(shader_a->reference_count(), sub_a_rc0 + kNumMeshes / 2);
+  EXPECT_EQ(shader_b->reference_count(), sub_b_rc0 + kNumMeshes / 2);
+
+  /* Remove all parallel meshes and verify zero leaked refcounts. */
+  HdSceneIndexObserver::RemovedPrimEntries rem_entries;
+  for (int i = 0; i < kNumMeshes; ++i) {
+    rem_entries.push_back({SdfPath("/World/ParMesh_" + std::to_string(i))});
+  }
+  h.scene_index->RemovePrims(rem_entries);
+  h.sync_all();
+
+  EXPECT_EQ(shader_base->reference_count(), base_rc0);
+  EXPECT_EQ(shader_a->reference_count(), sub_a_rc0);
+  EXPECT_EQ(shader_b->reference_count(), sub_b_rc0);
+}
+
+TEST(HydraDeterminism, InstancerSyncPrimvarsClearsRemovedPrimvars)
+{
+  using namespace PXR_NS;
+  RetainedHydraHarness h;
+
+  const SdfPath inst_path("/World/Inst");
+  const SdfPath proto_path("/World/Proto");
+
+  const VtVec3fArray translations = {GfVec3f(10.0f, 0.0f, 0.0f)};
+  const VtVec3fArray scales = {GfVec3f(2.0f, 3.0f, 4.0f)};
+
+  h.scene_index->AddPrims({
+      {inst_path, HdPrimTypeTokens->instancer, make_instancer_ds(proto_path, translations, &scales)},
+  });
+  HdInstancer::_SyncInstancerAndParents(*h.render_index, inst_path);
+
+  auto *instancer = static_cast<HdCycles::HdCyclesInstancer *>(
+      h.render_index->GetInstancer(inst_path));
+  EXPECT_NE(instancer, nullptr);
+  if (!instancer) {
+    return;
+  }
+
+  const VtMatrix4dArray xf1 = instancer->ComputeInstanceTransforms(proto_path);
+  EXPECT_EQ(xf1.size(), 1u);
+  if (xf1.size() == 1u) {
+    EXPECT_NEAR(xf1[0][0][0], 2.0, 1e-5);
+    EXPECT_NEAR(xf1[0][1][1], 3.0, 1e-5);
+    EXPECT_NEAR(xf1[0][2][2], 4.0, 1e-5);
+    EXPECT_NEAR(xf1[0][3][0], 10.0, 1e-5);
+  }
+
+  /* Remove instanceScales primvar and re-sync. */
+  h.scene_index->AddPrims({
+      {inst_path, HdPrimTypeTokens->instancer, make_instancer_ds(proto_path, translations, nullptr)},
+  });
+  h.scene_index->DirtyPrims({{inst_path, HdDataSourceLocatorSet(HdPrimvarsSchema::GetDefaultLocator())}});
+  HdInstancer::_SyncInstancerAndParents(*h.render_index, inst_path);
+
+  const VtMatrix4dArray xf2 = instancer->ComputeInstanceTransforms(proto_path);
+  EXPECT_EQ(xf2.size(), 1u);
+  if (xf2.size() == 1u) {
+    EXPECT_NEAR(xf2[0][0][0], 1.0, 1e-5);
+    EXPECT_NEAR(xf2[0][1][1], 1.0, 1e-5);
+    EXPECT_NEAR(xf2[0][2][2], 1.0, 1e-5);
+    EXPECT_NEAR(xf2[0][3][0], 10.0, 1e-5);
+  }
+}
+
+TEST(HydraDeterminism, InstancerParentSyncedViaInstancedBySchema)
+{
+  using namespace PXR_NS;
+  RetainedHydraHarness h;
+
+  const SdfPath parent_path("/World/ParentInst");
+  const SdfPath child_path("/World/ChildInst");
+  const SdfPath proto_path("/World/Proto");
+
+  const VtVec3fArray parent_translations = {GfVec3f(100.0f, 0.0f, 0.0f)};
+  const VtVec3fArray child_translations = {GfVec3f(5.0f, 0.0f, 0.0f)};
+
+  /* Add child initially without instancedBy and sync it so GetParentId() is empty;
+   * then publish HdInstancedBySchema pointing to the unsynced parent instancer. */
+  h.scene_index->AddPrims({
+      {parent_path,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds(child_path, parent_translations, nullptr)},
+      {child_path,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds(proto_path, child_translations, nullptr)},
+  });
+  HdInstancer::_SyncInstancerAndParents(*h.render_index, child_path);
+
+  auto *child_instancer = static_cast<HdCycles::HdCyclesInstancer *>(
+      h.render_index->GetInstancer(child_path));
+  EXPECT_NE(child_instancer, nullptr);
+  if (!child_instancer) {
+    return;
+  }
+  EXPECT_TRUE(child_instancer->GetParentId().IsEmpty());
+
+  /* Now attach HdInstancedBySchema on child pointing to parent (parent still unsynced). */
+  h.scene_index->AddPrims({
+      {child_path,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds(proto_path, child_translations, nullptr, parent_path)},
+  });
+
+  const VtMatrix4dArray xf = child_instancer->ComputeInstanceTransforms(proto_path);
+  EXPECT_EQ(xf.size(), 1u);
+  if (xf.size() == 1u) {
+    /* Composed world transform must include parent's +100 translation + child's +5 = +105. */
+    EXPECT_NEAR(xf[0][3][0], 105.0, 1e-5);
+  }
+}
+
+TEST(HydraDeterminism, SubdivisionAndDisplacementPrimvarOnlyDirtyRetainsGeometry)
+{
+  using namespace PXR_NS;
+  RetainedHydraHarness h;
+
+  const SdfPath subd_path("/World/SubdCube");
+  MutableVec3fArrayDataSource::Handle subd_color_ds;
+  h.scene_index->AddPrims({
+      {subd_path,
+       HdPrimTypeTokens->mesh,
+       make_cube_mesh_ds(SdfPath(),
+                         PxOsdOpenSubdivTokens->catmullClark,
+                         2,
+                         GfVec3f(0.8f, 0.2f, 0.2f),
+                         &subd_color_ds)},
+  });
+  h.sync_all();
+
+  Mesh *subd_mesh = nullptr;
+  for (Geometry *g : h.scene()->geometry) {
+    if (g->is_mesh() && g->name == ustring(subd_path.GetString())) {
+      subd_mesh = static_cast<Mesh *>(g);
+      break;
+    }
+  }
+  EXPECT_NE(subd_mesh, nullptr);
+  if (!subd_mesh) {
+    return;
+  }
+  EXPECT_EQ(subd_mesh->get_subdivision_type(), Mesh::SUBDIVISION_CATMULL_CLARK);
+  EXPECT_EQ(subd_mesh->get_num_subd_faces(), 6u);
+  Attribute *subd_p_before = subd_mesh->subd_attributes.find(ATTR_STD_POSITION);
+  EXPECT_TRUE(subd_p_before && subd_p_before->size == 8);
+
+  /* Sync 2: edit ONLY displayColor primvar and dirty ONLY displayColor (DirtyPrimvar, NOT topology/points). */
+  subd_color_ds->SetValue({GfVec3f(0.2f, 0.9f, 0.3f)});
+  h.scene_index->DirtyPrims(
+      {{subd_path,
+        HdDataSourceLocatorSet(HdPrimvarsSchema::GetDefaultLocator().Append(HdTokens->displayColor))}});
+  h.sync_all();
+
+  EXPECT_EQ(subd_mesh->get_subdivision_type(), Mesh::SUBDIVISION_CATMULL_CLARK);
+  EXPECT_EQ(subd_mesh->get_num_subd_faces(), 6u);
+  Attribute *subd_p_after = subd_mesh->subd_attributes.find(ATTR_STD_POSITION);
+  EXPECT_TRUE(subd_p_after && subd_p_after->size == 8);
+  if (subd_p_after && subd_p_after->size == 8) {
+    const packed_float3 *verts = subd_p_after->data<packed_float3>();
+    EXPECT_NEAR(verts[0].x, -0.5f, 1e-5f);
+    EXPECT_NEAR(verts[0].y, -0.5f, 1e-5f);
+    EXPECT_NEAR(verts[0].z, -0.5f, 1e-5f);
+  }
+
+  /* Also verify non-subdivided mesh with true displacement shader. */
+  const SdfPath disp_mat_path("/Mat/TrueDisp");
+  const SdfPath disp_mesh_path("/World/DispCube");
+  h.scene_index->AddPrims({
+      {disp_mat_path,
+       HdPrimTypeTokens->material,
+       make_preview_material_ds(GfVec3f(0.5f, 0.5f, 0.5f), 0.25f)},
+  });
+  h.sync_all();
+  auto *disp_mat = static_cast<const HdCycles::HdCyclesMaterial *>(
+      h.render_index->GetSprim(HdPrimTypeTokens->material, disp_mat_path));
+  EXPECT_TRUE(disp_mat && disp_mat->GetCyclesShader());
+  if (disp_mat && disp_mat->GetCyclesShader()) {
+    const HdCycles::SceneLock lock(h.hd_session());
+    disp_mat->GetCyclesShader()->set_displacement_method(DISPLACE_TRUE);
+    disp_mat->GetCyclesShader()->tag_update(lock.scene);
+  }
+
+  MutableVec3fArrayDataSource::Handle disp_color_ds;
+  h.scene_index->AddPrims({
+      {disp_mesh_path,
+       HdPrimTypeTokens->mesh,
+       make_cube_mesh_ds(disp_mat_path,
+                         PxOsdOpenSubdivTokens->none,
+                         0,
+                         GfVec3f(0.5f, 0.5f, 0.5f),
+                         &disp_color_ds)},
+  });
+  h.sync_all();
+
+  Mesh *disp_mesh = nullptr;
+  for (Geometry *g : h.scene()->geometry) {
+    if (g->is_mesh() && g->name == ustring(disp_mesh_path.GetString())) {
+      disp_mesh = static_cast<Mesh *>(g);
+      break;
+    }
+  }
+  EXPECT_NE(disp_mesh, nullptr);
+  if (!disp_mesh) {
+    return;
+  }
+  EXPECT_TRUE(disp_mesh->has_true_displacement());
+  EXPECT_EQ(disp_mesh->num_triangles(), 12u);
+  EXPECT_EQ(disp_mesh->num_verts(), 8u);
+
+  /* Dirty ONLY displayColor (DirtyPrimvar) on the true-displacement mesh. */
+  disp_color_ds->SetValue({GfVec3f(0.9f, 0.1f, 0.9f)});
+  h.scene_index->DirtyPrims(
+      {{disp_mesh_path,
+        HdDataSourceLocatorSet(HdPrimvarsSchema::GetDefaultLocator().Append(HdTokens->displayColor))}});
+  h.sync_all();
+
+  EXPECT_EQ(disp_mesh->num_triangles(), 12u);
+  EXPECT_EQ(disp_mesh->num_verts(), 8u);
+}
+
+TEST(HydraDeterminism, KernelLoadGuardAndRenderPassSkipsResetDuringKernelLoad)
+{
+  using namespace PXR_NS;
+  RetainedHydraHarness h;
+  Scene *scene = h.scene();
+  Session *session = h.hd_session()->session;
+
+  EXPECT_FALSE(scene->is_loading_kernels());
+
+  HdRenderPassSharedPtr render_pass =
+      h.delegate->CreateRenderPass(h.render_index.get(), h.collection);
+  EXPECT_TRUE(render_pass != nullptr);
+  if (!render_pass) {
+    return;
+  }
+
+  HdRenderPassStateSharedPtr pass_state = std::make_shared<HdRenderPassState>();
+  pass_state->SetViewport(GfVec4d(0.0, 0.0, 64.0, 64.0));
+
+  /* 1. Normal scope: loading_kernels_ is true and mutex is unlocked inside guard;
+   * HdCyclesRenderPass::_Execute must NOT trigger a full reset during this window. */
+  unsigned int cam_before = 0;
+  unsigned int full_before = 0;
+  HdCycles::GetResetCounts(cam_before, full_before);
+
+  scene->mutex.lock();
+  {
+    const Scene::ScopedKernelLoadGuard guard(scene);
+    EXPECT_TRUE(scene->is_loading_kernels());
+
+    /* Mutex must be unlocked during load_kernels(). */
+    const bool locked_during_guard = scene->mutex.try_lock();
+    EXPECT_TRUE(locked_during_guard);
+    if (locked_during_guard) {
+      scene->mutex.unlock();
+    }
+
+    /* Execute render pass during the load_kernels() unlock window. */
+    render_pass->Execute(pass_state, {});
+
+    unsigned int cam_during = 0;
+    unsigned int full_during = 0;
+    HdCycles::GetResetCounts(cam_during, full_during);
+    EXPECT_EQ(full_during, full_before);
+    EXPECT_EQ(cam_during, cam_before);
+  }
+  /* After guard exits: loading_kernels_ is false and mutex is held again. */
+  EXPECT_FALSE(scene->is_loading_kernels());
+  scene->mutex.unlock();
+
+  /* 2. Early-return unwind resets loading_kernels_ to false and re-locks mutex. */
+  auto early_return_fn = [scene]() {
+    const Scene::ScopedKernelLoadGuard guard(scene);
+    EXPECT_TRUE(scene->is_loading_kernels());
+    return;
+  };
+  scene->mutex.lock();
+  early_return_fn();
+  EXPECT_FALSE(scene->is_loading_kernels());
+  scene->mutex.unlock();
+
+  /* 3. Exception unwind resets loading_kernels_ to false and re-locks mutex. */
+  scene->mutex.lock();
+  bool caught = false;
+  try {
+    const Scene::ScopedKernelLoadGuard guard(scene);
+    EXPECT_TRUE(scene->is_loading_kernels());
+    throw std::runtime_error("simulated kernel load failure");
+  }
+  catch (const std::runtime_error &) {
+    caught = true;
+  }
+  EXPECT_TRUE(caught);
+  EXPECT_FALSE(scene->is_loading_kernels());
+  scene->mutex.unlock();
+
+  /* 4. Attribution control: once loading_kernels_ is false, _Execute on the dirty
+   * scene DOES trigger the expected full reset. */
+  render_pass->Execute(pass_state, {});
+  unsigned int cam_after = 0;
+  unsigned int full_after = 0;
+  HdCycles::GetResetCounts(cam_after, full_after);
+  EXPECT_EQ(full_after, full_before + 1);
+  session->cancel(true);
+}
+
+TEST(HydraDeterminism, ThreadSafeNeedAttributeForGeometrySnapshot)
+{
+  const SessionParams params = make_cpu_headless_params();
+  if (params.device.type == DEVICE_NONE) {
+    return;
+  }
+
+  HdCycles::HdCyclesSession hd_session(params);
+  Scene *scene = hd_session.session->scene.get();
+
+  Shader *mesh_shader = nullptr;
+  Shader *global_shader = nullptr;
+  Mesh *mesh = nullptr;
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    mesh_shader = make_diffuse_shader(scene, "/World/MeshShader", make_float3(0.5f, 0.5f, 0.5f));
+    mesh_shader->attributes.add(ATTR_STD_UV);
+    mesh_shader->attributes.add(ustring("custom_mesh_attr"));
+
+    global_shader = make_constant_bg_shader(
+        scene, "/World/GlobalShader", make_float3(0.2f, 0.2f, 0.2f));
+    global_shader->global_attributes.add(ustring("global_raycast_attr"));
+
+    mesh = make_triangle_mesh(scene, "/World/AttrMesh", mesh_shader);
+    hd_session.RefreshGlobalAttributesLocked(scene);
+  }
+
+  /* Query geometry shader attributes and global shader attributes via snapshot. */
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_NONE));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ustring()));
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_UV));
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ustring("custom_mesh_attr")));
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ustring("global_raycast_attr")));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ustring("nonexistent_attr")));
+
+  /* Verify PASS_UV global standard attribute even when geom's own shader drops ATTR_STD_UV. */
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    mesh_shader->attributes.clear();
+    mesh_shader->attributes.add(ustring("custom_mesh_attr"));
+    hd_session.RefreshGlobalAttributesLocked(scene);
+  }
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_UV));
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    Pass *uv_pass = scene->create_node<Pass>();
+    uv_pass->set_type(PASS_UV);
+    uv_pass->set_name(ustring("uv"));
+    hd_session.MarkGlobalAttributesDirty();
+    hd_session.EnsureGlobalAttributesLocked(scene);
+  }
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_UV));
+
+  /* Verify snapshot updates when a global shader's global_attributes change. */
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    global_shader->global_attributes.clear();
+    global_shader->global_attributes.add(ustring("global_raycast_attr_v2"));
+    hd_session.MarkGlobalAttributesDirty();
+    hd_session.EnsureGlobalAttributesLocked(scene);
+  }
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ustring("global_raycast_attr")));
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ustring("global_raycast_attr_v2")));
+
+  /* Concurrency check: parallel Phase-2 readers query NeedAttributeForGeometry while
+   * a writer mutates scene->shaders under SceneLock and refreshes the snapshot. */
+  std::atomic<bool> stop{false};
+  std::atomic<int> reader_errors{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        if (!hd_session.NeedAttributeForGeometry(mesh, ustring("custom_mesh_attr"))) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_UV)) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (hd_session.NeedAttributeForGeometry(mesh, ustring("never_requested"))) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        (void)hd_session.NeedAttributeForGeometry(mesh, ustring("global_raycast_attr_v2"));
+      }
+    });
+  }
+
+  for (int iter = 0; iter < 64; ++iter) {
+    const HdCycles::SceneLock lock(&hd_session);
+    Shader *extra = make_diffuse_shader(
+        scene, ("/World/ChurnShader_" + std::to_string(iter)).c_str(), make_float3(0.1f, 0.1f, 0.1f));
+    extra->global_attributes.add(ustring("churn_attr_" + std::to_string(iter % 4)));
+    hd_session.RefreshGlobalAttributesLocked(scene);
+  }
+  stop.store(true, std::memory_order_release);
+  for (std::thread &th : readers) {
+    th.join();
+  }
+  EXPECT_EQ(reader_errors.load(), 0);
 }
 
 #endif /* CYCLES_HAS_HYDRA_SESSION */

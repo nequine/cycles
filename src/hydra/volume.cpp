@@ -30,9 +30,12 @@ HdDirtyBits HdCyclesVolume::GetInitialDirtyBitsMask() const
   return bits;
 }
 
-void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
+void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate,
+                              HdCyclesSession * /*session*/,
+                              HdDirtyBits dirtyBits,
+                              bool &rebuild)
 {
-  Scene *const scene = (Scene *)_geom->get_owner();
+  _needsMergeGrids = false;
 
   /* USD/Hydra convention is that volume density is in object space. */
   _geom->set_object_space(true);
@@ -67,9 +70,19 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
       }
     }
 
-    _geom->merge_grids(scene);
+    /* Defer merge_grids(scene) (which registers merged velocity grids with
+     * scene->image_manager) to Phase-3 PopulatePostLocked() under SceneLock. */
+    _needsMergeGrids = true;
 
     rebuild = true;
+  }
+}
+
+void HdCyclesVolume::PopulatePostLocked(Scene *scene)
+{
+  if (_needsMergeGrids) {
+    _needsMergeGrids = false;
+    _geom->merge_grids(scene);
   }
 }
 

@@ -98,7 +98,20 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     return;  // Something went wrong and cannot continue without recreating the session
   }
 
+  /* Avoid acquiring scene->mutex during Scene::device_update()'s load_kernels()
+   * unlock window, which would otherwise look like an idle scene and fire a
+   * spurious session->reset(). */
+  if (scene->is_loading_kernels()) {
+    session->draw();
+    return;
+  }
+
   if (scene->mutex.try_lock()) {
+    if (scene->is_loading_kernels()) {
+      scene->mutex.unlock();
+      session->draw();
+      return;
+    }
     auto *const renderDelegate = static_cast<HdCyclesDelegate *>(
         GetRenderIndex()->GetRenderDelegate());
 

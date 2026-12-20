@@ -1516,11 +1516,13 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
         if (session->ReleaseSharedShader(oldDigest, oldShader) && !session->keep_nodes) {
           lock.scene->delete_node(oldShader);
           session->MarkSceneOrderDirty();
+          session->MarkGlobalAttributesDirty();
         }
       }
       else if (!session->keep_nodes) {
         lock.scene->delete_node(oldShader);
         session->MarkSceneOrderDirty();
+        session->MarkGlobalAttributesDirty();
       }
     };
 
@@ -1548,10 +1550,12 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
             session->MarkSceneOrderDirty();
             _shaderDigest = digest;
             _shader->tag_update(lock.scene);
+            session->MarkGlobalAttributesDirty();
           }
         }
         else {
           _shader->tag_update(lock.scene);
+          session->MarkGlobalAttributesDirty();
         }
         needRebuild = false;
       }
@@ -1623,6 +1627,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
           _shader->tag_update(lock.scene);
           session->RegisterSharedShader(digest, _shader);
           session->MarkSceneOrderDirty();
+          session->MarkGlobalAttributesDirty();
           _shaderDigest = digest;
           _shaderShared = true;
         }
@@ -1636,6 +1641,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
           newShader->tag_update(lock.scene);
           session->RegisterSharedShader(digest, newShader);
           session->MarkSceneOrderDirty();
+          session->MarkGlobalAttributesDirty();
           _shader = newShader;
           _shaderDigest = digest;
           _shaderShared = true;
@@ -1653,6 +1659,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
         }
         _shader->set_graph(std::move(graph));
         _shader->tag_update(lock.scene);
+        session->MarkGlobalAttributesDirty();
       }
     }
   }
@@ -2295,10 +2302,12 @@ void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
   if (_shaderShared) {
     if (session->ReleaseSharedShader(_shaderDigest, _shader) && !keep_nodes) {
       session->DeleteNode(_shader);
+      session->MarkGlobalAttributesDirty();
     }
   }
   else if (!keep_nodes) {
     session->DeleteNode(_shader);
+    session->MarkGlobalAttributesDirty();
   }
   _shader = nullptr;
   _shaderDigest.clear();

@@ -346,6 +346,12 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         ->TrackMaterialBinding(_geom, Base::GetMaterialId());
   }
 
+  PopulateShadersLocked(sceneDelegate, *dirtyBits, lock.scene);
+
+  /* Ensure the thread-safe global attribute snapshot reflects any shader, pass,
+   * or integrator changes before Phase-2 workers run Populate() unlocked. */
+  static_cast<HdCyclesSession *>(renderParam)->EnsureGlobalAttributesLocked(lock.scene);
+
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
       HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
   {
@@ -567,13 +573,15 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   // Must happen after material ID update, so that attribute decisions can be made
   // based on it (e.g. check whether an attribute is actually needed)
   bool rebuild = false;
-  Populate(sceneDelegate, *dirtyBits, rebuild);
+  Populate(sceneDelegate, static_cast<HdCyclesSession *>(renderParam), *dirtyBits, rebuild);
 
   // Phase 3: manager notifications under the scene mutex — the light
   // tree update a linking change implies, and the geometry/object
   // modified tags the device update reads at CommitResources.
   {
     const SceneLock lock(renderParam);
+
+    PopulatePostLocked(lock.scene);
 
     if (linking_changed) {
       /* The light tree stores receiver/blocker set memberships, so

@@ -57,40 +57,51 @@ void HdCyclesInstancer::SyncPrimvars()
     }
   };
 
-  /* Atelier patch: hold _stateLock for the writes — unlocked rprim
-   * workers may be inside ComputeInstanceTransforms right now. */
-  std::lock_guard<std::mutex> lock(_stateLock);
+  /* Read into fresh local arrays unlocked so removed primvars do not leave
+   * stale state behind and scene-index reads stay out of _stateLock. */
+  VtVec3fArray translate;
+  VtVec4fArray rotate;
+  VtVec3fArray scale;
+  VtMatrix4dArray instanceTransform;
 
-  read_array_primvar(HdInstancerTokens->instanceTranslations, _translate);
-  read_array_primvar(HdInstancerTokens->instanceScales, _scale);
-  read_array_primvar(HdInstancerTokens->instanceTransforms, _instanceTransform);
+  read_array_primvar(HdInstancerTokens->instanceTranslations, translate);
+  read_array_primvar(HdInstancerTokens->instanceScales, scale);
+  read_array_primvar(HdInstancerTokens->instanceTransforms, instanceTransform);
 
   /* Accept different array types for quaternions. */
   if (HdPrimvarSchema pv = primvars.GetPrimvar(HdInstancerTokens->instanceRotations)) {
     if (auto valueDs = pv.GetPrimvarValue()) {
       const VtValue v = valueDs->GetValue(0.0f);
       if (v.IsHolding<VtVec4fArray>()) {
-        _rotate = v.UncheckedGet<VtVec4fArray>();
+        rotate = v.UncheckedGet<VtVec4fArray>();
       }
       else if (v.IsHolding<VtQuatfArray>()) {
         const VtQuatfArray &src = v.UncheckedGet<VtQuatfArray>();
-        _rotate.clear();
-        _rotate.reserve(src.size());
+        rotate.reserve(src.size());
         for (const GfQuatf &q : src) {
           const GfVec3f &im = q.GetImaginary();
-          _rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
+          rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
         }
       }
       else if (v.IsHolding<VtQuathArray>()) {
         const VtQuathArray &src = v.UncheckedGet<VtQuathArray>();
-        _rotate.clear();
-        _rotate.reserve(src.size());
+        rotate.reserve(src.size());
         for (const GfQuath &q : src) {
           const GfVec3h &im = q.GetImaginary();
-          _rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
+          rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
         }
       }
     }
+  }
+
+  /* Atelier patch: hold _stateLock for the atomic swap — unlocked rprim
+   * workers may be inside ComputeInstanceTransforms right now. */
+  {
+    std::lock_guard<std::mutex> lock(_stateLock);
+    _translate = std::move(translate);
+    _rotate = std::move(rotate);
+    _scale = std::move(scale);
+    _instanceTransform = std::move(instanceTransform);
   }
 
   sceneDelegate->GetRenderIndex().GetChangeTracker().MarkInstancerClean(id);
@@ -205,7 +216,12 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
     parentId = GetParentId();
   }
 
-  if (!parentId.IsEmpty()) {
+  if (!parentId.IsEmpty() && parentId != id) {
+    /* A parent instancer discovered via HdInstancedBySchema may not have been
+     * synced yet when GetParentId() was empty or pointed elsewhere. */
+    if (parentId != GetParentId()) {
+      HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), parentId);
+    }
     auto *const parentInstancer = static_cast<HdCyclesInstancer *>(
         sceneDelegate->GetRenderIndex().GetInstancer(parentId));
     if (parentInstancer) {

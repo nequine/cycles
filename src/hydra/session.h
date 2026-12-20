@@ -6,12 +6,14 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "util/param.h"
 #include "util/set.h"
 #include "util/thread.h"
 
 #include <pxr/imaging/hd/renderDelegate.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -101,6 +103,37 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   }
 
   void CanonicalizeSceneOrder();
+
+  /* Thread-safe global attribute snapshot for Phase-2 unlocked Rprim Populate().
+   * Refreshed under SceneLock whenever shaders, passes, or motion settings change
+   * so Phase-2 workers never walk scene->shaders unlocked. */
+  void MarkGlobalAttributesDirty()
+  {
+    _globalAttrsDirty.store(true, std::memory_order_release);
+  }
+
+  bool AreGlobalAttributesDirty() const
+  {
+    return _globalAttrsDirty.load(std::memory_order_acquire);
+  }
+
+  /* Must be called with SceneLock held. Rebuilds the snapshot unconditionally. */
+  void RefreshGlobalAttributesLocked(const CCL_NS::Scene *scene);
+
+  /* Phase-1 SceneLock fast path: rebuilds only when dirty. */
+  void EnsureGlobalAttributesLocked(const CCL_NS::Scene *scene)
+  {
+    if (_globalAttrsDirty.load(std::memory_order_acquire)) {
+      RefreshGlobalAttributesLocked(scene);
+    }
+  }
+
+  /* Thread-safe query for Phase-2 Populate(). Checks the global attribute snapshot
+   * and geom->get_used_shaders() without walking scene->shaders or taking Scene::mutex. */
+  bool NeedAttributeForGeometry(const CCL_NS::Geometry *geom,
+                                CCL_NS::AttributeStandard std) const;
+  bool NeedAttributeForGeometry(const CCL_NS::Geometry *geom,
+                                CCL_NS::ustring name) const;
 
   void IncrementTileWriteSerial()
   {
@@ -198,6 +231,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
    * thread mutates (SyncAovBindings on AOV resync, RemoveAovBinding in
    * HdCyclesRenderBuffer::Finalize). */
   mutable std::mutex _aovMutex;
+
+  struct GlobalAttrSnapshot;
+  mutable std::mutex _globalAttrsMutex;
+  std::shared_ptr<const GlobalAttrSnapshot> _globalAttrSnapshot;
+  std::atomic<bool> _globalAttrsDirty{true};
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

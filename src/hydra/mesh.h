@@ -13,6 +13,8 @@
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
+class HdCyclesMaterial;
+
 class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh> {
  public:
   HdCyclesMesh(const PXR_NS::SdfPath &rprimId);
@@ -31,18 +33,25 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
    * Populate (the commit, scene mutex held by the caller). Everything
    * Gather read is stashed in _gathered. */
   void Gather(PXR_NS::HdSceneDelegate *sceneDelegate,
-              PXR_NS::HdDirtyBits dirtyBits);
+              PXR_NS::HdDirtyBits dirtyBits) override;
+
+  void PopulateShadersLocked(PXR_NS::HdSceneDelegate *sceneDelegate,
+                             PXR_NS::HdDirtyBits dirtyBits,
+                             CCL_NS::Scene *scene) override;
 
   void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
+                HdCyclesSession *session,
                 PXR_NS::HdDirtyBits dirtyBits,
                 bool &rebuild) override;
+
+  void PopulatePostLocked(CCL_NS::Scene *scene) override;
 
   void PopulatePoints();
   void PopulateNormals();
 
-  void PopulatePrimvars();
+  void PopulatePrimvars(HdCyclesSession *session);
 
-  void PopulateTopology(PXR_NS::HdSceneDelegate *sceneDelegate);
+  void PopulateTopology();
 
   struct GatheredPrimvar {
     PXR_NS::TfToken name;
@@ -84,9 +93,12 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
     int subdAdaptiveSpace = 0;
 
     std::vector<GatheredPrimvar> primvars;
+    std::vector<const HdCyclesMaterial *> subsetMaterials;
+    std::vector<int> subsetShaderIndices;
   };
 
   Gathered _gathered;
+  bool _needsAttrTagUpdate = false;
 
   PXR_NS::HdMeshUtil _util;
   PXR_NS::HdMeshTopology _topology;

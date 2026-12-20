@@ -32,7 +32,10 @@ HdDirtyBits HdCyclesPoints::_PropagateDirtyBits(HdDirtyBits bits) const
   return bits;
 }
 
-void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
+void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate,
+                              HdCyclesSession *session,
+                              HdDirtyBits dirtyBits,
+                              bool &rebuild)
 {
   if (dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths)) {
     const size_t numPoints = _geom->num_points();
@@ -52,7 +55,7 @@ void HdCyclesPoints::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
   }
 
   if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
-    PopulatePrimvars(sceneDelegate);
+    PopulatePrimvars(sceneDelegate, session);
   }
 }
 
@@ -110,10 +113,8 @@ void HdCyclesPoints::PopulateWidths(HdSceneDelegate *sceneDelegate)
   }
 }
 
-void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
+void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate, HdCyclesSession *session)
 {
-  Scene *const scene = (Scene *)_geom->get_owner();
-
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
 
@@ -158,8 +159,8 @@ void HdCyclesPoints::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
       }
 
       // Skip attributes that are not needed
-      if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
-          _geom->need_attribute(scene, name))
+      if ((std != ATTR_STD_NONE && session->NeedAttributeForGeometry(_geom, std)) ||
+          session->NeedAttributeForGeometry(_geom, name))
       {
         ApplyPrimvars(_geom->attributes, name, value, interpolation.second, std);
       }

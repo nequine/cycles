@@ -322,6 +322,7 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
    * A pure transform update on a non-dome light cannot change either. */
   if ((*dirtyBits & DirtyBits::DirtyParams) || _lightType == HdPrimTypeTokens->domeLight) {
     static_cast<HdCyclesSession *>(renderParam)->MarkLightsDirty();
+  static_cast<HdCyclesSession *>(renderParam)->MarkGlobalAttributesDirty();
   }
 
   *dirtyBits = DirtyBits::Clean;
@@ -869,6 +870,7 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
   Shader *const shader = _light->get_shader();
   shader->set_graph(std::move(graph));
   shader->tag_update((Scene *)_light->get_owner());
+  static_cast<HdCyclesSession *>(renderParam)->MarkGlobalAttributesDirty();
 
   shader->has_surface_spatial_varying = hasSpatialVarying;
 }
@@ -888,6 +890,7 @@ void HdCyclesLight::Finalize(HdRenderParam *renderParam)
     session->DeleteNode(_light);
   }
   static_cast<HdCyclesSession *>(renderParam)->MarkLightsDirty();
+  static_cast<HdCyclesSession *>(renderParam)->MarkGlobalAttributesDirty();
 
   _light = nullptr;
   _object = nullptr;

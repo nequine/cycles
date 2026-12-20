@@ -63,9 +63,31 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
     (void) dirtyBits;
   }
 
+  /* Phase-1 hook (under SceneLock, after InitializeLocked and DirtyMaterialId,
+   * before instance packing checks): update geometry shader bindings (e.g.
+   * geomSubsets) safely under SceneLock so Shader::ref_count is never mutated
+   * unlocked. */
+  virtual void PopulateShadersLocked(PXR_NS::HdSceneDelegate *sceneDelegate,
+                                     PXR_NS::HdDirtyBits dirtyBits,
+                                     CCL_NS::Scene *scene)
+  {
+    (void) sceneDelegate;
+    (void) dirtyBits;
+    (void) scene;
+  }
+
   virtual void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
+                        HdCyclesSession *session,
                         PXR_NS::HdDirtyBits dirtyBits,
                         bool &rebuild) = 0;
+
+  /* Phase-3 hook (under SceneLock, before geometry/object tag_update): run
+   * post-populate work that touches shared Scene state (e.g. volume grid
+   * merging via image_manager, attribute-only tangent update + tag_update). */
+  virtual void PopulatePostLocked(CCL_NS::Scene *scene)
+  {
+    (void) scene;
+  }
 
   void SetDisplayColor(const PXR_NS::GfVec3f &color);
 

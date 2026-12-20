@@ -25,6 +25,7 @@ class HdCyclesRenderBuffer;
 }  // namespace HD_CYCLES_NS
 
 namespace CCL_NS {
+enum AttributeStandard : int;
 class AttributeSet;
 class BufferParams;
 class Camera;

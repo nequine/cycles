@@ -23,13 +23,14 @@ class HdCyclesPoints final : public HdCyclesGeometry<PXR_NS::HdPoints, CCL_NS::P
   PXR_NS::HdDirtyBits _PropagateDirtyBits(PXR_NS::HdDirtyBits bits) const override;
 
   void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
+                HdCyclesSession *session,
                 PXR_NS::HdDirtyBits dirtyBits,
                 bool &rebuild) override;
 
   void PopulatePoints(PXR_NS::HdSceneDelegate *sceneDelegate);
   void PopulateWidths(PXR_NS::HdSceneDelegate *sceneDelegate);
 
-  void PopulatePrimvars(PXR_NS::HdSceneDelegate *sceneDelegate);
+  void PopulatePrimvars(PXR_NS::HdSceneDelegate *sceneDelegate, HdCyclesSession *session);
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
