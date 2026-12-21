@@ -38,6 +38,7 @@
 #  include "hydra/instancer.h"
 #  include "hydra/material.h"
 #  include "hydra/mesh.h"
+#  include "hydra/render_buffer.h"
 #  include "hydra/render_delegate.h"
 #  include "hydra/render_pass.h"
 #  include "hydra/session.h"
@@ -1917,6 +1918,77 @@ TEST(HydraDeterminism, ThreadSafeNeedAttributeForGeometrySnapshot)
     th.join();
   }
   EXPECT_EQ(reader_errors.load(), 0);
+}
+
+TEST(HydraDeterminism, RenderPassConvergesOnFatalSessionErrorButNotOnPause)
+{
+  using namespace PXR_NS;
+  RetainedHydraHarness h;
+  HdCycles::HdCyclesSession *hd_session = h.hd_session();
+  Session *session = hd_session->session;
+
+  const SdfPath buf_path("/_test/colorBuffer");
+  HdCycles::HdCyclesRenderBuffer color_buf(buf_path);
+  color_buf.Allocate(GfVec3i(16, 16, 1), HdFormatFloat32Vec4, false);
+  color_buf.SetConverged(false);
+  EXPECT_FALSE(color_buf.IsConverged());
+
+  HdRenderPassAovBinding aov_binding;
+  aov_binding.aovName = HdAovTokens->color;
+  aov_binding.renderBufferId = buf_path;
+  aov_binding.renderBuffer = &color_buf;
+  hd_session->SyncAovBindings({aov_binding});
+
+  HdRenderPassSharedPtr render_pass =
+      h.delegate->CreateRenderPass(h.render_index.get(), h.collection);
+  EXPECT_TRUE(render_pass != nullptr);
+  if (!render_pass) {
+    hd_session->RemoveAovBinding(&color_buf);
+    return;
+  }
+
+  HdRenderPassStateSharedPtr pass_state = std::make_shared<HdRenderPassState>();
+  pass_state->SetViewport(GfVec4d(0.0, 0.0, 16.0, 16.0));
+  pass_state->SetAovBindings({aov_binding});
+
+  /* Initially unconverged. */
+  EXPECT_FALSE(render_pass->IsConverged());
+  EXPECT_FALSE(color_buf.IsConverged());
+
+  /* Pausing must NOT falsely converge. */
+  session->set_pause(true);
+  EXPECT_FALSE(render_pass->IsConverged());
+  EXPECT_FALSE(color_buf.IsConverged());
+  session->set_pause(false);
+  EXPECT_FALSE(render_pass->IsConverged());
+
+  /* Non-error cancel (e.g. Stop) must NOT falsely converge. */
+  session->progress.set_cancel("user stop");
+  render_pass->Execute(pass_state, {});
+  EXPECT_FALSE(render_pass->IsConverged());
+  EXPECT_FALSE(color_buf.IsConverged());
+  session->progress.reset();
+
+  /* Fatal progress error must converge both render pass and AOV render buffers. */
+  session->progress.set_error("simulated GPU watchdog error");
+  EXPECT_TRUE(render_pass->IsConverged());
+  render_pass->Execute(pass_state, {});
+  EXPECT_TRUE(color_buf.IsConverged());
+  EXPECT_TRUE(render_pass->IsConverged());
+
+  /* Reset progress + buffer, then verify fatal device->have_error() also converges cleanly. */
+  session->progress.reset();
+  color_buf.SetConverged(false);
+  EXPECT_FALSE(render_pass->IsConverged());
+  EXPECT_FALSE(color_buf.IsConverged());
+
+  session->device->set_error("simulated Metal device error");
+  EXPECT_TRUE(render_pass->IsConverged());
+  render_pass->Execute(pass_state, {});
+  EXPECT_TRUE(color_buf.IsConverged());
+  EXPECT_TRUE(render_pass->IsConverged());
+
+  hd_session->RemoveAovBinding(&color_buf);
 }
 
 #endif /* CYCLES_HAS_HYDRA_SESSION */

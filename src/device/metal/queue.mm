@@ -9,6 +9,7 @@
 
 #  include "device/metal/queue.h"
 
+#  include "device/metal/bvh_policy.h"
 #  include "device/metal/device_impl.h"
 #  include "device/metal/graphics_interop.h"
 #  include "device/metal/kernel.h"
@@ -52,6 +53,9 @@ MetalDeviceQueue::MetalDeviceQueue(MetalDevice *device)
       /* Enable very verbose tracing (shows every dispatch). */
       verbose_tracing_ = true;
       label_command_encoders_ = true;
+    }
+    if (const char *str = getenv("CYCLES_METAL_MAX_INTERSECT_WORK_SIZE")) {
+      max_intersect_work_size_override_ = max(atoi(str), 0);
     }
 
     setup_capture();
@@ -266,6 +270,18 @@ MetalDeviceQueue::~MetalDeviceQueue()
 ConcurrentStatesParams MetalDeviceQueue::concurrent_states_params() const
 {
   ConcurrentStatesParams params;
+  if (metal_device_->use_metalrt_extended_limits) {
+    /* Extended-limits MetalRT scenes (> 2^24 instances or > 2^28 primitives)
+     * cap intersection dispatches to stay under the macOS GPU watchdog, so
+     * allocating 4M+ concurrent integrator states wastes ~2.5 GB of unified
+     * memory without improving occupancy. 262144 divides evenly by 65536
+     * (optimal_sort_partition_elements) and leaves ample tile headroom. */
+    params.baseline = kMetalRTExtendedLimitsMaxConcurrentStates;
+    params.min = kMetalRTExtendedLimitsMaxConcurrentStates;
+    params.max = kMetalRTExtendedLimitsMaxConcurrentStates;
+    return params;
+  }
+
   params.baseline = 4194304;
 
   /* Increasing the state count doesn't notably benefit M1-family systems. */
@@ -305,6 +321,12 @@ int MetalDeviceQueue::num_sort_partitions(int max_num_paths, uint max_scene_shad
 bool MetalDeviceQueue::supports_local_atomic_sort() const
 {
   return metal_device_->use_local_atomic_sort();
+}
+
+int MetalDeviceQueue::max_intersect_work_size() const
+{
+  return compute_metal_max_intersect_work_size(metal_device_->use_metalrt_extended_limits,
+                                               max_intersect_work_size_override_);
 }
 
 static void zero_resource(void *address_in_arg_buffer, int index = 0)

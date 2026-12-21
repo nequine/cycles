@@ -617,9 +617,25 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
   return true;
 }
 
+static bool kernel_is_intersection(const DeviceKernel kernel)
+{
+  return (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE);
+}
+
 void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num_paths_limit)
 {
   device_ptr d_path_index = 0;
+
+  /* Cap per-dispatch ray count for intersection kernels when the backend queue
+   * enforces an interactive GPU watchdog limit (e.g. MetalRT extended limits). */
+  const int effective_paths_limit = kernel_is_intersection(kernel) ?
+                                        min(num_paths_limit, queue_->max_intersect_work_size()) :
+                                        num_paths_limit;
 
   /* Create array of path indices for which this kernel is queued to be executed. */
   int work_size = kernel_max_active_main_path_index(kernel);
@@ -632,7 +648,7 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
     work_size = num_queued;
     d_path_index = queued_paths_.device_pointer;
 
-    compute_sorted_queued_paths(kernel, num_paths_limit);
+    compute_sorted_queued_paths(kernel, effective_paths_limit);
   }
   else if (num_queued < work_size) {
     work_size = num_queued;
@@ -648,7 +664,7 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
     }
   }
 
-  work_size = min(work_size, num_paths_limit);
+  work_size = min(work_size, effective_paths_limit);
 
   DCHECK_LE(work_size, max_num_paths_);
 

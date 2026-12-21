@@ -11,6 +11,8 @@
 #  include <gtest/gtest.h>
 #endif
 
+#include <climits>
+
 #include "bvh/params.h"
 #include "device/metal/bvh_policy.h"
 #include "scene/object.h"
@@ -213,6 +215,68 @@ TEST(BVHMetalPolicy, CountTotalTLASInstancesIncludesPackedTransforms)
   EXPECT_FALSE(policy.allow_refit_fast_build);
   EXPECT_FALSE(policy.refit);
   EXPECT_TRUE(policy.use_fast_trace);
+}
+
+TEST(BVHMetalPolicy, BLASPolicyDynamicStandardLimitsAllowsRefit)
+{
+  const MetalBLASBuildPolicy policy = compute_metal_blas_build_policy(
+      BVH_TYPE_DYNAMIC, /*support_refit_blas=*/true, /*requested_refit=*/true,
+      /*extended_limits=*/false);
+
+  EXPECT_FALSE(policy.use_fast_trace);
+  EXPECT_TRUE(policy.refit);
+}
+
+TEST(BVHMetalPolicy, BLASPolicyDynamicExtendedLimitsForcesFastTraceAndDisablesRefit)
+{
+  const MetalBLASBuildPolicy policy = compute_metal_blas_build_policy(
+      BVH_TYPE_DYNAMIC, /*support_refit_blas=*/true, /*requested_refit=*/true,
+      /*extended_limits=*/true);
+
+  EXPECT_TRUE(policy.use_fast_trace);
+  EXPECT_FALSE(policy.refit);
+}
+
+TEST(BVHMetalPolicy, BLASPolicyStaticStandardLimitsUsesFastTraceAndDisablesRefit)
+{
+  const MetalBLASBuildPolicy policy = compute_metal_blas_build_policy(
+      BVH_TYPE_STATIC, /*support_refit_blas=*/true, /*requested_refit=*/true,
+      /*extended_limits=*/false);
+
+  EXPECT_TRUE(policy.use_fast_trace);
+  EXPECT_FALSE(policy.refit);
+}
+
+TEST(BVHMetalPolicy, BLASPolicyUnsupportedRefitFallsBackToFastTrace)
+{
+  const MetalBLASBuildPolicy policy = compute_metal_blas_build_policy(
+      BVH_TYPE_DYNAMIC, /*support_refit_blas=*/false, /*requested_refit=*/true,
+      /*extended_limits=*/false);
+
+  EXPECT_TRUE(policy.use_fast_trace);
+  EXPECT_FALSE(policy.refit);
+}
+
+TEST(BVHMetalPolicy, MaxIntersectWorkSizePolicyAndConstants)
+{
+  EXPECT_EQ(kMetalRTExtendedLimitsMaxIntersectWorkSize, 4096);
+  EXPECT_EQ(kMetalRTExtendedLimitsMaxConcurrentStates, 262144);
+  EXPECT_EQ(kMetalRTExtendedLimitsMaxConcurrentStates % 65536, 0);
+
+  EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/false, /*env_override=*/0),
+            INT_MAX);
+  EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/true, /*env_override=*/0),
+            4096);
+  EXPECT_EQ(
+      compute_metal_max_intersect_work_size(/*extended_limits=*/true, /*env_override=*/8192),
+      8192);
+  EXPECT_EQ(
+      compute_metal_max_intersect_work_size(/*extended_limits=*/false, /*env_override=*/2048),
+      2048);
+  EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/true, /*env_override=*/-1),
+            4096);
+  EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/false, /*env_override=*/-1),
+            INT_MAX);
 }
 
 CCL_NAMESPACE_END

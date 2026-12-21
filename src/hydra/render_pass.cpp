@@ -33,6 +33,12 @@ namespace {
 std::atomic<unsigned int> g_camera_only_resets{0};
 std::atomic<unsigned int> g_full_resets{0};
 
+bool HasFatalSessionError(const Session *session)
+{
+  return session &&
+         (session->progress.get_error() || (session->device && session->device->have_error()));
+}
+
 }  // namespace
 
 void GetResetCounts(unsigned int &camera_only, unsigned int &full)
@@ -70,6 +76,10 @@ HdCyclesRenderPass::~HdCyclesRenderPass()
 
 bool HdCyclesRenderPass::IsConverged() const
 {
+  if (HasFatalSessionError(_renderParam->session)) {
+    return true;
+  }
+
   for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
     if (aovBinding.renderBuffer && !aovBinding.renderBuffer->IsConverged()) {
       return false;
@@ -93,6 +103,26 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
 {
   Scene *const scene = _renderParam->session->scene.get();
   Session *const session = _renderParam->session;
+
+  if (HasFatalSessionError(session)) {
+    for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
+      if (auto *const renderBuffer =
+              static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer))
+      {
+        renderBuffer->SetConverged(true);
+      }
+    }
+    if (renderPassState) {
+      for (const HdRenderPassAovBinding &aovBinding : renderPassState->GetAovBindings()) {
+        if (auto *const renderBuffer =
+                dynamic_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer))
+        {
+          renderBuffer->SetConverged(true);
+        }
+      }
+    }
+    return;
+  }
 
   if (session->progress.get_cancel()) {
     return;  // Something went wrong and cannot continue without recreating the session

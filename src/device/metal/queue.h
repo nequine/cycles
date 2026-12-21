@@ -30,6 +30,7 @@ class MetalDeviceQueue : public DeviceQueue {
 
   int num_sort_partitions(int max_num_paths, uint max_scene_shaders) const override;
   bool supports_local_atomic_sort() const override;
+  int max_intersect_work_size() const override;
 
   void init_execution() override;
   void load_image_info() override;
@@ -90,6 +91,7 @@ class MetalDeviceQueue : public DeviceQueue {
 
   bool verbose_tracing_ = false;
   bool label_command_encoders_ = false;
+  int max_intersect_work_size_override_ = 0;
 
   /* Per-kernel profiling (see CYCLES_METAL_PROFILING). */
 

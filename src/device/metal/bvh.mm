@@ -209,7 +209,10 @@ bool BVHMetal::build_BLAS_mesh(Progress &progress,
     return false;
   }
 
-  const bool use_fast_trace_bvh = (params.bvh_type == BVH_TYPE_STATIC) || !support_refit_blas();
+  const MetalBLASBuildPolicy blas_policy = compute_metal_blas_build_policy(
+      static_cast<BVHType>(params.bvh_type), support_refit_blas(), refit, extended_limits);
+  const bool use_fast_trace_bvh = blas_policy.use_fast_trace;
+  refit = blas_policy.refit;
 
   const packed_float3 *verts = mesh->get_position();
   const array<int> &tris = mesh->get_triangles();
@@ -546,7 +549,10 @@ bool BVHMetal::build_BLAS_hair(Progress &progress,
       return false;
     }
 
-    const bool use_fast_trace_bvh = (params.bvh_type == BVH_TYPE_STATIC) || !support_refit_blas();
+    const MetalBLASBuildPolicy blas_policy = compute_metal_blas_build_policy(
+        static_cast<BVHType>(params.bvh_type), support_refit_blas(), refit, extended_limits);
+    const bool use_fast_trace_bvh = blas_policy.use_fast_trace;
+    refit = blas_policy.refit;
 
     size_t num_motion_steps = 1;
     const Attribute *attr_P = hair->attributes.find(ATTR_STD_POSITION);
@@ -1029,7 +1035,10 @@ bool BVHMetal::build_BLAS_pointcloud(Progress &progress,
 
   const size_t num_points = pointcloud->num_points();
 
-  const bool use_fast_trace_bvh = (params.bvh_type == BVH_TYPE_STATIC) || !support_refit_blas();
+  const MetalBLASBuildPolicy blas_policy = compute_metal_blas_build_policy(
+      static_cast<BVHType>(params.bvh_type), support_refit_blas(), refit, extended_limits);
+  const bool use_fast_trace_bvh = blas_policy.use_fast_trace;
+  refit = blas_policy.refit;
 
   size_t num_motion_steps = 1;
   Attribute *attr_P = pointcloud->attributes.find(ATTR_STD_POSITION);

@@ -134,6 +134,14 @@ class DeviceQueue {
     return false;
   }
 
+  /* Maximum number of rays to dispatch per ray-intersection kernel launch.
+   * Backends may cap this to keep individual GPU command buffers under OS
+   * interactive watchdog limits on very large acceleration structures. */
+  virtual int max_intersect_work_size() const
+  {
+    return INT_MAX;
+  }
+
   /* Initialize execution of kernels on this queue.
    *
    * Will, for example, load all data required by the kernels from Device to global or path state.
