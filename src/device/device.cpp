@@ -78,8 +78,12 @@ Device::~Device() noexcept(false) = default;
 
 void Device::set_error(const string &error)
 {
-  if (!have_error()) {
-    error_msg = error;
+  if (!error.empty()) {
+    const thread_scoped_lock lock(error_mutex_);
+    if (!has_error_.load(std::memory_order_relaxed)) {
+      error_msg = error;
+      has_error_.store(true, std::memory_order_release);
+    }
   }
   LOG_ERROR << error;
   fflush(stderr);

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 
@@ -161,6 +162,8 @@ class Device {
   }
 
   string error_msg;
+  std::atomic<bool> has_error_{false};
+  thread_mutex error_mutex_;
   KernelImageLoadRequestedGPU image_load_requested_gpu_;
 
   virtual device_ptr mem_alloc_sub_ptr(device_memory & /*mem*/, size_t /*offset*/, size_t /*size*/)
@@ -181,9 +184,9 @@ class Device {
   {
     return error_msg;
   }
-  bool have_error()
+  virtual bool have_error() const
   {
-    return !error_message().empty();
+    return has_error_.load(std::memory_order_acquire);
   }
   virtual void set_error(const string &error);
   virtual BVHLayoutMask get_bvh_layout_mask(uint64_t kernel_features) const = 0;

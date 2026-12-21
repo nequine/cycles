@@ -142,12 +142,34 @@ class MultiDevice : public Device {
     }
   }
 
+  bool have_error() const override
+  {
+    if (has_error_.load(std::memory_order_acquire)) {
+      return true;
+    }
+
+    for (const SubDevice &sub : devices) {
+      if (sub.device->have_error()) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   const string &error_message() override
   {
-    error_msg.clear();
+    string sub_errors;
 
     for (SubDevice &sub : devices) {
-      error_msg += sub.device->error_message();
+      if (sub.device->have_error()) {
+        sub_errors += sub.device->error_message();
+      }
+    }
+
+    const thread_scoped_lock lock(error_mutex_);
+    if (!sub_errors.empty()) {
+      error_msg = sub_errors;
     }
 
     return error_msg;

@@ -893,7 +893,7 @@ void MetalDevice::cancel()
 
 bool MetalDevice::is_ready(string &status) const
 {
-  if (!error_msg.empty()) {
+  if (have_error()) {
     /* Avoid hanging if we had an error. */
     return true;
   }

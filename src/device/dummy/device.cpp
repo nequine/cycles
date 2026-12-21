@@ -16,6 +16,9 @@ class DummyDevice : public Device {
       : Device(info_, stats_, profiler_, headless_)
   {
     error_msg = info.error_msg;
+    if (!error_msg.empty()) {
+      has_error_.store(true, std::memory_order_release);
+    }
   }
 
   ~DummyDevice() override = default;

@@ -1983,12 +1983,102 @@ TEST(HydraDeterminism, RenderPassConvergesOnFatalSessionErrorButNotOnPause)
   EXPECT_FALSE(color_buf.IsConverged());
 
   session->device->set_error("simulated Metal device error");
+  EXPECT_FALSE(session->progress.get_error());
   EXPECT_TRUE(render_pass->IsConverged());
   render_pass->Execute(pass_state, {});
   EXPECT_TRUE(color_buf.IsConverged());
   EXPECT_TRUE(render_pass->IsConverged());
 
   hd_session->RemoveAovBinding(&color_buf);
+}
+
+TEST(HydraDeterminism, DeviceAndMultiDeviceHaveErrorLockFreeConstAndThreadSafe)
+{
+  Stats stats;
+  Profiler profiler;
+
+  /* DummyDevice initialized with an error must report have_error() == true via const pointer. */
+  {
+    unique_ptr<Device> err_dummy = Device::create(
+        Device::dummy_device("init error"), stats, profiler, /*headless=*/true);
+    const Device *const_err_dummy = err_dummy.get();
+    EXPECT_TRUE(const_err_dummy->have_error());
+    EXPECT_EQ(std::string(err_dummy->error_message().c_str()), std::string("init error"));
+  }
+
+  /* Single device transitions false -> true on set_error(), ignoring empty string. */
+  {
+    unique_ptr<Device> single = Device::create(
+        Device::dummy_device(), stats, profiler, /*headless=*/true);
+    const Device *const_single = single.get();
+    EXPECT_FALSE(const_single->have_error());
+    single->set_error("");
+    EXPECT_FALSE(const_single->have_error());
+    single->set_error("fatal single error");
+    EXPECT_TRUE(const_single->have_error());
+    EXPECT_EQ(std::string(single->error_message().c_str()), std::string("fatal single error"));
+  }
+
+  /* MultiDevice detects subdevice error via lock-free const have_error() without mutating
+   * error_msg, safe under concurrent polling threads. */
+  {
+    DeviceInfo multi_info;
+    multi_info.type = DEVICE_MULTI;
+    multi_info.id = "MULTI_TEST";
+    multi_info.multi_devices.push_back(Device::dummy_device());
+    multi_info.multi_devices.push_back(Device::dummy_device());
+
+    unique_ptr<Device> multi = Device::create(multi_info, stats, profiler, /*headless=*/true);
+    const Device *const_multi = multi.get();
+
+    std::vector<Device *> subdevices;
+    multi->foreach_device([&](Device *sub) { subdevices.push_back(sub); });
+    EXPECT_EQ(subdevices.size(), 2u);
+    EXPECT_FALSE(const_multi->have_error());
+
+    std::atomic<bool> start_error{false};
+    std::atomic<int> observed_true{0};
+    std::vector<std::thread> pollers;
+    for (int t = 0; t < 4; ++t) {
+      pollers.emplace_back([&]() {
+        while (!start_error.load(std::memory_order_acquire)) {
+          (void)const_multi->have_error();
+        }
+        /* Spin until subdevice error is observed via lock-free const have_error(). */
+        while (!const_multi->have_error()) {
+        }
+        observed_true.fetch_add(1, std::memory_order_relaxed);
+      });
+    }
+
+    start_error.store(true, std::memory_order_release);
+    if (subdevices.size() == 2u) {
+      subdevices[1]->set_error("simulated subdevice error");
+    }
+
+    for (std::thread &th : pollers) {
+      th.join();
+    }
+    EXPECT_EQ(observed_true.load(), 4);
+    EXPECT_TRUE(const_multi->have_error());
+    EXPECT_EQ(std::string(multi->error_message().c_str()),
+              std::string("simulated subdevice error"));
+  }
+
+  /* Direct MultiDevice::set_error() is also detected and preserved by error_message(). */
+  {
+    DeviceInfo multi_info;
+    multi_info.type = DEVICE_MULTI;
+    multi_info.id = "MULTI_DIRECT_TEST";
+    multi_info.multi_devices.push_back(Device::dummy_device());
+
+    unique_ptr<Device> multi = Device::create(multi_info, stats, profiler, /*headless=*/true);
+    const Device *const_multi = multi.get();
+    EXPECT_FALSE(const_multi->have_error());
+    multi->set_error("direct multi error");
+    EXPECT_TRUE(const_multi->have_error());
+    EXPECT_EQ(std::string(multi->error_message().c_str()), std::string("direct multi error"));
+  }
 }
 
 #endif /* CYCLES_HAS_HYDRA_SESSION */
