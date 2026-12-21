@@ -18,11 +18,20 @@ static constexpr size_t kMetalRTStandardMaxInstances = (size_t(1) << 24);
 
 /* Per-dispatch intersection ray cap and concurrent path state cap under MetalRT
  * extended limits (> 2^24 instances or > 2^28 primitives) so individual Metal
- * command buffers stay well under macOS WindowServer's interactive GPU watchdog
- * and SoA memory stays compact. 262144 divides evenly by 65536 (sort partition
- * element size). */
-static constexpr int kMetalRTExtendedLimitsMaxIntersectWorkSize = 4096;
+ * command buffers stay bounded under macOS WindowServer's interactive GPU
+ * watchdog without paying excessive per-dispatch tail-ray latency, and SoA
+ * memory stays compact. 262144 divides evenly by 65536 (sort partition element
+ * size). */
+static constexpr int kMetalRTExtendedLimitsMaxIntersectWorkSize = 32768;
 static constexpr int kMetalRTExtendedLimitsMaxConcurrentStates = 262144;
+
+/* Interactivity yield policy for MetalRT extended-limits scenes. When a
+ * completed command buffer exceeds kMetalRTExtendedLimitsYieldThresholdSec
+ * (40 ms), sleeping kMetalRTExtendedLimitsYieldMs (16 ms, one 60 Hz frame)
+ * between submissions lets macOS WindowServer composite and reset its
+ * interactivity watchdog (kIOGPUCommandBufferCallbackErrorImpactingInteractivity). */
+static constexpr double kMetalRTExtendedLimitsYieldThresholdSec = 0.04;
+static constexpr int kMetalRTExtendedLimitsYieldMs = 16;
 
 struct MetalTLASBuildPolicy {
   bool extended_limits;
@@ -98,6 +107,21 @@ inline int compute_metal_max_intersect_work_size(bool extended_limits, int env_o
     return env_override;
   }
   return extended_limits ? kMetalRTExtendedLimitsMaxIntersectWorkSize : INT_MAX;
+}
+
+/* Compute host-side interactivity yield duration (in milliseconds) after a
+ * completed Metal command buffer. Returns 0 on standard scenes or fast
+ * command buffers below kMetalRTExtendedLimitsYieldThresholdSec; otherwise
+ * returns env_override_ms when >= 0 (0 disables), else
+ * kMetalRTExtendedLimitsYieldMs. */
+inline int compute_metal_extended_limits_yield_ms(bool extended_limits,
+                                                  double cmd_buffer_seconds,
+                                                  int env_override_ms)
+{
+  if (!extended_limits || cmd_buffer_seconds < kMetalRTExtendedLimitsYieldThresholdSec) {
+    return 0;
+  }
+  return (env_override_ms >= 0) ? env_override_ms : kMetalRTExtendedLimitsYieldMs;
 }
 
 CCL_NAMESPACE_END

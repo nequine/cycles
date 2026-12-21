@@ -92,6 +92,7 @@ class MetalDeviceQueue : public DeviceQueue {
   bool verbose_tracing_ = false;
   bool label_command_encoders_ = false;
   int max_intersect_work_size_override_ = 0;
+  int extended_limits_yield_ms_override_ = -1;
 
   /* Per-kernel profiling (see CYCLES_METAL_PROFILING). */
 

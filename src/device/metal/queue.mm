@@ -5,7 +5,9 @@
 #ifdef WITH_METAL
 
 #  include <algorithm>
+#  include <chrono>
 #  include <mutex>
+#  include <thread>
 
 #  include "device/metal/queue.h"
 
@@ -56,6 +58,9 @@ MetalDeviceQueue::MetalDeviceQueue(MetalDevice *device)
     }
     if (const char *str = getenv("CYCLES_METAL_MAX_INTERSECT_WORK_SIZE")) {
       max_intersect_work_size_override_ = max(atoi(str), 0);
+    }
+    if (const char *str = getenv("CYCLES_METAL_EXTENDED_LIMITS_YIELD_MS")) {
+      extended_limits_yield_ms_override_ = max(atoi(str), 0);
     }
 
     setup_capture();
@@ -715,6 +720,16 @@ bool MetalDeviceQueue::synchronize()
 
       mtlCommandBuffer_ = nil;
       flush_timing_stats();
+
+      if (!metal_device_->have_error()) {
+        const int yield_ms = compute_metal_extended_limits_yield_ms(
+            metal_device_->use_metalrt_extended_limits,
+            timer.get_time(),
+            extended_limits_yield_ms_override_);
+        if (yield_ms > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(yield_ms));
+        }
+      }
     }
 
     debug_synchronize();

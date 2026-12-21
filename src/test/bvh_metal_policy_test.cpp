@@ -259,14 +259,14 @@ TEST(BVHMetalPolicy, BLASPolicyUnsupportedRefitFallsBackToFastTrace)
 
 TEST(BVHMetalPolicy, MaxIntersectWorkSizePolicyAndConstants)
 {
-  EXPECT_EQ(kMetalRTExtendedLimitsMaxIntersectWorkSize, 4096);
+  EXPECT_EQ(kMetalRTExtendedLimitsMaxIntersectWorkSize, 32768);
   EXPECT_EQ(kMetalRTExtendedLimitsMaxConcurrentStates, 262144);
   EXPECT_EQ(kMetalRTExtendedLimitsMaxConcurrentStates % 65536, 0);
 
   EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/false, /*env_override=*/0),
             INT_MAX);
   EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/true, /*env_override=*/0),
-            4096);
+            32768);
   EXPECT_EQ(
       compute_metal_max_intersect_work_size(/*extended_limits=*/true, /*env_override=*/8192),
       8192);
@@ -274,9 +274,47 @@ TEST(BVHMetalPolicy, MaxIntersectWorkSizePolicyAndConstants)
       compute_metal_max_intersect_work_size(/*extended_limits=*/false, /*env_override=*/2048),
       2048);
   EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/true, /*env_override=*/-1),
-            4096);
+            32768);
   EXPECT_EQ(compute_metal_max_intersect_work_size(/*extended_limits=*/false, /*env_override=*/-1),
             INT_MAX);
+}
+
+TEST(BVHMetalPolicy, ExtendedLimitsInteractivityYieldPolicy)
+{
+  EXPECT_EQ(kMetalRTExtendedLimitsYieldThresholdSec, 0.04);
+  EXPECT_EQ(kMetalRTExtendedLimitsYieldMs, 16);
+
+  /* Zero cost on standard scenes regardless of command buffer duration or env override. */
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/false, /*cmd_buffer_seconds=*/0.5, /*env_override_ms=*/-1),
+            0);
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/false, /*cmd_buffer_seconds=*/0.5, /*env_override_ms=*/32),
+            0);
+
+  /* Fast shade/sort dispatches below threshold never yield. */
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/0.01, /*env_override_ms=*/-1),
+            0);
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/0.01, /*env_override_ms=*/32),
+            0);
+
+  /* At and above threshold, default yields 16 ms. */
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/0.04, /*env_override_ms=*/-1),
+            16);
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/0.15, /*env_override_ms=*/-1),
+            16);
+
+  /* Explicit env overrides: 0 disables, positive value overrides default. */
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/0.15, /*env_override_ms=*/0),
+            0);
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/0.15, /*env_override_ms=*/32),
+            32);
 }
 
 CCL_NAMESPACE_END
