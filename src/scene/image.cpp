@@ -688,7 +688,7 @@ void ImageManager::device_update(Device *device, Scene *scene, Progress &progres
 
   /* Load remaining images next update if cancelled. */
   if (!progress.get_cancel()) {
-    need_update_ = false;
+    need_update_.store(false, std::memory_order_release);
   }
 }
 
@@ -850,12 +850,12 @@ void ImageManager::collect_statistics(RenderStats *stats, Scene *scene)
 
 void ImageManager::tag_update()
 {
-  need_update_ = true;
+  need_update_.store(true, std::memory_order_release);
 }
 
 bool ImageManager::need_update() const
 {
-  return need_update_;
+  return need_update_.load(std::memory_order_acquire);
 }
 
 bool ImageManager::get_use_texture_cache() const
@@ -882,7 +882,7 @@ void ImageManager::tag_reload_all()
       img->need_load = true;
     }
   }
-  need_update_ = true;
+  need_update_.store(true, std::memory_order_release);
 }
 
 bool ImageManager::set_texture_cache_params(const bool use_cache,

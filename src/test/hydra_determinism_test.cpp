@@ -1920,6 +1920,146 @@ TEST(HydraDeterminism, ThreadSafeNeedAttributeForGeometrySnapshot)
   EXPECT_EQ(reader_errors.load(), 0);
 }
 
+TEST(HydraDeterminism, GlobalAttrSnapshotRefreshesViaShaderRevisionAndIsolatesPerShaderReads)
+{
+  const SessionParams params = make_cpu_headless_params();
+  if (params.device.type == DEVICE_NONE) {
+    return;
+  }
+
+  HdCycles::HdCyclesSession hd_session(params);
+  Scene *scene = hd_session.session->scene.get();
+
+  Shader *mesh_shader = nullptr;
+  Shader *other_shader = nullptr;
+  Shader *raycast_shader = nullptr;
+  Mesh *mesh = nullptr;
+  Mesh *other_mesh = nullptr;
+
+  /* Frame 1: create plain shaders, attach to meshes, and snapshot via EnsureGlobalAttributesLocked. */
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    mesh_shader = make_diffuse_shader(scene, "/World/RevMeshShader", make_float3(0.5f, 0.5f, 0.5f));
+    other_shader = make_diffuse_shader(
+        scene, "/World/RevOtherShader", make_float3(0.2f, 0.2f, 0.2f));
+    raycast_shader = make_diffuse_shader(
+        scene, "/World/RevRaycastShader", make_float3(0.3f, 0.3f, 0.3f));
+    mesh = make_triangle_mesh(scene, "/World/RevMesh", mesh_shader);
+    other_mesh = make_triangle_mesh(scene, "/World/RevOtherMesh", other_shader);
+    hd_session.MarkGlobalAttributesDirty();
+    hd_session.EnsureGlobalAttributesLocked(scene);
+  }
+
+  EXPECT_FALSE(hd_session.AreGlobalAttributesDirty());
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ustring("raycast_global_attr")));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ustring("per_shader_attr")));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_UV));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(other_mesh, ustring("raycast_global_attr")));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(other_mesh, ustring("per_shader_attr")));
+
+  /* Mutate shaders via Shader::tag_update() + Scene::device_update() WITHOUT calling
+   * HdCyclesSession::MarkGlobalAttributesDirty():
+   * - raycast_shader adds a RaycastNode requesting global attribute "raycast_global_attr"
+   * - mesh_shader adds an AttributeNode ("per_shader_attr") and TextureCoordinateNode (ATTR_STD_UV) */
+  uint64_t rev_before = 0;
+  uint64_t rev_after_tag = 0;
+  uint64_t rev_after_device_update = 0;
+  Progress progress;
+  {
+    const HdCycles::SceneLock lock(&hd_session);
+    rev_before = scene->shader_manager->attributes_revision();
+
+    {
+      unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+      RaycastNode *raycast = graph->create_node<RaycastNode>();
+      raycast->add_output_attribute_socket(
+          ustring("raycast_global_attr"), RaycastNode::ATTR_OUTPUT_FLOAT, ustring("hit_attr"));
+      DiffuseBsdfNode *bsdf = graph->create_node<DiffuseBsdfNode>();
+      graph->connect(raycast->output("hit_attr"), bsdf->input("Roughness"));
+      graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
+      raycast_shader->set_graph(std::move(graph));
+      raycast_shader->tag_update(scene);
+    }
+
+    {
+      unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+      AttributeNode *attr_node = graph->create_node<AttributeNode>();
+      attr_node->set_attribute(ustring("per_shader_attr"));
+      TextureCoordinateNode *texcoord = graph->create_node<TextureCoordinateNode>();
+      DiffuseBsdfNode *bsdf = graph->create_node<DiffuseBsdfNode>();
+      graph->connect(attr_node->output("Color"), bsdf->input("Color"));
+      graph->connect(texcoord->output("UV"), bsdf->input("Normal"));
+      graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
+      mesh_shader->set_graph(std::move(graph));
+      mesh_shader->tag_update(scene);
+    }
+
+    rev_after_tag = scene->shader_manager->attributes_revision();
+    EXPECT_TRUE(rev_after_tag > rev_before);
+
+    scene->device_update(hd_session.session->device.get(), progress);
+    rev_after_device_update = scene->shader_manager->attributes_revision();
+    EXPECT_TRUE(rev_after_device_update > rev_after_tag);
+
+    /* MarkGlobalAttributesDirty() was intentionally NOT called. */
+    EXPECT_FALSE(hd_session.AreGlobalAttributesDirty());
+
+    /* Frame 2: EnsureGlobalAttributesLocked() must auto-refresh via attributes_revision(). */
+    hd_session.EnsureGlobalAttributesLocked(scene);
+  }
+
+  /* Both the global attribute and per-shader attributes must now be visible; per-shader
+   * attributes must remain isolated to mesh (not other_mesh). */
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ustring("raycast_global_attr")));
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ustring("per_shader_attr")));
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_UV));
+  EXPECT_TRUE(hd_session.NeedAttributeForGeometry(other_mesh, ustring("raycast_global_attr")));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(other_mesh, ustring("per_shader_attr")));
+  EXPECT_FALSE(hd_session.NeedAttributeForGeometry(other_mesh, ATTR_STD_UV));
+
+  /* Concurrency check: Phase-2 workers query NeedAttributeForGeometry() without SceneLock
+   * while writer clears and repopulates mesh_shader->attributes via Shader::tag_update() under
+   * SceneLock. Because Phase-2 reads only the immutable GlobalAttrSnapshot::per_shader map,
+   * shader->attributes is never accessed unlocked. */
+  std::atomic<bool> stop{false};
+  std::atomic<int> reader_errors{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        if (!hd_session.NeedAttributeForGeometry(mesh, ustring("raycast_global_attr"))) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (hd_session.NeedAttributeForGeometry(other_mesh, ustring("per_shader_attr"))) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        (void)hd_session.NeedAttributeForGeometry(mesh, ustring("per_shader_attr"));
+        (void)hd_session.NeedAttributeForGeometry(mesh, ATTR_STD_UV);
+        (void)hd_session.NeedAttributeForGeometry(mesh, ustring("toggle_attr"));
+      }
+    });
+  }
+
+  for (int iter = 0; iter < 64; ++iter) {
+    const HdCycles::SceneLock lock(&hd_session);
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    AttributeNode *attr_node = graph->create_node<AttributeNode>();
+    attr_node->set_attribute(ustring((iter & 1) ? "per_shader_attr" : "toggle_attr"));
+    DiffuseBsdfNode *bsdf = graph->create_node<DiffuseBsdfNode>();
+    graph->connect(attr_node->output("Color"), bsdf->input("Color"));
+    graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
+    mesh_shader->set_graph(std::move(graph));
+    /* Directly clears and repopulates mesh_shader->attributes while readers are active. */
+    mesh_shader->tag_update(scene);
+    hd_session.EnsureGlobalAttributesLocked(scene);
+  }
+  stop.store(true, std::memory_order_release);
+  for (std::thread &th : readers) {
+    th.join();
+  }
+  EXPECT_EQ(reader_errors.load(), 0);
+}
+
 TEST(HydraDeterminism, RenderPassConvergesOnFatalSessionErrorButNotOnPause)
 {
   using namespace PXR_NS;

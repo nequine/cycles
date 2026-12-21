@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "device/memory.h"
 
 #include "scene/image_cache.h"
@@ -194,7 +196,7 @@ class ImageManager {
   void tag_reload_all();
 
  private:
-  bool need_update_ = true;
+  std::atomic<bool> need_update_{true};
 
   thread_mutex device_mutex;
   thread_mutex images_mutex;

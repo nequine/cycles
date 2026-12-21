@@ -118,7 +118,7 @@ inline int compute_metal_extended_limits_yield_ms(bool extended_limits,
                                                   double cmd_buffer_seconds,
                                                   int env_override_ms)
 {
-  if (!extended_limits || cmd_buffer_seconds < kMetalRTExtendedLimitsYieldThresholdSec) {
+  if (!extended_limits || !(cmd_buffer_seconds >= kMetalRTExtendedLimitsYieldThresholdSec)) {
     return 0;
   }
   return (env_override_ms >= 0) ? env_override_ms : kMetalRTExtendedLimitsYieldMs;

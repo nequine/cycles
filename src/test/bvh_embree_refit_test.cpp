@@ -143,6 +143,8 @@ unique_ptr<Mesh> make_unit_triangle_mesh(RTCDevice rtc_device)
   auto blas = make_unique<BVHEmbree>(blas_params, geom_vec, obj_vec);
   Progress progress;
   blas->build(progress, nullptr, rtc_device);
+  /* Drop stack-local &blas_ob before returning so mesh->bvh->objects never dangles. */
+  blas->objects.clear();
   mesh->bvh = std::move(blas);
   return mesh;
 }

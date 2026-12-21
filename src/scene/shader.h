@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #ifdef WITH_OSL
 #  include <cstdint> /* Needed before `sdlexec.h` for `int32_t` with GCC 15.1. */
 /* So no context pollution happens from indirectly included windows.h */
@@ -226,6 +228,16 @@ class ShaderManager {
 
   bool need_update() const;
 
+  uint64_t attributes_revision() const
+  {
+    return attributes_revision_.load(std::memory_order_acquire);
+  }
+
+  void bump_attributes_revision()
+  {
+    attributes_revision_.fetch_add(1, std::memory_order_release);
+  }
+
   void init_xyz_transforms();
 
   const string &get_scene_linear_interop_id()
@@ -247,6 +259,7 @@ class ShaderManager {
   size_t thin_film_table_offset_;
 
   thread_spin_lock attribute_lock_;
+  std::atomic<uint64_t> attributes_revision_{0};
 
   float3 xyz_to_r;
   float3 xyz_to_g;

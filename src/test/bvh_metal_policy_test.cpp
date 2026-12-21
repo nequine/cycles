@@ -12,6 +12,7 @@
 #endif
 
 #include <climits>
+#include <limits>
 
 #include "bvh/params.h"
 #include "device/metal/bvh_policy.h"
@@ -315,6 +316,15 @@ TEST(BVHMetalPolicy, ExtendedLimitsInteractivityYieldPolicy)
   EXPECT_EQ(compute_metal_extended_limits_yield_ms(
                 /*extended_limits=*/true, /*cmd_buffer_seconds=*/0.15, /*env_override_ms=*/32),
             32);
+
+  /* NaN command buffer duration must fail closed and never yield. */
+  const double nan_sec = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/nan_sec, /*env_override_ms=*/-1),
+            0);
+  EXPECT_EQ(compute_metal_extended_limits_yield_ms(
+                /*extended_limits=*/true, /*cmd_buffer_seconds=*/nan_sec, /*env_override_ms=*/32),
+            0);
 }
 
 CCL_NAMESPACE_END

@@ -322,7 +322,7 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
    * A pure transform update on a non-dome light cannot change either. */
   if ((*dirtyBits & DirtyBits::DirtyParams) || _lightType == HdPrimTypeTokens->domeLight) {
     static_cast<HdCyclesSession *>(renderParam)->MarkLightsDirty();
-  static_cast<HdCyclesSession *>(renderParam)->MarkGlobalAttributesDirty();
+    static_cast<HdCyclesSession *>(renderParam)->MarkGlobalAttributesDirty();
   }
 
   *dirtyBits = DirtyBits::Clean;

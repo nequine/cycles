@@ -23,8 +23,14 @@
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 struct HdCyclesSession::GlobalAttrSnapshot {
+  struct ShaderAttrEntry {
+    std::bitset<ATTR_STD_NUM> std_attrs;
+    unordered_set<ustring> named_attrs;
+  };
+
   std::bitset<ATTR_STD_NUM> std_attrs;
   unordered_set<ustring> named_attrs;
+  unordered_map<const Shader *, ShaderAttrEntry> per_shader;
 };
 
 namespace {
@@ -577,8 +583,21 @@ void HdCyclesSession::UpdateScene()
   EnsureGlobalAttributesLocked(scene);
 }
 
+void HdCyclesSession::EnsureGlobalAttributesLocked(const Scene *scene)
+{
+  const uint64_t current_rev =
+      (scene && scene->shader_manager) ? scene->shader_manager->attributes_revision() : 0;
+  if (_globalAttrsDirty.load(std::memory_order_acquire) ||
+      current_rev != _lastShaderAttrsRevision.load(std::memory_order_acquire))
+  {
+    RefreshGlobalAttributesLocked(scene);
+  }
+}
+
 void HdCyclesSession::RefreshGlobalAttributesLocked(const Scene *scene)
 {
+  const uint64_t current_rev =
+      (scene && scene->shader_manager) ? scene->shader_manager->attributes_revision() : 0;
   auto snap = std::make_shared<GlobalAttrSnapshot>();
   if (scene) {
     for (int s = ATTR_STD_NONE + 1; s < ATTR_STD_NUM; ++s) {
@@ -586,6 +605,7 @@ void HdCyclesSession::RefreshGlobalAttributesLocked(const Scene *scene)
         snap->std_attrs.set(static_cast<size_t>(s));
       }
     }
+    snap->per_shader.reserve(scene->shaders.size());
     for (const Shader *shader : scene->shaders) {
       if (!shader) {
         continue;
@@ -598,6 +618,17 @@ void HdCyclesSession::RefreshGlobalAttributesLocked(const Scene *scene)
           snap->named_attrs.insert(req.name);
         }
       }
+      if (!shader->attributes.requests.empty()) {
+        GlobalAttrSnapshot::ShaderAttrEntry &entry = snap->per_shader[shader];
+        for (const AttributeRequest &req : shader->attributes.requests) {
+          if (req.std != ATTR_STD_NONE && req.std < ATTR_STD_NUM) {
+            entry.std_attrs.set(static_cast<size_t>(req.std));
+          }
+          if (!req.name.empty()) {
+            entry.named_attrs.insert(req.name);
+          }
+        }
+      }
     }
   }
 
@@ -605,6 +636,7 @@ void HdCyclesSession::RefreshGlobalAttributesLocked(const Scene *scene)
     std::lock_guard<std::mutex> lock(_globalAttrsMutex);
     _globalAttrSnapshot = std::move(snap);
   }
+  _lastShaderAttrsRevision.store(current_rev, std::memory_order_release);
   _globalAttrsDirty.store(false, std::memory_order_release);
 }
 
@@ -619,14 +651,21 @@ bool HdCyclesSession::NeedAttributeForGeometry(const Geometry *geom, AttributeSt
     std::lock_guard<std::mutex> lock(_globalAttrsMutex);
     snap = _globalAttrSnapshot;
   }
-  if (snap && snap->std_attrs.test(static_cast<size_t>(std))) {
+  if (!snap) {
+    return false;
+  }
+  if (snap->std_attrs.test(static_cast<size_t>(std))) {
     return true;
   }
 
   if (geom) {
     for (const Node *node : geom->get_used_shaders()) {
       const Shader *shader = static_cast<const Shader *>(node);
-      if (shader && shader->attributes.find(std)) {
+      if (!shader) {
+        continue;
+      }
+      const auto it = snap->per_shader.find(shader);
+      if (it != snap->per_shader.end() && it->second.std_attrs.test(static_cast<size_t>(std))) {
         return true;
       }
     }
@@ -646,14 +685,23 @@ bool HdCyclesSession::NeedAttributeForGeometry(const Geometry *geom, ustring nam
     std::lock_guard<std::mutex> lock(_globalAttrsMutex);
     snap = _globalAttrSnapshot;
   }
-  if (snap && snap->named_attrs.find(name) != snap->named_attrs.end()) {
+  if (!snap) {
+    return false;
+  }
+  if (snap->named_attrs.find(name) != snap->named_attrs.end()) {
     return true;
   }
 
   if (geom) {
     for (const Node *node : geom->get_used_shaders()) {
       const Shader *shader = static_cast<const Shader *>(node);
-      if (shader && shader->attributes.find(name)) {
+      if (!shader) {
+        continue;
+      }
+      const auto it = snap->per_shader.find(shader);
+      if (it != snap->per_shader.end() &&
+          it->second.named_attrs.find(name) != it->second.named_attrs.end())
+      {
         return true;
       }
     }

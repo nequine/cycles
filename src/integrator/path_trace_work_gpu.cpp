@@ -624,7 +624,8 @@ static bool kernel_is_intersection(const DeviceKernel kernel)
           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE ||
           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK ||
           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT ||
-          kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE);
+          kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
 }
 
 void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num_paths_limit)

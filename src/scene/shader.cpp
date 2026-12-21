@@ -414,6 +414,9 @@ void Shader::tag_update(Scene *scene)
     need_update_attribute = true;
     scene->geometry_manager->tag_update(scene, GeometryManager::SHADER_ATTRIBUTE_MODIFIED);
     scene->procedural_manager->tag_update();
+    if (scene->shader_manager) {
+      scene->shader_manager->bump_attributes_revision();
+    }
   }
 
   if (prev_has_surface_shadow_transparency != has_surface_shadow_transparency()) {
@@ -751,6 +754,8 @@ void ShaderManager::device_update_common(Device * /*device*/,
   kfilm->rec709_to_g = make_float4(rec709_to_g);
   kfilm->rec709_to_b = make_float4(rec709_to_b);
   kfilm->is_rec709 = scene_linear_interop_id == "lin_rec709_scene";
+
+  bump_attributes_revision();
 }
 
 void ShaderManager::device_free_common(Device * /*device*/, DeviceScene *dscene, Scene *scene)

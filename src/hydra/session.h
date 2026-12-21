@@ -120,16 +120,13 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   /* Must be called with SceneLock held. Rebuilds the snapshot unconditionally. */
   void RefreshGlobalAttributesLocked(const CCL_NS::Scene *scene);
 
-  /* Phase-1 SceneLock fast path: rebuilds only when dirty. */
-  void EnsureGlobalAttributesLocked(const CCL_NS::Scene *scene)
-  {
-    if (_globalAttrsDirty.load(std::memory_order_acquire)) {
-      RefreshGlobalAttributesLocked(scene);
-    }
-  }
+  /* Phase-1 SceneLock fast path: rebuilds when explicitly marked dirty or when
+   * ShaderManager::attributes_revision() advanced since the last snapshot. */
+  void EnsureGlobalAttributesLocked(const CCL_NS::Scene *scene);
 
-  /* Thread-safe query for Phase-2 Populate(). Checks the global attribute snapshot
-   * and geom->get_used_shaders() without walking scene->shaders or taking Scene::mutex. */
+  /* Thread-safe query for Phase-2 Populate(). Reads global and per-shader attribute
+   * sets exclusively from the immutable snapshot without walking scene->shaders,
+   * dereferencing shader->attributes, or taking Scene::mutex. */
   bool NeedAttributeForGeometry(const CCL_NS::Geometry *geom,
                                 CCL_NS::AttributeStandard std) const;
   bool NeedAttributeForGeometry(const CCL_NS::Geometry *geom,
@@ -236,6 +233,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   mutable std::mutex _globalAttrsMutex;
   std::shared_ptr<const GlobalAttrSnapshot> _globalAttrSnapshot;
   std::atomic<bool> _globalAttrsDirty{true};
+  std::atomic<uint64_t> _lastShaderAttrsRevision{0};
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
