@@ -204,18 +204,27 @@ static void update_instance_entry_attr_map_offsets(
   }
 }
 
+static void update_svm_attributes_with_instances(
+    DeviceScene *dscene,
+    Scene *scene,
+    vector<AttributeRequestSet> &geom_attributes,
+    vector<AttributeRequestSet> &object_attributes,
+    vector<size_t> &object_attr_map_offsets,
+    vector<InstanceEntryAttributePack> &instance_packs);
+
 void GeometryManager::update_svm_attributes(Device * /*unused*/,
                                             DeviceScene *dscene,
                                             Scene *scene,
                                             vector<AttributeRequestSet> &geom_attributes,
                                             vector<AttributeRequestSet> &object_attributes)
 {
-  /* Wrapper kept for existing header signature; instance-entry packs are handled by the
-   * internal overload below. */
-  (void)dscene;
-  (void)scene;
-  (void)geom_attributes;
-  (void)object_attributes;
+  vector<size_t> object_attr_map_offsets;
+  vector<InstanceEntryAttributePack> instance_packs;
+  update_svm_attributes_with_instances(
+      dscene, scene, geom_attributes, object_attributes, object_attr_map_offsets, instance_packs);
+  for (size_t i = 0; i < scene->objects.size() && i < object_attr_map_offsets.size(); i++) {
+    scene->objects[i]->attr_map_offset = object_attr_map_offsets[i];
+  }
 }
 
 static void update_svm_attributes_with_instances(
@@ -693,14 +702,25 @@ class AttributeTableBuilder {
     const bool needs_remap = (src_attr.element == ATTR_ELEMENT_INSTANCE_ARRAY) &&
                              (!entry.source_instance_indices.empty() ||
                               size_t(src_attr.size) < per_step);
+    bool any_null_motion = false;
+    for (int step = 1; step <= num_motion; ++step) {
+      if (src_attr.data(step) == nullptr) {
+        any_null_motion = true;
+        break;
+      }
+    }
     vector<char> scratch;
-    if (needs_remap) {
+    if (needs_remap || any_null_motion) {
       scratch.resize(per_step * elem_bytes);
     }
 
     auto step_ptr = [&](const int step) -> const void * {
       const void *src = src_attr.data(step);
-      if (!needs_remap || src == nullptr) {
+      if (src == nullptr) {
+        memset(scratch.data(), 0, per_step * elem_bytes);
+        return scratch.data();
+      }
+      if (!needs_remap) {
         return src;
       }
       const char *src_bytes = static_cast<const char *>(src);

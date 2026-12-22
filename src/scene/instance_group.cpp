@@ -9,6 +9,7 @@
 #include "scene/geometry.h"
 #include "scene/object.h"
 #include "scene/scene.h"
+#include "scene/shader.h"
 
 #include "util/algorithm.h"
 #include "util/map.h"
@@ -52,6 +53,9 @@ void InstanceGroup::tag_update(Scene *scene, const uint32_t flags)
 
   if (scene->object_manager) {
     scene->object_manager->tag_update(scene, obj_flags);
+  }
+  if ((flags & OVERRIDES_MODIFIED) && scene->shader_manager) {
+    scene->shader_manager->tag_update(scene, ShaderManager::SHADER_MODIFIED);
   }
   if (scene->camera) {
     scene->camera->need_flags_update = true;

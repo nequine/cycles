@@ -748,10 +748,24 @@ TEST(InstanceGroupDeviceUpload, PacksStaticMotionAttributesAndOverrides)
   EXPECT_EQ(k0.num_motion_steps, steps0);
   EXPECT_EQ(k0.instance_count, count0);
   EXPECT_EQ(k0.ias_instance_base, uint(0));
+  EXPECT_EQ(k0.tfm_offset, uint(0));
   EXPECT_EQ(k0.leaf_object_index, leaf_ob->index);
   EXPECT_EQ(k0.shader_override_index, int(override_shader->id));
   EXPECT_NE(k0.flags & INSTANCE_ENTRY_STRONGER_SHADER, uint16_t(0));
   EXPECT_NE(k0.attribute_map_offset, uint(ATTR_STD_NOT_FOUND));
+
+  /* Verify decomposed instance_motion entries reconstruct authored step translations. */
+  for (uint32_t inst = 0; inst < count0; ++inst) {
+    const DecomposedTransform *decomp = &scene.dscene.instance_motion[k0.tfm_offset +
+                                                                      inst * steps0];
+    for (uint16_t s = 0; s < steps0; ++s) {
+      Transform eval_tfm;
+      transform_motion_array_interpolate(&eval_tfm, decomp, steps0, float(s) / float(steps0 - 1));
+      EXPECT_NEAR(eval_tfm.x.w, float(inst) * 10.0f + float(s), 1e-4f);
+      EXPECT_NEAR(eval_tfm.y.w, 0.0f, 1e-4f);
+      EXPECT_NEAR(eval_tfm.z.w, 0.0f, 1e-4f);
+    }
+  }
 
   const uint64_t display_color_id = scene.shader_manager->get_attribute_id(
       ustring("displayColor"));
@@ -770,11 +784,17 @@ TEST(InstanceGroupDeviceUpload, PacksStaticMotionAttributesAndOverrides)
   EXPECT_EQ(k1.num_motion_steps, uint16_t(1));
   EXPECT_EQ(k1.instance_count, uint(2));
   EXPECT_EQ(k1.ias_instance_base, uint(0));
+  EXPECT_EQ(k1.tfm_offset, uint(0));
   EXPECT_EQ(k1.leaf_object_index, OBJECT_NONE);
   EXPECT_NE(k1.flags & INSTANCE_ENTRY_OVERRIDE_LIGHT_SET, uint16_t(0));
   EXPECT_EQ(k1.receiver_light_set, uint(3));
   EXPECT_NE(k1.flags & INSTANCE_ENTRY_OVERRIDE_SHADOW_SET, uint16_t(0));
   EXPECT_EQ(k1.blocker_shadow_set, uint(2));
+
+  EXPECT_NEAR(scene.dscene.instance_tfm[k1.tfm_offset + 0].y.w, 2.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_tfm[k1.tfm_offset + 1].y.w, 5.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_itfm[k1.tfm_offset + 0].y.w, -2.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_itfm[k1.tfm_offset + 1].y.w, -5.0f, 1e-5f);
 
   LightTree light_tree(&scene, &scene.dscene, progress, 1);
   EXPECT_NE(light_tree.light_link_receiver_used & (uint64_t(1) << 3), uint64_t(0));
@@ -791,6 +811,248 @@ TEST(InstanceGroupDeviceUpload, PacksStaticMotionAttributesAndOverrides)
   EXPECT_NEAR(scene.dscene.instance_motion_pass[1].x.w, 2.0f, 1e-5f);
   EXPECT_NEAR(scene.dscene.instance_motion_pass[2].x.w, 10.0f, 1e-5f);
   EXPECT_NEAR(scene.dscene.instance_motion_pass[3].x.w, 12.0f, 1e-5f);
+  EXPECT_NE(scene.dscene.instance_entries[0].attribute_map_offset, uint(ATTR_STD_NOT_FOUND));
+}
+
+TEST(InstanceGroupDeviceUpload, CoexistenceOverridesAttributesAndInteractiveSwaps)
+{
+  Stats stats;
+  Profiler profiler;
+  unique_ptr<Device> device = make_test_cpu_device(stats, profiler);
+  EXPECT_TRUE(device != nullptr);
+  if (!device) {
+    return;
+  }
+
+  SceneParams params;
+  params.background = true;
+  params.bvh_type = BVH_TYPE_DYNAMIC;
+  Scene scene(params, device.get());
+
+  auto make_diffuse_shader = [&](const char *name) -> Shader * {
+    Shader *sh = scene.create_node<Shader>();
+    sh->name = ustring(name);
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    DiffuseBsdfNode *bsdf = graph->create_node<DiffuseBsdfNode>();
+    graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
+    sh->set_graph(std::move(graph));
+    sh->tag_update(&scene);
+    return sh;
+  };
+
+  Shader *shader_a = make_diffuse_shader("override_a");
+  Shader *shader_b = make_diffuse_shader("override_b");
+  Shader *shader_d = scene.create_node<Shader>();
+  shader_d->name = ustring("override_portal");
+  {
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    RayPortalBsdfNode *portal = graph->create_node<RayPortalBsdfNode>();
+    graph->connect(portal->output("BSDF"), graph->output()->input("Surface"));
+    shader_d->set_graph(std::move(graph));
+    shader_d->tag_update(&scene);
+  }
+
+  Mesh *mesh = make_unit_triangle_mesh(&scene, scene.default_surface);
+
+  /* Single-level Atelier packed instance prototype with 3 transforms. */
+  Object *packed_ob = scene.create_node<Object>();
+  packed_ob->set_geometry(mesh);
+  packed_ob->set_tfm(transform_identity());
+  packed_ob->instance_tfm.resize(3);
+  packed_ob->instance_tfm[0] = transform_translate(100.0f, 0.0f, 0.0f);
+  packed_ob->instance_tfm[1] = transform_translate(101.0f, 0.0f, 0.0f);
+  packed_ob->instance_tfm[2] = transform_translate(102.0f, 0.0f, 0.0f);
+  packed_ob->tag_update(&scene);
+
+  /* Leaf object referenced by multi-level InstanceGroup. */
+  Object *leaf_ob = scene.create_node<Object>();
+  leaf_ob->set_geometry(mesh);
+  leaf_ob->attach_to_root = false;
+  leaf_ob->set_tfm(transform_identity());
+  leaf_ob->tag_update(&scene);
+
+  InstanceGroup *group = scene.create_node<InstanceGroup>();
+  group->is_root_attached = true;
+
+  /* Entry 0: 4 authored instances with slot 1 masked out (active source indices: 0, 2, 3),
+   * per-instance override falling back to group_shader_override (shader_a), pass_id = 42,
+   * ATTR_ELEMENT_INSTANCE_ARRAY float "weight" + TypeMatrix "instMat", and
+   * ATTR_ELEMENT_OBJECT color "groupTint". */
+  {
+    InstanceEntry e0 = make_object_entry(leaf_ob,
+                                         {transform_translate(200.0f, 0.0f, 0.0f),
+                                          transform_translate(201.0f, 0.0f, 0.0f),
+                                          transform_translate(202.0f, 0.0f, 0.0f),
+                                          transform_translate(203.0f, 0.0f, 0.0f)});
+    e0.instance_visibility.resize(4);
+    e0.instance_visibility[0] = PATH_RAY_VISIBILITY_ALL;
+    e0.instance_visibility[1] = PATH_RAY_VISIBILITY_NONE;
+    e0.instance_visibility[2] = PATH_RAY_VISIBILITY_ALL;
+    e0.instance_visibility[3] = PATH_RAY_VISIBILITY_ALL;
+    e0.group_shader_override = shader_a;
+    e0.instance_shader_overrides.resize(4);
+    e0.instance_shader_overrides[0] = shader_b;
+    e0.instance_shader_overrides[1] = nullptr;
+    e0.instance_shader_overrides[2] = nullptr;
+    e0.instance_shader_overrides[3] = nullptr;
+    e0.pass_id = 42;
+
+    Attribute *weight_attr = e0.attributes.add(
+        ustring("weight"), TypeFloat, ATTR_ELEMENT_INSTANCE_ARRAY);
+    weight_attr->resize(4);
+    float *weights = weight_attr->data_for_write<float>();
+    weights[0] = 1.0f;
+    weights[1] = 2.0f;
+    weights[2] = 3.0f;
+    weights[3] = 4.0f;
+
+    Attribute *tint_attr = e0.attributes.add(
+        ustring("groupTint"), TypeColor, ATTR_ELEMENT_OBJECT);
+    packed_float3 *tint = tint_attr->data_for_write<packed_float3>();
+    tint[0] = packed_float3(make_float3(0.2f, 0.4f, 0.6f));
+
+    Attribute *mat_attr = e0.attributes.add(
+        ustring("instMat"), TypeMatrix, ATTR_ELEMENT_INSTANCE_ARRAY);
+    mat_attr->resize(4);
+    Transform *mats = mat_attr->data_for_write<Transform>();
+    mats[0] = transform_translate(10.0f, 0.0f, 0.0f);
+    mats[1] = transform_translate(20.0f, 0.0f, 0.0f);
+    mats[2] = transform_translate(30.0f, 0.0f, 0.0f);
+    mats[3] = transform_translate(40.0f, 0.0f, 0.0f);
+
+    group->entries.push_back(std::move(e0));
+  }
+
+  /* Entry 1: per-instance override with group_shader_override == nullptr so slot 1 encodes -1. */
+  {
+    InstanceEntry e1 = make_object_entry(
+        leaf_ob, {transform_translate(300.0f, 0.0f, 0.0f), transform_translate(301.0f, 0.0f, 0.0f)});
+    e1.instance_shader_overrides.resize(2);
+    e1.instance_shader_overrides[0] = shader_b;
+    e1.instance_shader_overrides[1] = nullptr;
+    group->entries.push_back(std::move(e1));
+  }
+
+  Progress progress;
+  scene.device_update(device.get(), progress);
+
+  /* Packed [0..2] + Entry 0 [3..5] + Entry 1 [6..7] = 8 static transforms. */
+  EXPECT_EQ(packed_ob->instance_offset, size_t(0));
+  EXPECT_EQ(scene.dscene.instance_tfm.size(), size_t(8));
+  EXPECT_EQ(scene.dscene.instance_itfm.size(), size_t(8));
+  EXPECT_NEAR(scene.dscene.instance_tfm[0].x.w, 100.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_tfm[1].x.w, 101.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_tfm[2].x.w, 102.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_itfm[0].x.w, -100.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_itfm[2].x.w, -102.0f, 1e-5f);
+
+  EXPECT_EQ(scene.dscene.instance_entries.size(), size_t(2));
+  const KernelInstanceEntry &k0 = scene.dscene.instance_entries[0];
+  const KernelInstanceEntry &k1 = scene.dscene.instance_entries[1];
+  EXPECT_EQ(k0.tfm_offset, uint(3));
+  EXPECT_EQ(k0.instance_count, uint(3));
+  EXPECT_NEAR(scene.dscene.instance_tfm[3].x.w, 200.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_tfm[4].x.w, 202.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_tfm[5].x.w, 203.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_itfm[4].x.w, -202.0f, 1e-5f);
+  EXPECT_NE(k0.flags & INSTANCE_ENTRY_OVERRIDE_PASS_ID, uint16_t(0));
+  EXPECT_EQ(k0.pass_id, 42);
+
+  /* Per-instance shader override tables and fallback behavior. */
+  EXPECT_EQ(scene.dscene.instance_shader_overrides.size(), size_t(5));
+  EXPECT_EQ(k0.shader_override_index, -2);
+  EXPECT_EQ(k0.shader_override_offset, uint(0));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[0], int(shader_b->id));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[1], int(shader_a->id));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[2], int(shader_a->id));
+  EXPECT_EQ(k1.shader_override_index, -2);
+  EXPECT_EQ(k1.shader_override_offset, uint(3));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[3], int(shader_b->id));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[4], -1);
+
+  EXPECT_TRUE(shader_a->reference_count() > 0);
+  EXPECT_TRUE(shader_b->reference_count() > 0);
+  EXPECT_EQ(shader_d->reference_count(), 0);
+  EXPECT_EQ(scene.dscene.data.kernel_features & KERNEL_FEATURE_NODE_PORTAL, uint64_t(0));
+
+  /* Verify remapped float, ATTR_ELEMENT_OBJECT color, and remapped TypeMatrix attributes. */
+  EXPECT_NE(k0.attribute_map_offset, uint(ATTR_STD_NOT_FOUND));
+  const uint64_t weight_id = scene.shader_manager->get_attribute_id(ustring("weight"));
+  const uint64_t tint_id = scene.shader_manager->get_attribute_id(ustring("groupTint"));
+  const uint64_t mat_id = scene.shader_manager->get_attribute_id(ustring("instMat"));
+
+  const AttributeDescriptor weight_desc = find_attribute(
+      scene.dscene.attributes_map.data(), k0.attribute_map_offset, 0, weight_id);
+  EXPECT_EQ(weight_desc.element, ATTR_ELEMENT_INSTANCE_ARRAY);
+  EXPECT_NE(weight_desc.offset, int(ATTR_STD_NOT_FOUND));
+  if (weight_desc.offset != int(ATTR_STD_NOT_FOUND)) {
+    EXPECT_NEAR(scene.dscene.attributes_float[weight_desc.offset + 0], 1.0f, 1e-5f);
+    EXPECT_NEAR(scene.dscene.attributes_float[weight_desc.offset + 1], 3.0f, 1e-5f);
+    EXPECT_NEAR(scene.dscene.attributes_float[weight_desc.offset + 2], 4.0f, 1e-5f);
+  }
+
+  const AttributeDescriptor tint_desc = find_attribute(
+      scene.dscene.attributes_map.data(), k0.attribute_map_offset, 0, tint_id);
+  EXPECT_EQ(tint_desc.element, ATTR_ELEMENT_OBJECT);
+  EXPECT_NE(tint_desc.offset, int(ATTR_STD_NOT_FOUND));
+  if (tint_desc.offset != int(ATTR_STD_NOT_FOUND)) {
+    const packed_float3 t = scene.dscene.attributes_float3[tint_desc.offset];
+    EXPECT_NEAR(t.x, 0.2f, 1e-5f);
+    EXPECT_NEAR(t.y, 0.4f, 1e-5f);
+    EXPECT_NEAR(t.z, 0.6f, 1e-5f);
+  }
+
+  const AttributeDescriptor mat_desc = find_attribute(
+      scene.dscene.attributes_map.data(), k0.attribute_map_offset, 0, mat_id);
+  EXPECT_EQ(mat_desc.element, ATTR_ELEMENT_INSTANCE_ARRAY);
+  EXPECT_NE(mat_desc.offset, int(ATTR_STD_NOT_FOUND));
+  if (mat_desc.offset != int(ATTR_STD_NOT_FOUND)) {
+    EXPECT_NEAR(scene.dscene.attributes_float4[mat_desc.offset + 0].w, 10.0f, 1e-5f);
+    EXPECT_NEAR(scene.dscene.attributes_float4[mat_desc.offset + 3].w, 30.0f, 1e-5f);
+    EXPECT_NEAR(scene.dscene.attributes_float4[mat_desc.offset + 6].w, 40.0f, 1e-5f);
+  }
+
+  /* Interactive override swap using ONLY InstanceGroup::tag_update(OVERRIDES_MODIFIED). */
+  group->entries[0].group_shader_override = shader_d;
+  group->tag_update(&scene, OVERRIDES_MODIFIED);
+  scene.device_update(device.get(), progress);
+  EXPECT_EQ(shader_a->reference_count(), 0);
+  EXPECT_TRUE(shader_d->reference_count() > 0);
+  EXPECT_NE(scene.dscene.data.kernel_features & KERNEL_FEATURE_NODE_PORTAL, uint64_t(0));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[1], int(shader_d->id));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[2], int(shader_d->id));
+
+  /* Interactive transform + attribute update preserves attribute_map_offset and refreshes data. */
+  group->entries[0].transforms[0] = transform_translate(250.0f, 0.0f, 0.0f);
+  Attribute *weight_attr = group->entries[0].attributes.find(ustring("weight"));
+  EXPECT_TRUE(weight_attr != nullptr);
+  if (weight_attr) {
+    float *w = weight_attr->data_for_write<float>();
+    w[0] = 11.0f;
+    w[1] = 22.0f;
+    w[2] = 33.0f;
+    w[3] = 44.0f;
+  }
+  group->tag_update(&scene, TRANSFORMS_MODIFIED | ATTRIBUTES_MODIFIED);
+  scene.device_update(device.get(), progress);
+  const KernelInstanceEntry &k0_updated = scene.dscene.instance_entries[0];
+  EXPECT_NEAR(scene.dscene.instance_tfm[k0_updated.tfm_offset + 0].x.w, 250.0f, 1e-5f);
+  EXPECT_NE(k0_updated.attribute_map_offset, uint(ATTR_STD_NOT_FOUND));
+  const AttributeDescriptor weight_desc_2 = find_attribute(
+      scene.dscene.attributes_map.data(), k0_updated.attribute_map_offset, 0, weight_id);
+  EXPECT_NE(weight_desc_2.offset, int(ATTR_STD_NOT_FOUND));
+  if (weight_desc_2.offset != int(ATTR_STD_NOT_FOUND)) {
+    EXPECT_NEAR(scene.dscene.attributes_float[weight_desc_2.offset + 0], 11.0f, 1e-5f);
+    EXPECT_NEAR(scene.dscene.attributes_float[weight_desc_2.offset + 1], 33.0f, 1e-5f);
+    EXPECT_NEAR(scene.dscene.attributes_float[weight_desc_2.offset + 2], 44.0f, 1e-5f);
+  }
+
+  /* Removing override shader via OVERRIDES_MODIFIED dereferences shader_d to 0. */
+  group->entries[0].group_shader_override = nullptr;
+  group->tag_update(&scene, OVERRIDES_MODIFIED);
+  scene.device_update(device.get(), progress);
+  EXPECT_EQ(shader_d->reference_count(), 0);
+  EXPECT_EQ(scene.dscene.instance_shader_overrides[1], -1);
 }
 
 TEST(InstanceGroupDeviceUpload, ZeroOverheadWhenNoInstanceGroups)
