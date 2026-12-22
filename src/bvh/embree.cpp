@@ -24,7 +24,10 @@
 
 #  include "bvh/embree.h"
 
+#  include "kernel/device/cpu/globals.h"
+
 #  include "scene/hair.h"
+#  include "scene/instance_group.h"
 #  include "scene/mesh.h"
 #  include "scene/object.h"
 #  include "scene/pointcloud.h"
@@ -127,10 +130,218 @@ bool BVHEmbree::object_is_attachable(const Object *ob, bool top_level)
   if (!top_level) {
     return true;
   }
-  return ob->is_traceable() && ob->visibility_for_tracing() != 0;
+  return ob->attach_to_root && ob->is_traceable() && ob->visibility_for_tracing() != 0;
 }
 
-bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
+void BVHEmbree::set_instance_plan(const CompiledInstancePlan *plan)
+{
+  instance_plan_ = plan;
+}
+
+void BVHEmbree::set_instance_group(const CompiledInstanceGroup *group)
+{
+  instance_group_ = group;
+  is_instance_group_ = (group != nullptr);
+}
+
+bool BVHEmbree::has_multilevel_lookup() const
+{
+  return ml_lookup_ != nullptr && ml_lookup_->root_slot_count > 0;
+}
+
+const EmbreeMultilevelLookup &BVHEmbree::multilevel_lookup() const
+{
+  assert(ml_lookup_ != nullptr);
+  return *ml_lookup_;
+}
+
+void BVHEmbree::clear_instance_entry_tracking()
+{
+  root_entry_geom_id_base_ = 0;
+  entry_geom_ids_.clear();
+  entry_ids_.clear();
+  entry_counts_.clear();
+  entry_motion_steps_.clear();
+  entry_child_scenes_.clear();
+  entry_is_group_.clear();
+  entry_is_attached_.clear();
+  ml_slot_entry_ids_.clear();
+  ml_entry_child_slot_base_.clear();
+  ml_entry_child_slot_count_.clear();
+  ml_entry_leaf_object_.clear();
+  ml_entry_is_array_.clear();
+  ml_lookup_.reset();
+}
+
+RTCScene BVHEmbree::resolve_entry_child_scene(const CompiledInstanceEntry &entry)
+{
+  if (entry.child == nullptr) {
+    return nullptr;
+  }
+  if (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) {
+    const InstanceGroup *child_group = static_cast<const InstanceGroup *>(entry.child);
+    if (!child_group->bvh) {
+      return nullptr;
+    }
+    return static_cast<const BVHEmbree *>(child_group->bvh.get())->scene;
+  }
+  const Object *leaf_ob = static_cast<const Object *>(entry.child);
+  const Geometry *geom = leaf_ob->get_geometry();
+  if (!geom || !geom->bvh) {
+    return nullptr;
+  }
+  return static_cast<const BVHEmbree *>(geom->bvh.get())->scene;
+}
+
+uint16_t BVHEmbree::effective_entry_motion_steps(const CompiledInstanceEntry &entry)
+{
+  const uint16_t raw = (entry.num_motion_steps > 1) ? entry.num_motion_steps : uint16_t(1);
+  return uint16_t(min(size_t(raw), size_t(RTC_MAX_TIME_STEP_COUNT)));
+}
+
+bool BVHEmbree::entry_matches_recorded(const CompiledInstanceEntry &entry,
+                                       const size_t slot_index,
+                                       const bool check_child_scene) const
+{
+  if (slot_index >= entry_geom_ids_.size()) {
+    return false;
+  }
+  const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
+  const uint16_t steps = effective_entry_motion_steps(entry);
+  const RTCScene child_scene = resolve_entry_child_scene(entry);
+  const uint8_t should_attach = (entry.instance_count > 0 && entry.visibility != 0 &&
+                                 child_scene != nullptr) ?
+                                    1 :
+                                    0;
+  if (entry_ids_[slot_index] != entry.entry_id ||
+      entry_counts_[slot_index] != entry.instance_count ||
+      entry_motion_steps_[slot_index] != steps || entry_is_group_[slot_index] != is_group ||
+      entry_is_attached_[slot_index] != should_attach)
+  {
+    return false;
+  }
+  if (check_child_scene && entry_child_scenes_[slot_index] != child_scene) {
+    return false;
+  }
+  return true;
+}
+
+bool BVHEmbree::group_attach_set_matches(const CompiledInstanceGroup &group) const
+{
+  if (entry_geom_ids_.size() != group.entries.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < group.entries.size(); ++i) {
+    if (!entry_matches_recorded(group.entries[i], i, true)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool BVHEmbree::entry_structure_matches(const CompiledInstanceGroup &group) const
+{
+  if (entry_geom_ids_.size() != group.entries.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < group.entries.size(); ++i) {
+    if (!entry_matches_recorded(group.entries[i], i, false)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool BVHEmbree::root_entry_structure_matches(const CompiledInstancePlan &plan) const
+{
+  if (root_entry_geom_id_base_ != uint32_t(objects.size() * 2)) {
+    return false;
+  }
+  size_t slot = 0;
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    if (!cg.is_root_attached) {
+      continue;
+    }
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      if (!entry_matches_recorded(ce, slot, false)) {
+        return false;
+      }
+      slot++;
+    }
+  }
+  return slot == entry_geom_ids_.size();
+}
+
+void BVHEmbree::rebuild_multilevel_lookup(const CompiledInstancePlan &plan)
+{
+  ml_slot_entry_ids_.clear();
+  ml_entry_child_slot_base_.assign(plan.total_entry_count, 0xFFFFFFFFu);
+  ml_entry_child_slot_count_.assign(plan.total_entry_count, 0u);
+  ml_entry_leaf_object_.assign(plan.total_entry_count, OBJECT_NONE);
+  ml_entry_is_array_.assign(plan.total_entry_count, 0u);
+
+  /* First reserve the root entry slot range [0 .. root_slot_count - 1]. */
+  uint32_t root_slot_count = 0;
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    if (!cg.is_root_attached) {
+      continue;
+    }
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      ml_slot_entry_ids_.push_back(ce.entry_id);
+      root_slot_count++;
+    }
+  }
+
+  /* Append one contiguous slot slice per compiled group so any shared DAG child
+   * group maps its dense local_slot (geomID >> 1) to its global entry_id in O(1). */
+  vector<uint32_t> group_slot_base(plan.groups.size(), 0xFFFFFFFFu);
+  vector<uint32_t> group_slot_count(plan.groups.size(), 0u);
+  for (size_t gi = 0; gi < plan.groups.size(); ++gi) {
+    const CompiledInstanceGroup &cg = plan.groups[gi];
+    group_slot_base[gi] = uint32_t(ml_slot_entry_ids_.size());
+    group_slot_count[gi] = uint32_t(cg.entries.size());
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      ml_slot_entry_ids_.push_back(ce.entry_id);
+    }
+  }
+
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      if (ce.entry_id >= plan.total_entry_count) {
+        continue;
+      }
+      ml_entry_is_array_[ce.entry_id] = (ce.instance_count > 1) ? 1u : 0u;
+      if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) {
+        const int child_gi = ce.compiled_child_group_index;
+        if (child_gi >= 0 && size_t(child_gi) < plan.groups.size()) {
+          ml_entry_child_slot_base_[ce.entry_id] = group_slot_base[child_gi];
+          ml_entry_child_slot_count_[ce.entry_id] = group_slot_count[child_gi];
+        }
+      }
+      else if (ce.child != nullptr) {
+        ml_entry_leaf_object_[ce.entry_id] = static_cast<const Object *>(ce.child)->index;
+      }
+    }
+  }
+
+  ml_lookup_ = make_unique<EmbreeMultilevelLookup>();
+  ml_lookup_->root_geom_id_base = root_entry_geom_id_base_;
+  ml_lookup_->root_slot_count = root_slot_count;
+  ml_lookup_->slot_entry_ids = ml_slot_entry_ids_.empty() ? nullptr : ml_slot_entry_ids_.data();
+  ml_lookup_->slot_entry_count = uint32_t(ml_slot_entry_ids_.size());
+  ml_lookup_->entry_child_slot_base = ml_entry_child_slot_base_.empty() ?
+                                          nullptr :
+                                          ml_entry_child_slot_base_.data();
+  ml_lookup_->entry_child_slot_count = ml_entry_child_slot_count_.empty() ?
+                                           nullptr :
+                                           ml_entry_child_slot_count_.data();
+  ml_lookup_->entry_leaf_object = ml_entry_leaf_object_.empty() ? nullptr :
+                                                                  ml_entry_leaf_object_.data();
+  ml_lookup_->entry_is_array = ml_entry_is_array_.empty() ? nullptr : ml_entry_is_array_.data();
+  ml_lookup_->entry_count = plan.total_entry_count;
+}
+
+bool BVHEmbree::objects_attach_set_matches(const vector<Object *> &objects) const
 {
   if (!params.top_level) {
     return true;
@@ -161,6 +372,40 @@ bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
   return true;
 }
 
+bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
+{
+  if (!params.top_level) {
+    return true;
+  }
+  if (!objects_attach_set_matches(objects)) {
+    return false;
+  }
+  if (instance_plan_ != nullptr && instance_plan_->total_entry_count > 0) {
+    if (root_entry_geom_id_base_ != uint32_t(objects.size() * 2)) {
+      return false;
+    }
+    size_t slot = 0;
+    for (const CompiledInstanceGroup &cg : instance_plan_->groups) {
+      if (!cg.is_root_attached) {
+        continue;
+      }
+      for (const CompiledInstanceEntry &ce : cg.entries) {
+        if (!entry_matches_recorded(ce, slot, true)) {
+          return false;
+        }
+        slot++;
+      }
+    }
+    if (slot != entry_geom_ids_.size()) {
+      return false;
+    }
+  }
+  else if (!entry_geom_ids_.empty()) {
+    return false;
+  }
+  return true;
+}
+
 void BVHEmbree::build(Progress &progress,
                       Stats *stats,
                       RTCDevice rtc_device_,
@@ -175,6 +420,10 @@ void BVHEmbree::build(Progress &progress,
   rtcSetDeviceMemoryMonitorFunction(rtc_device, rtc_memory_monitor_func, stats);
 
   progress.set_substatus("Building BVH");
+
+  build_count_++;
+  is_instance_group_ = false;
+  clear_instance_entry_tracking();
 
   free_sss_group_scenes();
   if (scene) {
@@ -240,6 +489,22 @@ void BVHEmbree::build(Progress &progress,
         if (ob->is_packed() && object_is_attachable(ob, params.top_level)) {
           build_quality = RTC_BUILD_QUALITY_MEDIUM;
           break;
+        }
+      }
+      if (build_quality != RTC_BUILD_QUALITY_MEDIUM && instance_plan_ != nullptr) {
+        for (const CompiledInstanceGroup &cg : instance_plan_->groups) {
+          if (!cg.is_root_attached) {
+            continue;
+          }
+          for (const CompiledInstanceEntry &ce : cg.entries) {
+            if (ce.instance_count > 1 && ce.visibility != 0) {
+              build_quality = RTC_BUILD_QUALITY_MEDIUM;
+              break;
+            }
+          }
+          if (build_quality == RTC_BUILD_QUALITY_MEDIUM) {
+            break;
+          }
         }
       }
     }
@@ -309,6 +574,25 @@ void BVHEmbree::build(Progress &progress,
     if (progress.get_cancel()) {
       return;
     }
+  }
+
+  if (params.top_level && instance_plan_ != nullptr && instance_plan_->total_entry_count > 0) {
+    root_entry_geom_id_base_ = uint32_t(objects.size() * 2);
+    uint32_t local_slot = 0;
+    for (const CompiledInstanceGroup &cg : instance_plan_->groups) {
+      if (!cg.is_root_attached) {
+        continue;
+      }
+      for (const CompiledInstanceEntry &ce : cg.entries) {
+        const uint32_t geom_id = root_entry_geom_id_base_ + local_slot * 2;
+        add_instance_entry(ce, local_slot, geom_id, scene, resolve_entry_child_scene(ce));
+        local_slot++;
+        if (progress.get_cancel()) {
+          return;
+        }
+      }
+    }
+    rebuild_multilevel_lookup(*instance_plan_);
   }
 
   if (progress.get_cancel()) {
@@ -583,6 +867,310 @@ void BVHEmbree::add_instance_array(Object *ob, const int i)
   rtcReleaseGeometry(geom_id);
 }
 #endif
+
+static void write_instance_quaternion_steps(RTCGeometry geom_id,
+                                            const Transform *transforms,
+                                            const size_t num_motion_steps)
+{
+  array<DecomposedTransform> decomp(num_motion_steps);
+  transform_motion_decompose(decomp.data(), transforms, num_motion_steps);
+  for (size_t step = 0; step < num_motion_steps; ++step) {
+    RTCQuaternionDecomposition rtc_decomp;
+    rtcInitQuaternionDecomposition(&rtc_decomp);
+    rtcQuaternionDecompositionSetQuaternion(
+        &rtc_decomp, decomp[step].x.w, decomp[step].x.x, decomp[step].x.y, decomp[step].x.z);
+    rtcQuaternionDecompositionSetScale(
+        &rtc_decomp, decomp[step].y.w, decomp[step].z.w, decomp[step].w.w);
+    rtcQuaternionDecompositionSetTranslation(
+        &rtc_decomp, decomp[step].y.x, decomp[step].y.y, decomp[step].y.z);
+    rtcQuaternionDecompositionSetSkew(
+        &rtc_decomp, decomp[step].z.x, decomp[step].z.y, decomp[step].w.x);
+    rtcSetGeometryTransformQuaternion(geom_id, step, &rtc_decomp);
+  }
+}
+
+static void copy_instance_array_step_slice(char *const dst,
+                                           const Transform *const src,
+                                           const size_t num_instances,
+                                           const size_t num_motion_steps,
+                                           const size_t step)
+{
+  parallel_for(blocked_range<size_t>(0, num_instances, 65536),
+               [&](const blocked_range<size_t> &r) {
+                 for (size_t inst = r.begin(); inst != r.end(); ++inst) {
+                   memcpy(dst + inst * 3 * 4 * sizeof(float),
+                          &src[inst * num_motion_steps + step],
+                          3 * 4 * sizeof(float));
+                 }
+               });
+}
+
+void BVHEmbree::add_instance_entry(const CompiledInstanceEntry &entry,
+                                   const uint32_t local_slot,
+                                   const uint32_t geom_id,
+                                   RTCScene target_scene,
+                                   RTCScene child_scene)
+{
+  (void)local_slot;
+  const uint16_t steps = effective_entry_motion_steps(entry);
+  const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
+  const bool should_attach = (entry.instance_count > 0 && entry.visibility != 0 &&
+                              child_scene != nullptr);
+
+  entry_ids_.push_back(entry.entry_id);
+  entry_counts_.push_back(entry.instance_count);
+  entry_motion_steps_.push_back(steps);
+  entry_child_scenes_.push_back(child_scene);
+  entry_is_group_.push_back(is_group);
+
+  if (!should_attach) {
+    entry_geom_ids_.push_back(RTC_INVALID_GEOMETRY_ID);
+    entry_is_attached_.push_back(0);
+    return;
+  }
+
+  const size_t num_instances = size_t(entry.instance_count);
+  const size_t expected_transforms = num_instances * size_t(steps);
+  assert(entry.transforms.size() >= expected_transforms);
+  if (entry.transforms.size() < expected_transforms) {
+    entry_geom_ids_.push_back(RTC_INVALID_GEOMETRY_ID);
+    entry_is_attached_.push_back(0);
+    return;
+  }
+
+  RTCGeometry geom = nullptr;
+#if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+  if (num_instances > 1) {
+    geom = rtcNewGeometry(rtc_device, RTC_GEOMETRY_TYPE_INSTANCE_ARRAY);
+    rtcSetGeometryBuildQuality(geom, build_quality);
+    rtcSetGeometryInstancedScene(geom, child_scene);
+    rtcSetGeometryTimeStepCount(geom, steps);
+
+    const Transform *const src = entry.transforms.data();
+    for (size_t t = 0; t < size_t(steps); ++t) {
+      void *const transforms = rtcSetNewGeometryBuffer(geom,
+                                                       RTC_BUFFER_TYPE_TRANSFORM,
+                                                       (unsigned int)t,
+                                                       RTC_FORMAT_FLOAT3X4_ROW_MAJOR,
+                                                       3 * 4 * sizeof(float),
+                                                       num_instances);
+      if (transforms) {
+        copy_instance_array_step_slice(
+            static_cast<char *>(transforms), src, num_instances, size_t(steps), t);
+      }
+    }
+  }
+  else
+#endif
+  {
+    geom = rtcNewGeometry(rtc_device, RTC_GEOMETRY_TYPE_INSTANCE);
+    rtcSetGeometryInstancedScene(geom, child_scene);
+    rtcSetGeometryTimeStepCount(geom, steps);
+    if (steps > 1) {
+      write_instance_quaternion_steps(geom, entry.transforms.data(), size_t(steps));
+    }
+    else {
+      rtcSetGeometryTransform(
+          geom, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, (const float *)&entry.transforms[0]);
+    }
+  }
+
+  rtcSetGeometryUserData(geom,
+#  if RTC_VERSION >= 40400
+                         (void *)rtcGetSceneTraversable(child_scene)
+#  else
+                         (void *)child_scene
+#  endif
+  );
+  rtcSetGeometryMask(geom, entry.visibility);
+  rtcSetGeometryEnableFilterFunctionFromArguments(geom, true);
+
+  rtcCommitGeometry(geom);
+  rtcAttachGeometryByID(target_scene, geom, geom_id);
+  rtcReleaseGeometry(geom);
+
+  entry_geom_ids_.push_back(geom_id);
+  entry_is_attached_.push_back(1);
+}
+
+void BVHEmbree::update_instance_entry(const CompiledInstanceEntry &entry,
+                                      const size_t slot_index,
+                                      RTCScene target_scene,
+                                      RTCScene child_scene)
+{
+  if (slot_index >= entry_geom_ids_.size() || !entry_is_attached_[slot_index] ||
+      entry_geom_ids_[slot_index] == RTC_INVALID_GEOMETRY_ID)
+  {
+    return;
+  }
+
+  const uint16_t steps = effective_entry_motion_steps(entry);
+  const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
+  if (entry_counts_[slot_index] != entry.instance_count ||
+      entry_motion_steps_[slot_index] != steps || entry_is_group_[slot_index] != is_group)
+  {
+    LOG_WARNING << "BVHEmbree::update_instance_entry: entry mismatch at slot " << slot_index
+                << " (built count=" << entry_counts_[slot_index]
+                << " steps=" << entry_motion_steps_[slot_index]
+                << ", current count=" << entry.instance_count << " steps=" << steps
+                << "); skipping update.";
+    return;
+  }
+
+  const size_t num_instances = size_t(entry.instance_count);
+  if (entry.transforms.size() < num_instances * size_t(steps)) {
+    return;
+  }
+
+  RTCGeometry geom = rtcGetGeometry(target_scene, entry_geom_ids_[slot_index]);
+  if (!geom) {
+    return;
+  }
+
+  if (child_scene != nullptr && child_scene != entry_child_scenes_[slot_index]) {
+    rtcSetGeometryInstancedScene(geom, child_scene);
+    rtcSetGeometryUserData(geom,
+#  if RTC_VERSION >= 40400
+                           (void *)rtcGetSceneTraversable(child_scene)
+#  else
+                           (void *)child_scene
+#  endif
+    );
+    entry_child_scenes_[slot_index] = child_scene;
+  }
+
+#if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+  if (num_instances > 1) {
+    const Transform *const src = entry.transforms.data();
+    for (size_t t = 0; t < size_t(steps); ++t) {
+      void *const transforms = rtcGetGeometryBufferData(
+          geom, RTC_BUFFER_TYPE_TRANSFORM, (unsigned int)t);
+      if (transforms) {
+        copy_instance_array_step_slice(
+            static_cast<char *>(transforms), src, num_instances, size_t(steps), t);
+        rtcUpdateGeometryBuffer(geom, RTC_BUFFER_TYPE_TRANSFORM, (unsigned int)t);
+      }
+    }
+  }
+  else
+#endif
+  {
+    if (steps > 1) {
+      write_instance_quaternion_steps(geom, entry.transforms.data(), size_t(steps));
+    }
+    else {
+      rtcSetGeometryTransform(
+          geom, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, (const float *)&entry.transforms[0]);
+    }
+  }
+
+  rtcCommitGeometry(geom);
+}
+
+void BVHEmbree::build_group(Progress &progress,
+                            Stats *stats,
+                            RTCDevice rtc_device_,
+                            const CompiledInstanceGroup &group,
+                            const bool rtc_device_is_sycl_)
+{
+  rtc_device = rtc_device_;
+  rtc_device_is_sycl = rtc_device_is_sycl_;
+  stats_ = stats;
+  assert(rtc_device);
+
+  rtcSetDeviceErrorFunction(rtc_device, rtc_error_func, nullptr);
+  rtcSetDeviceMemoryMonitorFunction(rtc_device, rtc_memory_monitor_func, stats);
+
+  progress.set_substatus("Building InstanceGroup BVH");
+
+  build_count_++;
+  is_instance_group_ = true;
+  instance_group_ = &group;
+  clear_instance_entry_tracking();
+
+  free_sss_group_scenes();
+  if (scene) {
+    rtcReleaseScene(scene);
+    scene = nullptr;
+  }
+
+  const bool dynamic = (params.bvh_type == BVH_TYPE_DYNAMIC);
+  const bool compact = params.use_compact_structure;
+  scene_is_dynamic_ = dynamic;
+
+  build_quality = dynamic ? RTC_BUILD_QUALITY_LOW :
+                            (params.use_spatial_split ? RTC_BUILD_QUALITY_HIGH :
+                                                        RTC_BUILD_QUALITY_MEDIUM);
+#if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+  /* Preserve Atelier patch 0041 for sub-IASes carrying packed instance arrays. */
+  if (dynamic) {
+    const char *env = std::getenv("CYCLES_EMBREE_PACKED_MEDIUM");
+    const bool allow_medium = !(env && (env[0] == '0' && env[1] == '\0'));
+    if (allow_medium) {
+      for (const CompiledInstanceEntry &ce : group.entries) {
+        if (ce.instance_count > 1 && ce.visibility != 0) {
+          build_quality = RTC_BUILD_QUALITY_MEDIUM;
+          break;
+        }
+      }
+    }
+  }
+#endif
+  if (build_quality == RTC_BUILD_QUALITY_HIGH && rtc_device_is_sycl) {
+    build_quality = RTC_BUILD_QUALITY_MEDIUM;
+  }
+
+  scene = rtcNewScene(rtc_device);
+  const RTCSceneFlags scene_flags = (dynamic ? RTC_SCENE_FLAG_DYNAMIC : RTC_SCENE_FLAG_NONE) |
+                                    (compact ? RTC_SCENE_FLAG_COMPACT : RTC_SCENE_FLAG_NONE) |
+                                    RTC_SCENE_FLAG_ROBUST |
+                                    RTC_SCENE_FLAG_FILTER_FUNCTION_IN_ARGUMENTS;
+  rtcSetSceneFlags(scene, scene_flags);
+  rtcSetSceneBuildQuality(scene, build_quality);
+
+  root_entry_geom_id_base_ = 0;
+  entry_geom_ids_.reserve(group.entries.size());
+  entry_ids_.reserve(group.entries.size());
+  entry_counts_.reserve(group.entries.size());
+  entry_motion_steps_.reserve(group.entries.size());
+  entry_child_scenes_.reserve(group.entries.size());
+  entry_is_group_.reserve(group.entries.size());
+  entry_is_attached_.reserve(group.entries.size());
+
+  for (size_t i = 0; i < group.entries.size(); ++i) {
+    const CompiledInstanceEntry &ce = group.entries[i];
+    add_instance_entry(
+        ce, uint32_t(i), uint32_t(i * 2), scene, resolve_entry_child_scene(ce));
+    if (progress.get_cancel()) {
+      return;
+    }
+  }
+
+  rtcCommitScene(scene);
+}
+
+void BVHEmbree::refit_group(Progress &progress, const CompiledInstanceGroup &group)
+{
+  if (!scene_is_dynamic_ || !scene) {
+    build_group(progress, stats_, rtc_device, group, rtc_device_is_sycl);
+    return;
+  }
+
+  progress.set_substatus("Refitting InstanceGroup BVH nodes");
+  refit_count_++;
+  instance_group_ = &group;
+
+  if (entry_geom_ids_.size() != group.entries.size()) {
+    return;
+  }
+
+  for (size_t i = 0; i < group.entries.size(); ++i) {
+    const CompiledInstanceEntry &ce = group.entries[i];
+    update_instance_entry(ce, i, scene, resolve_entry_child_scene(ce));
+  }
+
+  rtcCommitScene(scene);
+}
 
 void BVHEmbree::add_triangles(const Object *ob,
                               const Mesh *mesh,
@@ -1061,6 +1649,7 @@ void BVHEmbree::refit(Progress &progress)
   }
 
   progress.set_substatus("Refitting BVH nodes");
+  refit_count_++;
 
   /* Atelier patch: refit may only touch slots build actually attached.
    * Re-testing the object here cannot work: the cull predicate is evaluated
@@ -1167,6 +1756,22 @@ void BVHEmbree::refit(Progress &progress)
       }
     }
     geom_id += 2;
+  }
+
+  if (params.top_level && instance_plan_ != nullptr && instance_plan_->total_entry_count > 0 &&
+      root_entry_structure_matches(*instance_plan_))
+  {
+    size_t slot = 0;
+    for (const CompiledInstanceGroup &cg : instance_plan_->groups) {
+      if (!cg.is_root_attached) {
+        continue;
+      }
+      for (const CompiledInstanceEntry &ce : cg.entries) {
+        update_instance_entry(ce, slot, scene, resolve_entry_child_scene(ce));
+        slot++;
+      }
+    }
+    rebuild_multilevel_lookup(*instance_plan_);
   }
 
   rtcCommitScene(scene);

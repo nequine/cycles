@@ -54,6 +54,7 @@ class CPUDevice : public Device {
   RTCScene embree_traversable = nullptr;
   vector<RTCScene> embree_sss_group_traversables;
 #  endif
+  const EmbreeMultilevelLookup *embree_multilevel_lookup = nullptr;
   RTCDevice embree_device;
 #endif
 #if defined(WITH_PATH_GUIDING)

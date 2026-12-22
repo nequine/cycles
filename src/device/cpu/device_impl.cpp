@@ -291,20 +291,39 @@ void CPUDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
       bvh->params.bvh_layout == BVH_LAYOUT_MULTI_EMBREEGPU_EMBREE)
   {
     BVHEmbree *const bvh_embree = static_cast<BVHEmbree *>(bvh);
-    if (refit) {
-      bvh_embree->refit(progress);
+    if (bvh_embree->is_instance_group()) {
+      const CompiledInstanceGroup *group = bvh_embree->instance_group();
+      assert(group != nullptr);
+      if (refit) {
+        bvh_embree->refit_group(progress, *group);
+      }
+      else {
+        bvh_embree->build_group(progress, &stats, embree_device, *group);
+      }
     }
     else {
-      bvh_embree->build(progress, &stats, embree_device);
-    }
+      if (refit) {
+        bvh_embree->refit(progress);
+      }
+      else {
+        bvh_embree->build(progress, &stats, embree_device);
+      }
 
-    if (bvh->params.top_level) {
+      if (bvh->params.top_level) {
 #  if RTC_VERSION >= 40400
-      embree_traversable = rtcGetSceneTraversable(bvh_embree->scene);
+        embree_traversable = rtcGetSceneTraversable(bvh_embree->scene);
 #  else
-      embree_traversable = bvh_embree->scene;
+        embree_traversable = bvh_embree->scene;
 #  endif
-      embree_sss_group_traversables = bvh_embree->sss_group_traversables;
+        embree_sss_group_traversables = bvh_embree->sss_group_traversables;
+        embree_multilevel_lookup = bvh_embree->has_multilevel_lookup() ?
+                                       &bvh_embree->multilevel_lookup() :
+                                       nullptr;
+        kernel_globals.embree_multilevel_lookup = embree_multilevel_lookup;
+        for (ThreadKernelGlobalsCPU &kg : kernel_thread_globals_) {
+          kg.embree_multilevel_lookup = embree_multilevel_lookup;
+        }
+      }
     }
   }
   else

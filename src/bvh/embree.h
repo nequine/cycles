@@ -12,10 +12,15 @@
 #  include "bvh/bvh.h"
 #  include "bvh/params.h"
 
+#  include "util/unique_ptr.h"
 #  include "util/vector.h"
 
 CCL_NAMESPACE_BEGIN
 
+struct CompiledInstanceEntry;
+struct CompiledInstanceGroup;
+struct CompiledInstancePlan;
+struct EmbreeMultilevelLookup;
 class Hair;
 class Mesh;
 class PointCloud;
@@ -27,6 +32,39 @@ class BVHEmbree : public BVH {
              RTCDevice rtc_device,
              const bool rtc_device_is_sycl_ = false);
   void refit(Progress &progress);
+
+  /* Multi-level InstanceGroup sub-IAS build, partial refit, and attachment checks. */
+  void build_group(Progress &progress,
+                   Stats *stats,
+                   RTCDevice rtc_device,
+                   const CompiledInstanceGroup &group,
+                   bool rtc_device_is_sycl_ = false);
+  void refit_group(Progress &progress, const CompiledInstanceGroup &group);
+  bool group_attach_set_matches(const CompiledInstanceGroup &group) const;
+  bool entry_structure_matches(const CompiledInstanceGroup &group) const;
+  bool root_entry_structure_matches(const CompiledInstancePlan &plan) const;
+  bool objects_attach_set_matches(const vector<Object *> &objects) const;
+
+  void set_instance_plan(const CompiledInstancePlan *plan);
+  void set_instance_group(const CompiledInstanceGroup *group);
+  bool is_instance_group() const
+  {
+    return is_instance_group_;
+  }
+  const CompiledInstanceGroup *instance_group() const
+  {
+    return instance_group_;
+  }
+  bool has_multilevel_lookup() const;
+  const EmbreeMultilevelLookup &multilevel_lookup() const;
+  uint64_t build_count() const
+  {
+    return build_count_;
+  }
+  uint64_t refit_count() const
+  {
+    return refit_count_;
+  }
 
   /* Atelier patch: whether the objects build attached still match the ones
    * it would attach now. A refit may only touch attached slots, so a changed
@@ -59,6 +97,15 @@ class BVHEmbree : public BVH {
   void add_instance(Object *ob, const int i, RTCScene target_scene = nullptr);
   /* Atelier packed instances (docs/cycles-instancing.md). */
   void add_instance_array(Object *ob, const int i);
+  void add_instance_entry(const CompiledInstanceEntry &entry,
+                          uint32_t local_slot,
+                          uint32_t geom_id,
+                          RTCScene target_scene,
+                          RTCScene child_scene);
+  void update_instance_entry(const CompiledInstanceEntry &entry,
+                             size_t slot_index,
+                             RTCScene target_scene,
+                             RTCScene child_scene);
   void add_curves(const Object *ob, const Hair *hair, const int i);
   void add_points(const Object *ob, const PointCloud *pointcloud, const int i);
   void add_gsplats(const Object *ob, const PointCloud *pointcloud, const int i);
@@ -103,6 +150,38 @@ class BVHEmbree : public BVH {
   Stats *stats_ = nullptr;
   bool scene_is_dynamic_ = false;
   bool blas_has_deformed_ = false;
+
+  /* Multi-level InstanceGroup tracking (empty for leaf BLASes and non-multilevel scenes). */
+  bool is_instance_group_ = false;
+  const CompiledInstancePlan *instance_plan_ = nullptr;
+  const CompiledInstanceGroup *instance_group_ = nullptr;
+  uint32_t root_entry_geom_id_base_ = 0;
+  vector<uint32_t> entry_geom_ids_;
+  vector<uint32_t> entry_ids_;
+  vector<uint32_t> entry_counts_;
+  vector<uint16_t> entry_motion_steps_;
+  vector<RTCScene> entry_child_scenes_;
+  vector<uint8_t> entry_is_group_;
+  vector<uint8_t> entry_is_attached_;
+
+  /* Backing storage for the CPU O(1) slot->entry lookup table exposed to cpu/bvh.h. */
+  vector<uint32_t> ml_slot_entry_ids_;
+  vector<uint32_t> ml_entry_child_slot_base_;
+  vector<uint32_t> ml_entry_child_slot_count_;
+  vector<int> ml_entry_leaf_object_;
+  vector<uint8_t> ml_entry_is_array_;
+  unique_ptr<EmbreeMultilevelLookup> ml_lookup_;
+
+  uint64_t build_count_ = 0;
+  uint64_t refit_count_ = 0;
+
+  void clear_instance_entry_tracking();
+  void rebuild_multilevel_lookup(const CompiledInstancePlan &plan);
+  bool entry_matches_recorded(const CompiledInstanceEntry &entry,
+                              size_t slot_index,
+                              bool check_child_scene) const;
+  static RTCScene resolve_entry_child_scene(const CompiledInstanceEntry &entry);
+  static uint16_t effective_entry_motion_steps(const CompiledInstanceEntry &entry);
 };
 
 CCL_NAMESPACE_END

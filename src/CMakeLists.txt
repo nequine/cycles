@@ -284,6 +284,12 @@ if(WITH_CYCLES_DEVICE_ONEAPI)
 endif()
 
 if(WITH_EMBREE)
+  # Ensure a sidecar Embree install takes precedence over any shared dep prefix
+  # (e.g. vcpkg) that also contains older embree4 headers with a different
+  # RTC_MAX_INSTANCE_LEVEL_COUNT ABI.
+  if(EMBREE_INCLUDE_DIRS)
+    include_directories(BEFORE SYSTEM ${EMBREE_INCLUDE_DIRS})
+  endif()
   add_definitions(-DWITH_EMBREE)
   if(WITH_CYCLES_DEVICE_ONEAPI AND EMBREE_SYCL_SUPPORT)
     # NOTE: The debug version of Embree is built without SYCL support on Windows

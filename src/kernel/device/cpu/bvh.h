@@ -61,6 +61,12 @@ using numhit_t = uint32_t;
 
 #define EMBREE_IS_HAIR(x) (x & 1)
 
+#if RTC_MAX_INSTANCE_LEVEL_COUNT >= 4
+#  define CYCLES_EMBREE_MULTILEVEL_INSTANCING 1
+#else
+#  define CYCLES_EMBREE_MULTILEVEL_INSTANCING 0
+#endif
+
 /* Intersection context. */
 
 struct CCLFirstHitContext : public RTCRayQueryContext {
@@ -123,7 +129,96 @@ ccl_device_inline void kernel_embree_setup_rayhit(const Ray &ray,
 {
   kernel_embree_setup_ray(ray, rayhit.ray, visibility);
   rayhit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
-  rayhit.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
+  for (uint l = 0; l < uint(RTC_MAX_INSTANCE_LEVEL_COUNT); ++l) {
+    rayhit.hit.instID[l] = RTC_INVALID_GEOMETRY_ID;
+    rayhit.hit.instPrimID[l] = RTC_INVALID_GEOMETRY_ID;
+  }
+}
+
+ccl_device_inline const EmbreeMultilevelLookup *kernel_embree_get_multilevel_lookup(
+    const KernelGlobals kg)
+{
+#if defined(__KERNEL_ONEAPI__) || !CYCLES_EMBREE_MULTILEVEL_INSTANCING
+  (void)kg;
+  return nullptr;
+#else
+  return (kg != nullptr) ? kg->embree_multilevel_lookup : nullptr;
+#endif
+}
+
+/* Resolves an Embree hit to its Cycles leaf object index and optional multi-level
+ * instance path in O(depth). Regular root objects and single-level packed arrays
+ * (instID[0] < root_geom_id_base) take the fast single-level path unchanged. */
+ccl_device_inline bool kernel_embree_resolve_hit(
+    const KernelGlobals kg,
+    const RTCHit *hit,
+    ccl_private int *out_object,
+    ccl_private MultilevelInstancePath *out_ml_path = nullptr)
+{
+  const EmbreeMultilevelLookup *lookup = kernel_embree_get_multilevel_lookup(kg);
+  const unsigned int inst0 = hit->instID[0];
+
+#if CYCLES_EMBREE_MULTILEVEL_INSTANCING
+  if (lookup != nullptr && lookup->root_slot_count > 0u && inst0 != RTC_INVALID_GEOMETRY_ID &&
+      inst0 >= lookup->root_geom_id_base)
+  {
+    uint2 inst_entries = make_uint2(0u, 0u);
+    uint inst_idxs[4] = {INSTANCE_LEVEL_NONE,
+                         INSTANCE_LEVEL_NONE,
+                         INSTANCE_LEVEL_NONE,
+                         INSTANCE_LEVEL_NONE};
+    uint prev_entry_id = 0xFFFFFFFFu;
+
+    for (uint level = 0u; level < 4u && level < uint(RTC_MAX_INSTANCE_LEVEL_COUNT); ++level) {
+      const unsigned int inst_geom_id = hit->instID[level];
+      if (inst_geom_id == RTC_INVALID_GEOMETRY_ID) {
+        break;
+      }
+
+      uint entry_id = 0xFFFFFFFFu;
+      if (level == 0u) {
+        const uint slot = (inst_geom_id - lookup->root_geom_id_base) >> 1;
+        if (slot < lookup->root_slot_count) {
+          entry_id = lookup->slot_entry_ids[slot];
+        }
+      }
+      else if (prev_entry_id < lookup->entry_count) {
+        const uint child_base = lookup->entry_child_slot_base[prev_entry_id];
+        const uint child_count = lookup->entry_child_slot_count[prev_entry_id];
+        const uint slot = inst_geom_id >> 1;
+        if (child_base != 0xFFFFFFFFu && slot < child_count) {
+          entry_id = lookup->slot_entry_ids[child_base + slot];
+        }
+      }
+
+      if (entry_id == 0xFFFFFFFFu || entry_id >= lookup->entry_count) {
+        break;
+      }
+
+      const uint local_idx = lookup->entry_is_array[entry_id] ? uint(hit->instPrimID[level]) : 0u;
+      inst_entries = multilevel_pack_entry_id(inst_entries, level, entry_id);
+      inst_idxs[level] = local_idx;
+      prev_entry_id = entry_id;
+    }
+
+    *out_object = (prev_entry_id < lookup->entry_count) ?
+                      lookup->entry_leaf_object[prev_entry_id] :
+                      OBJECT_NONE;
+    if (out_ml_path != nullptr) {
+      out_ml_path->inst_entries = inst_entries;
+      out_ml_path->inst_idx = make_uint4(inst_idxs[0], inst_idxs[1], inst_idxs[2], inst_idxs[3]);
+    }
+    return true;
+  }
+#else
+  (void)lookup;
+#endif
+
+  *out_object = (inst0 != RTC_INVALID_GEOMETRY_ID ? inst0 : hit->geomID) / 2;
+  if (out_ml_path != nullptr) {
+    *out_ml_path = multilevel_instance_path_none();
+  }
+  return false;
 }
 
 ccl_device_inline int kernel_embree_get_hit_object(const RTCHit *hit)
@@ -145,12 +240,13 @@ ccl_device_inline int kernel_embree_get_hit_instance(const RTCHit *hit)
 #endif
 }
 
-ccl_device_inline bool kernel_embree_is_self_intersection(const KernelGlobals kg,
-                                                          const RTCHit *hit,
-                                                          const Ray *ray)
+ccl_device_inline bool kernel_embree_is_self_intersection(
+    const KernelGlobals kg,
+    const RTCHit *hit,
+    const Ray *ray,
+    const int object,
+    const uint64_t hit_instance_hash = 0ull)
 {
-  const int object = kernel_embree_get_hit_object(hit);
-
   int prim;
   if ((ray->self.object == object) || (ray->self.light_object == object)) {
     const int prim_offset = kernel_data_fetch(object_prim_offset, object);
@@ -165,27 +261,34 @@ ccl_device_inline bool kernel_embree_is_self_intersection(const KernelGlobals kg
     prim = kernel_data_fetch(curve_segments, prim).prim;
   }
 
-  return intersection_skip_self_shadow(ray->self, object, prim);
+  return intersection_skip_self_shadow(ray->self, object, prim, hit_instance_hash);
 }
 
-ccl_device_inline void kernel_embree_convert_hit(KernelGlobals kg,
-                                                 const RTCRay *ray,
-                                                 const RTCHit *hit,
-                                                 Intersection *isect)
+ccl_device_inline void kernel_embree_convert_hit(
+    KernelGlobals kg,
+    const RTCRay *ray,
+    const RTCHit *hit,
+    Intersection *isect,
+    ccl_private MultilevelInstancePath *out_ml_path = nullptr)
 {
-  const int object = kernel_embree_get_hit_object(hit);
+  int object = OBJECT_NONE;
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+  const bool is_multilevel = kernel_embree_resolve_hit(kg, hit, &object, &ml_path);
   const int prim_offset = kernel_data_fetch(object_prim_offset, object);
 
   isect->t = ray->tfar;
   isect->prim = hit->primID + prim_offset;
   isect->object = object;
-  /* Only packed prototypes (ingested as instance arrays) carry a
-   * meaningful instPrimID; regular instances and direct geometry leave it
-   * unspecified (docs/cycles-instancing.md). */
-  isect->instance = (kernel_data_fetch(object_flag, isect->object) &
-                     SD_OBJECT_PACKED_INSTANCES) ?
+  /* Multi-level hits store their full path in ml_path (leaving isect->instance
+   * as OBJECT_NONE so shading never collides with the single-level packed path).
+   * Single-level packed prototypes carry a meaningful instPrimID. */
+  isect->instance = (!is_multilevel && (kernel_data_fetch(object_flag, isect->object) &
+                                        SD_OBJECT_PACKED_INSTANCES)) ?
                         kernel_embree_get_hit_instance(hit) :
                         OBJECT_NONE;
+  if (out_ml_path != nullptr) {
+    *out_ml_path = ml_path;
+  }
 
   const bool is_hair = hit->geomID & 1;
   if (is_hair) {
@@ -239,13 +342,22 @@ ccl_device_forceinline void kernel_embree_filter_intersection_func_impl(
 #endif
   const Ray *cray = ctx->ray;
 
-  if (kernel_embree_is_self_intersection(kg, hit, cray)) {
+  int object = OBJECT_NONE;
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+  const bool is_multilevel = kernel_embree_resolve_hit(kg, hit, &object, &ml_path);
+  const uint64_t hit_instance_hash = is_multilevel ?
+                                         multilevel_instance_hash(ml_path.inst_entries,
+                                                                  ml_path.inst_idx) :
+                                         0ull;
+
+  if (kernel_embree_is_self_intersection(kg, hit, cray, object, hit_instance_hash)) {
     *args->valid = 0;
     return;
   }
 
 #ifdef __SHADOW_LINKING__
-  if (intersection_skip_shadow_link(kg, cray->self, kernel_embree_get_hit_object(hit))) {
+  if (intersection_skip_shadow_link(kg, cray->self, object, ml_path.inst_entries, ml_path.inst_idx))
+  {
     *args->valid = 0;
     return;
   }
@@ -286,7 +398,7 @@ ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
     const RTCIntersectFunctionNArguments *args)
 {
   kernel_assert(args->N == 1);
-  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT == 1);
+  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT >= 1);
 
 #if defined(__GSPLATS__)
   CCLFirstHitContext *ctx = (CCLFirstHitContext *)(args->context);
@@ -334,7 +446,9 @@ ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
   potential_hit.v = 0.0f;
   potential_hit.primID = args->primID;
   potential_hit.geomID = args->geomID;
-  potential_hit.instID[0] = ctx->instID[0];
+  for (uint l = 0; l < uint(RTC_MAX_INSTANCE_LEVEL_COUNT); ++l) {
+    potential_hit.instID[l] = ctx->instID[l];
+  }
 
   const float old_tfar = ray_hit->ray.tfar;
   ray_hit->ray.tfar = isect_t;
@@ -365,7 +479,7 @@ ccl_device_forceinline void kernel_embree_custom_occluded_func_impl(
     const RTCOccludedFunctionNArguments *args)
 {
   kernel_assert(args->N == 1);
-  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT == 1);
+  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT >= 1);
 
 #if defined(__GSPLATS__)
   if (!args->valid[0]) {
@@ -471,10 +585,11 @@ ccl_device_forceinline void kernel_embree_filter_occluded_shadow_all_func_impl(
 #endif
 
   Intersection isect;
-  kernel_embree_convert_hit(kg, ray, hit, &isect);
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+  kernel_embree_convert_hit(kg, ray, hit, &isect, &ml_path);
 
   if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_ALL & ~ISECT_TEST_VISIBILITY_FLAG>(
-          kg, payload.state, payload, payload.base.ray_self, 0, isect))
+          kg, payload.state, payload, payload.base.ray_self, 0, isect, ml_path.inst_entries, ml_path.inst_idx))
   {
     return;
   }
@@ -725,12 +840,17 @@ kernel_embree_custom_occluded_volume_func_static(const RTCOccludedFunctionNArgum
 
 /* Scene intersection. */
 
-ccl_device_intersect bool kernel_embree_intersect(KernelGlobals kg,
-                                                  const ccl_private Ray *ray,
-                                                  const uint visibility,
-                                                  ccl_private Intersection *isect)
+ccl_device_intersect bool kernel_embree_intersect(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    const uint visibility,
+    ccl_private Intersection *isect,
+    ccl_private MultilevelInstancePath *out_ml_path = nullptr)
 {
   isect->t = ray->tmax;
+  if (out_ml_path != nullptr) {
+    *out_ml_path = multilevel_instance_path_none();
+  }
   CCLFirstHitContext ctx;
   rtcInitRayQueryContext(&ctx);
 #ifdef __KERNEL_ONEAPI__
@@ -760,7 +880,7 @@ ccl_device_intersect bool kernel_embree_intersect(KernelGlobals kg,
     return false;
   }
 
-  kernel_embree_convert_hit(kg, &ray_hit.ray, &ray_hit.hit, isect);
+  kernel_embree_convert_hit(kg, &ray_hit.ray, &ray_hit.hit, isect, out_ml_path);
   return true;
 }
 

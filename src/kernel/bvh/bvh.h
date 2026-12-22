@@ -222,11 +222,16 @@ ccl_device_intersect void scene_intersect_shadow_all(KernelGlobals kg,
 #    include "kernel/bvh/traversal.h"
 #  endif
 
-ccl_device_intersect bool scene_intersect(KernelGlobals kg,
-                                          const ccl_private Ray *ray,
-                                          const uint visibility,
-                                          ccl_private Intersection *isect)
+ccl_device_intersect bool scene_intersect(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    const uint visibility,
+    ccl_private Intersection *isect,
+    ccl_private MultilevelInstancePath *out_ml_path = nullptr)
 {
+  if (out_ml_path != nullptr) {
+    *out_ml_path = multilevel_instance_path_none();
+  }
   if (!intersection_ray_valid(ray)) {
     return false;
   }
@@ -235,7 +240,7 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
   IF_USING_EMBREE
   {
     if (kernel_data.device_bvh) {
-      return kernel_embree_intersect(kg, ray, visibility, isect);
+      return kernel_embree_intersect(kg, ray, visibility, isect, out_ml_path);
     }
   }
 #  endif

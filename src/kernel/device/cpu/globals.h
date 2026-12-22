@@ -22,6 +22,20 @@ CCL_NAMESPACE_BEGIN
 struct IntegratorSplitBranchCPU;
 struct OSLGlobals;
 
+/* Compact read-only slot->entry lookup table owned by BVHEmbree for O(1)
+ * multi-level instance path reconstruction during CPU Embree traversal. */
+struct EmbreeMultilevelLookup {
+  uint32_t root_geom_id_base = 0;
+  uint32_t root_slot_count = 0;
+  const uint32_t *slot_entry_ids = nullptr;
+  uint32_t slot_entry_count = 0;
+  const uint32_t *entry_child_slot_base = nullptr;
+  const uint32_t *entry_child_slot_count = nullptr;
+  const int *entry_leaf_object = nullptr;
+  const uint8_t *entry_is_array = nullptr;
+  uint32_t entry_count = 0;
+};
+
 /* On the CPU, we pass along the struct KernelGlobals to nearly everywhere in
  * the kernel, to access constant data. These are all stored as flat arrays.
  * these are really just standard arrays. We can't use actually globals because
@@ -46,6 +60,8 @@ struct KernelGlobalsCPU {
 #include "kernel/data_arrays.h"
 
   KernelData data = {};
+
+  const EmbreeMultilevelLookup *embree_multilevel_lookup = nullptr;
 
   KernelImageLoadRequestedCPU image_load_requested_cpu;
 

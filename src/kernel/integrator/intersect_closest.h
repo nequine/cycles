@@ -394,7 +394,12 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
   else {
     ray.self.instance_hash = 0ull;
   }
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+#ifdef __EMBREE__
+  bool hit = scene_intersect(kg, &ray, visibility, &isect, &ml_path);
+#else
   bool hit = scene_intersect(kg, &ray, visibility, &isect);
+#endif
 
   /* TODO: remove this and do it in the various intersection functions instead. */
   if (!hit) {
@@ -448,8 +453,13 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
           hit;
   }
 
+  if (!hit || (isect.type & PRIMITIVE_LAMP)) {
+    ml_path = multilevel_instance_path_none();
+  }
+
   /* Write intersection result into global integrator state memory. */
   integrator_state_write_isect(state, &isect);
+  integrator_state_write_isect_multilevel(kg, state, &ml_path);
 
   /* Setup up next kernel to be executed. */
   integrator_intersect_next_kernel<DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST>(

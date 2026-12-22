@@ -4,6 +4,9 @@
 
 #include "bvh/bvh.h"
 #include "bvh/bvh2.h"
+#ifdef WITH_EMBREE
+#  include "bvh/embree.h"
+#endif
 #include "bvh/params.h"
 
 #include "device/device.h"
@@ -11,6 +14,7 @@
 #include "scene/attribute.h"
 #include "scene/camera.h"
 #include "scene/geometry.h"
+#include "scene/instance_group.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
@@ -115,6 +119,109 @@ void GeometryManager::device_update_bvh(Device *device,
 
   LOG_INFO << "Using " << bvh_layout_name(bparams.bvh_layout) << " layout.";
 
+  bool multilevel_root_dirty = false;
+  bool has_multilevel_plan = false;
+#ifdef WITH_EMBREE
+  const CompiledInstancePlan *instance_plan = nullptr;
+  if (bparams.bvh_layout == BVH_LAYOUT_EMBREE && !scene->instance_groups.empty()) {
+    scene->object_manager->ensure_compiled_instance_plan(scene);
+    const CompiledInstancePlan &plan = scene->object_manager->compiled_instance_plan();
+    if (plan.total_entry_count > 0) {
+      has_multilevel_plan = true;
+      instance_plan = &plan;
+
+      const size_t num_groups = plan.groups.size();
+      vector<uint8_t> group_dirty(num_groups, 0);
+      vector<uint8_t> is_referenced_as_child(num_groups, 0);
+      for (const CompiledInstanceGroup &cg : plan.groups) {
+        for (const CompiledInstanceEntry &ce : cg.entries) {
+          if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP &&
+              ce.compiled_child_group_index >= 0 &&
+              size_t(ce.compiled_child_group_index) < num_groups)
+          {
+            is_referenced_as_child[ce.compiled_child_group_index] = 1;
+          }
+        }
+      }
+
+      /* Bottom-up topological build / partial refit for InstanceGroup sub-IASes. */
+      for (size_t gi = 0; gi < num_groups; ++gi) {
+        const CompiledInstanceGroup &cg = plan.groups[gi];
+        InstanceGroup *group = cg.source;
+        if (!group) {
+          continue;
+        }
+
+        bool dirty = false;
+        bool own_topo_modified = (group->update_flags & TOPOLOGY_MODIFIED) != 0;
+        for (const InstanceGroup *src : cg.source_groups) {
+          if (src && src->update_flags != INSTANCE_GROUP_UPDATE_NONE) {
+            dirty = true;
+            if (src != group && (src->update_flags & TOPOLOGY_MODIFIED) != 0) {
+              own_topo_modified = true;
+            }
+          }
+        }
+        for (const CompiledInstanceEntry &ce : cg.entries) {
+          if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) {
+            const int child_gi = ce.compiled_child_group_index;
+            if (child_gi >= 0 && size_t(child_gi) < num_groups && group_dirty[child_gi]) {
+              dirty = true;
+            }
+          }
+          else if (ce.child_type == InstanceEntry::CHILD_OBJECT && ce.child != nullptr) {
+            const Object *leaf_ob = static_cast<const Object *>(ce.child);
+            const Geometry *leaf_geom = leaf_ob->get_geometry();
+            if (leaf_geom && (leaf_geom->is_modified() || leaf_geom->need_update_bvh_for_offset)) {
+              dirty = true;
+            }
+          }
+        }
+
+        if (cg.is_root_attached && !is_referenced_as_child[gi]) {
+          /* Root-only groups are attached directly into the root TLAS below; skip
+           * building a duplicate standalone sub-IAS RTCScene. */
+          group->bvh.reset();
+          if (dirty) {
+            group_dirty[gi] = 1;
+            multilevel_root_dirty = true;
+          }
+          continue;
+        }
+
+        BVHEmbree *group_bvh = static_cast<BVHEmbree *>(group->bvh.get());
+        if (!dirty && group_bvh != nullptr && group_bvh->group_attach_set_matches(cg)) {
+          continue;
+        }
+
+        if (group_bvh == nullptr) {
+          group->bvh = BVH::create(bparams, scene->geometry, scene->objects, device);
+          group_bvh = static_cast<BVHEmbree *>(group->bvh.get());
+        }
+        group_bvh->set_instance_group(&cg);
+
+        const bool group_can_refit = (group_bvh->scene != nullptr) && !own_topo_modified &&
+                                     scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
+                                     group_bvh->entry_structure_matches(cg);
+        device->build_bvh(group_bvh, progress, group_can_refit);
+        group_dirty[gi] = 1;
+        if (cg.is_root_attached) {
+          multilevel_root_dirty = true;
+        }
+        if (progress.get_cancel()) {
+          return;
+        }
+      }
+
+      for (InstanceGroup *group : scene->instance_groups) {
+        if (group) {
+          group->update_flags = INSTANCE_GROUP_UPDATE_NONE;
+        }
+      }
+    }
+  }
+#endif
+
   /* Atelier patch: Embree can also refit the top-level scene — but only for
    * transform-only updates. Visibility changes require a rebuild here
    * (fully-hidden objects are culled at build time, patch 0011 — they are
@@ -125,27 +232,40 @@ void GeometryManager::device_update_bvh(Device *device,
   const bool embree_can_refit = !objects_changed && (update_flags & VISIBILITY_MODIFIED) == 0 &&
                                 scene->need_motion() == Scene::MOTION_NONE;
 
-  const bool can_refit = scene->bvh != nullptr &&
-                         scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
-                         (bparams.bvh_layout == BVHLayout::BVH_LAYOUT_OPTIX ||
-                          bparams.bvh_layout == BVHLayout::BVH_LAYOUT_METAL ||
-                          (bparams.bvh_layout == BVHLayout::BVH_LAYOUT_EMBREE &&
-                           embree_can_refit));
-
   BVH *bvh = scene->bvh.get();
   if (bvh == nullptr) {
     scene->bvh = BVH::create(bparams, scene->geometry, scene->objects, device);
     bvh = scene->bvh.get();
   }
 
-  /* Atelier patch: a refit can only update geometry build attached. An object
-   * crossing the traceable or visibility threshold changes the attachable set
-   * without setting GEOMETRY_ADDED/REMOVED or VISIBILITY_MODIFIED, so the
-   * flags above cannot see it — ask the BVH, which recorded what it attached.
-   * Without this the refit indexes slots that were never attached (a null
-   * geometry array when nothing was), and the object that just became
-   * traceable stays out of the render until an unrelated rebuild. */
-  const bool refit = can_refit && bvh->attach_set_matches(scene->objects);
+  bool refit = false;
+#ifdef WITH_EMBREE
+  if (bparams.bvh_layout == BVH_LAYOUT_EMBREE) {
+    BVHEmbree *bvh_embree = static_cast<BVHEmbree *>(bvh);
+    bvh_embree->set_instance_plan(has_multilevel_plan ? instance_plan : nullptr);
+    if (has_multilevel_plan && instance_plan != nullptr) {
+      const bool can_refit_root_ml = scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
+                                     !objects_changed &&
+                                     scene->need_motion() == Scene::MOTION_NONE &&
+                                     bvh_embree->scene != nullptr &&
+                                     bvh_embree->objects_attach_set_matches(scene->objects) &&
+                                     bvh_embree->root_entry_structure_matches(*instance_plan);
+      refit = can_refit_root_ml &&
+              (bvh_embree->attach_set_matches(scene->objects) || multilevel_root_dirty);
+    }
+    else {
+      const bool can_refit = scene->params.bvh_type == BVH_TYPE_DYNAMIC && embree_can_refit;
+      refit = can_refit && bvh->attach_set_matches(scene->objects);
+    }
+  }
+  else
+#endif
+  {
+    const bool can_refit = scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
+                           (bparams.bvh_layout == BVHLayout::BVH_LAYOUT_OPTIX ||
+                            bparams.bvh_layout == BVHLayout::BVH_LAYOUT_METAL);
+    refit = can_refit && bvh->attach_set_matches(scene->objects);
+  }
   device->build_bvh(bvh, progress, refit);
 
   if (progress.get_cancel()) {

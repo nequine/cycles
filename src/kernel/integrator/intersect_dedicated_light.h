@@ -53,7 +53,12 @@ ccl_device int shadow_linking_pick_mesh_intersection(KernelGlobals kg,
     current_isect.instance = OBJECT_NONE;
     current_isect.prim = PRIM_NONE;
 
+    MultilevelInstancePath current_ml_path = multilevel_instance_path_none();
+#  ifdef __EMBREE__
+    const bool hit = scene_intersect(kg, ray, visibility, &current_isect, &current_ml_path);
+#  else
     const bool hit = scene_intersect(kg, ray, visibility, &current_isect);
+#  endif
     if (!hit) {
       break;
     }
@@ -80,7 +85,6 @@ ccl_device int shadow_linking_pick_mesh_intersection(KernelGlobals kg,
     /* Contribution from the lights past the default opaque blocker is accumulated
      * using the main path. */
     if (!(shader_flags & (SD_HAS_ONLY_VOLUME | SD_HAS_TRANSPARENT_SHADOW))) {
-      const MultilevelInstancePath current_ml_path = multilevel_instance_path_none();
       const uint blocker_set = multilevel_resolve_blocker_shadow_set(
           kg, current_isect.object, current_ml_path.inst_entries, current_ml_path.inst_idx);
       if (blocker_set == 0) {
