@@ -322,13 +322,28 @@ using metal::tan;
 
 #ifdef __KERNEL_METALRT__
 
+#  if defined(__METALRT_MULTILEVEL__)
+#    ifndef METALRT_MAX_LEVELS
+/* metal::raytracing::max_levels<N> counts the leaf BLAS, so Cycles' MAX_INSTANCE_LEVELS = 4
+ * (Root -> L1 -> L2 -> L3 -> BLAS) requires max_levels<5>. */
+#      define METALRT_MAX_LEVELS 5
+#    endif
+#    define METALRT_LEVEL_TAGS , metal::raytracing::max_levels<METALRT_MAX_LEVELS>
+#  else
+#    define METALRT_LEVEL_TAGS
+#  endif /* __METALRT_MULTILEVEL__ */
+
 #  if defined(__METALRT_MOTION__)
-#    define METALRT_TAGS \
+#    define METALRT_AS_TAGS \
       metal::raytracing::instancing, metal::raytracing::instance_motion, \
           metal::raytracing::primitive_motion
+#    define METALRT_TAGS \
+      metal::raytracing::instancing, metal::raytracing::instance_motion, \
+          metal::raytracing::primitive_motion METALRT_LEVEL_TAGS
 #    define METALRT_BLAS_TAGS , metal::raytracing::primitive_motion
 #  else
-#    define METALRT_TAGS metal::raytracing::instancing
+#    define METALRT_AS_TAGS metal::raytracing::instancing
+#    define METALRT_TAGS metal::raytracing::instancing METALRT_LEVEL_TAGS
 #    define METALRT_BLAS_TAGS
 #  endif /* __METALRT_MOTION__ */
 
@@ -336,9 +351,9 @@ using metal::tan;
 #    define METALRT_LIMITS , metal::raytracing::extended_limits
 #  else
 #    define METALRT_LIMITS
-#  endif /* __METALRT_MOTION__ */
+#  endif /* __METALRT_EXTENDED_LIMITS__ */
 
-typedef metal::raytracing::acceleration_structure<METALRT_TAGS> metalrt_as_type;
+typedef metal::raytracing::acceleration_structure<METALRT_AS_TAGS> metalrt_as_type;
 typedef metal::raytracing::intersection_function_table<metal::raytracing::triangle_data,
                                                        metal::raytracing::curve_data,
                                                        METALRT_TAGS METALRT_LIMITS>

@@ -364,6 +364,12 @@ string MetalDevice::preprocess_source(MetalPipelineType pso_type,
     if (use_metalrt_extended_limits) {
       global_defines += "#define __METALRT_EXTENDED_LIMITS__\n";
     }
+    if (kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+      if (@available(macos 14.0, *)) {
+        global_defines += "#define __METALRT_MULTILEVEL__\n";
+        global_defines += "#define METALRT_MAX_LEVELS 5\n";
+      }
+    }
   }
 
 #  ifdef WITH_CYCLES_DEBUG

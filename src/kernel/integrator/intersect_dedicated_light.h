@@ -54,7 +54,7 @@ ccl_device int shadow_linking_pick_mesh_intersection(KernelGlobals kg,
     current_isect.prim = PRIM_NONE;
 
     MultilevelInstancePath current_ml_path = multilevel_instance_path_none();
-#  ifdef __EMBREE__
+#  if defined(__EMBREE__) || defined(__KERNEL_METALRT__)
     const bool hit = scene_intersect(kg, ray, visibility, &current_isect, &current_ml_path);
 #  else
     const bool hit = scene_intersect(kg, ray, visibility, &current_isect);

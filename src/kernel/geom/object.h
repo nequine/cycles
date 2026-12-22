@@ -118,6 +118,33 @@ ccl_device_inline Transform object_fetch_transform_motion_test(KernelGlobals kg,
 
 /* Multi-level instance transform composition. */
 
+ccl_device_inline Transform multilevel_transform_identity()
+{
+  return make_transform(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+}
+
+ccl_device_inline Transform multilevel_transform_mul(const Transform a, const Transform b)
+{
+  const float4 c_x = make_float4(b.x.x, b.y.x, b.z.x, 0.0f);
+  const float4 c_y = make_float4(b.x.y, b.y.y, b.z.y, 0.0f);
+  const float4 c_z = make_float4(b.x.z, b.y.z, b.z.z, 0.0f);
+  const float4 c_w = make_float4(b.x.w, b.y.w, b.z.w, 1.0f);
+
+  Transform t;
+  t.x = make_float4(dot(a.x, c_x), dot(a.x, c_y), dot(a.x, c_z), dot(a.x, c_w));
+  t.y = make_float4(dot(a.y, c_x), dot(a.y, c_y), dot(a.y, c_z), dot(a.y, c_w));
+  t.z = make_float4(dot(a.z, c_x), dot(a.z, c_y), dot(a.z, c_z), dot(a.z, c_w));
+  return t;
+}
+
+ccl_device_inline bool multilevel_transform_negative_scale(const Transform tfm)
+{
+  const float3 c0 = make_float3(tfm.x.x, tfm.y.x, tfm.z.x);
+  const float3 c1 = make_float3(tfm.x.y, tfm.y.y, tfm.z.y);
+  const float3 c2 = make_float3(tfm.x.z, tfm.y.z, tfm.z.z);
+  return (dot(cross(c0, c1), c2) < 0.0f);
+}
+
 ccl_device_inline Transform multilevel_fetch_entry_transform(KernelGlobals kg,
                                                              const KernelInstanceEntry entry,
                                                              const uint local_idx,
@@ -142,7 +169,7 @@ ccl_device_inline void multilevel_compose_object_transform(KernelGlobals kg,
                                                            ccl_private Transform *out_tfm,
                                                            ccl_private Transform *out_itfm)
 {
-  Transform tfm = transform_identity();
+  Transform tfm = multilevel_transform_identity();
   for (uint level = 0u; level < 4u; ++level) {
     const uint local_idx = multilevel_get_inst_idx(inst_idx, level);
     if (local_idx == INSTANCE_LEVEL_NONE) {
@@ -150,19 +177,19 @@ ccl_device_inline void multilevel_compose_object_transform(KernelGlobals kg,
     }
     const uint entry_id = multilevel_unpack_entry_id(inst_entries, level);
     const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
-    tfm = tfm * multilevel_fetch_entry_transform(kg, entry, local_idx, time);
+    tfm = multilevel_transform_mul(tfm, multilevel_fetch_entry_transform(kg, entry, local_idx, time));
   }
   if (object != OBJECT_NONE) {
     const uint leaf_flag = kernel_data_fetch(object_flag, object);
 #ifdef __OBJECT_MOTION__
     if (leaf_flag & SD_OBJECT_MOTION) {
-      tfm = tfm * object_fetch_transform_motion(kg, object, time);
+      tfm = multilevel_transform_mul(tfm, object_fetch_transform_motion(kg, object, time));
     }
     else
 #endif
         if (!(leaf_flag & SD_OBJECT_TRANSFORM_APPLIED))
     {
-      tfm = tfm * object_fetch_transform(kg, object, OBJECT_TRANSFORM);
+      tfm = multilevel_transform_mul(tfm, object_fetch_transform(kg, object, OBJECT_TRANSFORM));
     }
   }
   *out_tfm = tfm;
@@ -186,7 +213,7 @@ ccl_device_inline void shader_setup_object_transforms(KernelGlobals kg,
                                         &sd->ob_tfm_motion,
                                         &sd->ob_itfm_motion);
     sd->object_flag |= SD_OBJECT_MULTILEVEL_TRANSFORM;
-    if (transform_negative_scale(sd->ob_tfm_motion)) {
+    if (multilevel_transform_negative_scale(sd->ob_tfm_motion)) {
       sd->object_flag |= SD_OBJECT_NEGATIVE_SCALE;
     }
     else {
@@ -210,7 +237,7 @@ ccl_device_inline Transform object_fetch_motion_pass_transform_sd(
   if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
       sd->inst_idx.x != INSTANCE_LEVEL_NONE)
   {
-    Transform tfm = transform_identity();
+    Transform tfm = multilevel_transform_identity();
     const uint step_offset = (type == OBJECT_PASS_MOTION_POST) ? 1u : 0u;
     for (uint level = 0u; level < 4u; ++level) {
       const uint local_idx = multilevel_get_inst_idx(sd->inst_idx, level);
@@ -220,15 +247,19 @@ ccl_device_inline Transform object_fetch_motion_pass_transform_sd(
       const uint entry_id = multilevel_unpack_entry_id(sd->inst_entries, level);
       const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
       if (entry.motion_pass_offset != 0xFFFFFFFFu) {
-        tfm = tfm * kernel_data_fetch(instance_motion_pass,
-                                      entry.motion_pass_offset + local_idx * 2u + step_offset);
+        tfm = multilevel_transform_mul(
+            tfm,
+            kernel_data_fetch(instance_motion_pass,
+                              entry.motion_pass_offset + local_idx * 2u + step_offset));
       }
       else if (entry.num_motion_steps > 1u) {
         const float t = (type == OBJECT_PASS_MOTION_POST) ? 1.0f : 0.0f;
-        tfm = tfm * multilevel_fetch_entry_transform(kg, entry, local_idx, t);
+        tfm = multilevel_transform_mul(tfm,
+                                       multilevel_fetch_entry_transform(kg, entry, local_idx, t));
       }
       else {
-        tfm = tfm * kernel_data_fetch(instance_tfm, entry.tfm_offset + local_idx);
+        tfm = multilevel_transform_mul(tfm,
+                                       kernel_data_fetch(instance_tfm, entry.tfm_offset + local_idx));
       }
     }
     if (sd->object != OBJECT_NONE) {
@@ -238,23 +269,27 @@ ccl_device_inline Transform object_fetch_motion_pass_transform_sd(
         /* Scene::MOTION_BLUR sets SD_OBJECT_MOTION and leaves object_motion_pass unallocated;
          * interpolate object_motion directly at shutter open/close. */
         const float t = (type == OBJECT_PASS_MOTION_POST) ? 1.0f : 0.0f;
-        tfm = tfm * object_fetch_transform_motion(kg, sd->object, t);
+        tfm = multilevel_transform_mul(tfm, object_fetch_transform_motion(kg, sd->object, t));
       }
       else
 #endif
           if (leaf_flag & SD_OBJECT_HAS_VERTEX_MOTION)
       {
         /* Scene::MOTION_PASS stores T_leaf(0) / T_leaf(1) directly for deforming leaves. */
-        tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type);
+        tfm = multilevel_transform_mul(tfm,
+                                       object_fetch_motion_pass_transform(kg, sd->object, type));
       }
       else if (!(leaf_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
         /* Scene::MOTION_PASS stores T_leaf(t) * inv(T_leaf(0.5)) (object.cpp:723) or identity
          * when static (object.cpp:728); right-multiplying T_leaf(0.5) recovers T_leaf(t). */
-        tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type) *
-              object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+        tfm = multilevel_transform_mul(
+            multilevel_transform_mul(tfm,
+                                     object_fetch_motion_pass_transform(kg, sd->object, type)),
+            object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM));
       }
       else {
-        tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type);
+        tfm = multilevel_transform_mul(tfm,
+                                       object_fetch_motion_pass_transform(kg, sd->object, type));
       }
     }
     return tfm;

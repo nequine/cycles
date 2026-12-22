@@ -21,6 +21,9 @@ struct MetalRTIntersectionPayload {
   int self_prim;
   int self_object;
   uint visibility;
+#if defined(__METALRT_MULTILEVEL__)
+  uint64_t self_instance_hash;
+#endif
 };
 
 struct MetalRTIntersectionLocalPayload_single_hit {
@@ -171,11 +174,102 @@ ccl_device_forceinline float curve_ribbon_v(KernelGlobals kg,
 
 /* Scene intersection. */
 
-ccl_device_intersect bool scene_intersect(KernelGlobals kg,
-                                          const ccl_private Ray *ray,
-                                          const uint visibility,
-                                          ccl_private Intersection *isect)
+#if defined(__METALRT_MULTILEVEL__)
+/* Must match src/device/metal/bvh_policy.h. */
+static constant constexpr uint METALRT_MULTILEVEL_USER_ID_FLAG = (1u << 31);
+static constant constexpr uint METALRT_MULTILEVEL_WRAPPER_FLAG = (1u << 30);
+static constant constexpr uint METALRT_MULTILEVEL_ENTRY_ID_MASK = 0xFFFFu;
+
+/* Decode a MetalRT hit (from either intersection_result's fixed arrays or an
+ * [[intersection]] function's metal::array_ref<const uint>) into leaf object,
+ * legacy packed instance index, primitive offset, and MultilevelInstancePath.
+ * Unused 16-bit half-words in ml_path.inst_entries remain zeroed for
+ * cross-backend multilevel_instance_hash() parity. */
+template<typename InstIDArray, typename UserIDArray>
+ccl_device_inline bool metalrt_resolve_hit(const uint instance_count,
+                                           const thread InstIDArray &inst_ids,
+                                           const thread UserIDArray &user_ids,
+                                           ccl_private int *out_object,
+                                           ccl_private int *out_instance,
+                                           ccl_private uint *out_prim_offset,
+                                           ccl_private MultilevelInstancePath *out_ml_path) const
 {
+  *out_ml_path = multilevel_instance_path_none();
+  *out_instance = OBJECT_NONE;
+
+  if (instance_count == 0u) {
+    *out_object = OBJECT_NONE;
+    *out_prim_offset = 0u;
+    return false;
+  }
+
+  const uint uid0 = user_ids[0];
+  if ((uid0 & METALRT_MULTILEVEL_USER_ID_FLAG) == 0u) {
+    const uint inst0 = inst_ids[0];
+    int object = int(inst0);
+    uint prim_offset = uid0;
+    const uint packed_offset = kernel_data.packed_tlas_offset;
+    if (packed_offset != 0u && inst0 >= packed_offset) {
+      object = int(uid0);
+      *out_instance = int((inst0 - packed_offset) -
+                          kernel_data_fetch(objects, object).instance_offset);
+      prim_offset = kernel_data_fetch(object_prim_offset, object);
+    }
+    *out_object = object;
+    *out_prim_offset = prim_offset;
+    return false;
+  }
+
+  /* Walk outermost (0) to innermost (instance_count - 1); skip transparent
+   * identity root wrappers (bits 31 and 30 both set). */
+  constexpr uint kWrapperMask = METALRT_MULTILEVEL_USER_ID_FLAG | METALRT_MULTILEVEL_WRAPPER_FLAG;
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+  uint out_level = 0u;
+  int leaf_object = OBJECT_NONE;
+  const uint max_lvl = min(instance_count, uint(METALRT_MAX_LEVELS - 1));
+
+  for (uint lvl = 0u; lvl < max_lvl; ++lvl) {
+    const uint uid = user_ids[lvl];
+    if ((uid & kWrapperMask) == kWrapperMask) {
+      continue;
+    }
+    if ((uid & METALRT_MULTILEVEL_USER_ID_FLAG) == 0u || out_level >= 4u) {
+      leaf_object = OBJECT_NONE;
+      break;
+    }
+    const uint entry_id = uid & METALRT_MULTILEVEL_ENTRY_ID_MASK;
+    const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+    const uint local_idx = inst_ids[lvl] - entry.ias_instance_base;
+    ml_path.inst_entries = multilevel_pack_entry_id(ml_path.inst_entries, out_level, entry_id);
+    ml_path.inst_idx = multilevel_set_inst_idx(ml_path.inst_idx, out_level, local_idx);
+    leaf_object = entry.leaf_object_index;
+    ++out_level;
+  }
+
+  if (leaf_object == OBJECT_NONE || out_level == 0u) {
+    *out_object = OBJECT_NONE;
+    *out_prim_offset = 0u;
+    return false;
+  }
+
+  *out_object = leaf_object;
+  *out_prim_offset = kernel_data_fetch(object_prim_offset, leaf_object);
+  *out_ml_path = ml_path;
+  return true;
+}
+#endif
+
+ccl_device_intersect bool scene_intersect(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    const uint visibility,
+    ccl_private Intersection *isect,
+    ccl_private MultilevelInstancePath *out_ml_path = nullptr)
+{
+  if (out_ml_path != nullptr) {
+    *out_ml_path = multilevel_instance_path_none();
+  }
+
   metal::raytracing::ray r(ray->P, ray->D, ray->tmin, ray->tmax);
   metalrt_intersector_type metalrt_intersect;
   metalrt_intersect.force_opacity(metal::raytracing::forced_opacity::non_opaque);
@@ -192,6 +286,9 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
   payload.self_prim = ray->self.prim;
   payload.self_object = ray->self.object;
   payload.visibility = visibility;
+#if defined(__METALRT_MULTILEVEL__)
+  payload.self_instance_hash = ray->self.instance_hash;
+#endif
 
   uint ray_mask = visibility & 0xFF;
   if (0 == ray_mask && (visibility & ~0xFF) != 0) {
@@ -217,6 +314,27 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
     return false;
   }
 
+#if defined(__METALRT_MULTILEVEL__)
+  int object = OBJECT_NONE;
+  int instance = OBJECT_NONE;
+  uint prim_offset = 0u;
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+  metalrt_resolve_hit(intersection.instance_count,
+                      intersection.instance_id,
+                      intersection.user_instance_id,
+                      &object,
+                      &instance,
+                      &prim_offset,
+                      &ml_path);
+  if (object == OBJECT_NONE) {
+    isect->t = ray->tmax;
+    isect->type = PRIMITIVE_NONE;
+    return false;
+  }
+  if (out_ml_path != nullptr) {
+    *out_ml_path = ml_path;
+  }
+#else
   int object = (int)intersection.instance_id;
   int instance = OBJECT_NONE;
   uint prim_offset = intersection.user_instance_id;
@@ -227,6 +345,7 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
                      kernel_data_fetch(objects, object).instance_offset);
     prim_offset = kernel_data_fetch(object_prim_offset, object);
   }
+#endif
 
   isect->object = object;
   isect->instance = instance;
@@ -241,7 +360,7 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
   else if (kernel_data.bvh.have_curves &&
            intersection.type == metal::raytracing::intersection_type::curve)
   {
-    int prim = intersection.primitive_id + intersection.user_instance_id;
+    int prim = intersection.primitive_id + prim_offset;
     const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
     isect->prim = segment.prim;
     isect->type = segment.type;
@@ -252,7 +371,7 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
                                 intersection.curve_parameter,
                                 intersection.distance,
                                 ray,
-                                intersection.instance_id,
+                                object,
                                 segment.prim,
                                 segment.type);
     }
@@ -265,8 +384,8 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
   else if (kernel_data.bvh.have_points &&
            intersection.type == metal::raytracing::intersection_type::bounding_box)
   {
-    isect->prim = intersection.primitive_id + intersection.user_instance_id;
-    isect->type = kernel_data_fetch(objects, intersection.instance_id).primitive_type;
+    isect->prim = intersection.primitive_id + prim_offset;
+    isect->type = kernel_data_fetch(objects, object).primitive_type;
     isect->u = 0.0f;
     isect->v = 0.0f;
   }
@@ -521,7 +640,11 @@ ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
   if (intersection.type == metal::raytracing::intersection_type::none) {
     return false;
   }
+#    if defined(__METALRT_MULTILEVEL__)
+  const int hit_object = int(intersection.user_instance_id[0]);
+#    else
   const int hit_object = int(intersection.user_instance_id);
+#    endif
   const uint prim_offset = kernel_data_fetch(object_prim_offset, hit_object);
   const uint prim = intersection.primitive_id + prim_offset;
   local_isect->num_hits = 1;
@@ -675,6 +798,22 @@ ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
 #  endif
 
   if (intersection.type == metal::raytracing::intersection_type::triangle) {
+#  if defined(__METALRT_MULTILEVEL__)
+    int object = OBJECT_NONE;
+    int instance = OBJECT_NONE;
+    uint prim_offset = 0u;
+    MultilevelInstancePath ml_path = multilevel_instance_path_none();
+    metalrt_resolve_hit(intersection.instance_count,
+                        intersection.instance_id,
+                        intersection.user_instance_id,
+                        &object,
+                        &instance,
+                        &prim_offset,
+                        &ml_path);
+    if (object == OBJECT_NONE) {
+      return false;
+    }
+#  else
     int object = (int)intersection.instance_id;
     uint prim_offset = intersection.user_instance_id;
     const uint packed_offset = kernel_data.packed_tlas_offset;
@@ -682,6 +821,7 @@ ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
       object = (int)intersection.user_instance_id;
       prim_offset = kernel_data_fetch(object_prim_offset, object);
     }
+#  endif
     isect->prim = intersection.primitive_id + prim_offset;
     isect->type = kernel_data_fetch(objects, object).primitive_type;
     isect->u = intersection.triangle_barycentric_coord.x;

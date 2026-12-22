@@ -395,7 +395,7 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
     ray.self.instance_hash = 0ull;
   }
   MultilevelInstancePath ml_path = multilevel_instance_path_none();
-#ifdef __EMBREE__
+#if defined(__EMBREE__) || defined(__KERNEL_METALRT__)
   bool hit = scene_intersect(kg, &ray, visibility, &isect, &ml_path);
 #else
   bool hit = scene_intersect(kg, &ray, visibility, &isect);
