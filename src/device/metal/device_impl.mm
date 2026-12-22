@@ -7,6 +7,7 @@
 #  include <map>
 #  include <mutex>
 
+#  include "device/metal/bvh_policy.h"
 #  include "device/metal/device.h"
 #  include "device/metal/device_impl.h"
 
@@ -294,6 +295,17 @@ void MetalDevice::metal_mem_free(id<MTLResource> allocation)
 
     /* Defer the actual [release] until flush_delayed_free_list(), so the object stays alive for
      * any command buffer still referencing it. */
+    delayed_free_list.push_back(allocation);
+  }
+}
+
+void MetalDevice::defer_release(id<MTLResource> allocation)
+{
+  if (allocation) {
+    /* Defer [release] without modifying stats or residency set membership, for
+     * resources whose device ownership/stats are tracked separately (e.g. a
+     * sub-IAS handle replaced during BVHMetal::build_group() before update_bvh()). */
+    std::lock_guard<std::recursive_mutex> lock(metal_mem_map_mutex);
     delayed_free_list.push_back(allocation);
   }
 }
@@ -928,16 +940,12 @@ bool MetalDevice::set_bvh_limits(size_t instance_count, size_t max_prim_count)
    * https://developer.apple.com/documentation/metal/mtlaccelerationstructureusage/mtlaccelerationstructureusageextendedlimits?language=objc
    */
 
-  const int standard_limits_max_prim_count = (1 << 28);
-  const int standard_limits_max_instance_count = (1 << 24);
-
   bool using_metalrt_extended_limits_before = use_metalrt_extended_limits;
 
-  /* Enable extended limits if object count exceeds max supported by standard limits.
-   * Once enabled, it remains enabled for the lifetime of the device. */
-  if (instance_count > standard_limits_max_instance_count ||
-      max_prim_count > standard_limits_max_prim_count)
-  {
+  /* Enable extended limits if any single IAS exceeds 2^24 instances or any BLAS
+   * exceeds 2^28 primitives. Once enabled, it remains enabled for the lifetime
+   * of the device so all BLASes and IASes match. */
+  if (compute_metal_multilevel_needs_extended_limits(instance_count, max_prim_count)) {
     use_metalrt_extended_limits = true;
     metal_printf("Enabling MetalRT extended limits (max_prim_count = %zu, instance_count = %zu)",
                  max_prim_count,
@@ -1317,8 +1325,11 @@ void MetalDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
     bvh_metal->motion_blur = motion_blur;
     bvh_metal->use_pcmi = use_pcmi;
     bvh_metal->extended_limits = use_metalrt_extended_limits;
-    if (bvh_metal->build(progress, mtlDevice, mtlGeneralCommandQueue, refit)) {
-
+    if (bvh_metal->is_instance_group()) {
+      bvh_metal->build_group(
+          progress, mtlDevice, mtlGeneralCommandQueue, *bvh_metal->instance_group(), refit);
+    }
+    else if (bvh_metal->build(progress, mtlDevice, mtlGeneralCommandQueue, refit)) {
       if (bvh->params.top_level) {
         update_bvh(bvh_metal);
       }
@@ -1346,8 +1357,17 @@ void MetalDevice::free_bvh()
     sss_group_tlas_buffer = nil;
   }
 
+  for (id<MTLAccelerationStructure> &ias : unique_ias_array) {
+    if (ias) {
+      metal_mem_free(ias);
+    }
+  }
+  unique_ias_array.clear();
+
   for (id<MTLAccelerationStructure> &blas : unique_blas_array) {
-    metal_mem_free(blas);
+    if (blas) {
+      metal_mem_free(blas);
+    }
   }
   unique_blas_array.clear();
   blas_array.clear();
@@ -1373,17 +1393,27 @@ void MetalDevice::update_bvh(BVHMetal *bvh_metal)
 
   accel_struct = bvh_metal->accel_struct;
   unique_blas_array = bvh_metal->unique_blas_array;
+  unique_ias_array = bvh_metal->unique_ias_array;
   blas_array = bvh_metal->blas_array;
   sss_group_tlas_array = bvh_metal->sss_group_tlas_array;
 
   /* Memory tracking and residency are managed here (not in BVHMetal::set_accel_struct)
    * to pair with free_bvh and reflect actual device ownership. */
-  metal_mem_alloc(accel_struct);
-
-  [accel_struct retain];
+  if (accel_struct) {
+    metal_mem_alloc(accel_struct);
+    [accel_struct retain];
+  }
   for (id<MTLAccelerationStructure> &blas : unique_blas_array) {
-    [blas retain];
-    metal_mem_alloc(blas);
+    if (blas) {
+      [blas retain];
+      metal_mem_alloc(blas);
+    }
+  }
+  for (id<MTLAccelerationStructure> &ias : unique_ias_array) {
+    if (ias) {
+      [ias retain];
+      metal_mem_alloc(ias);
+    }
   }
 
   for (id<MTLAccelerationStructure> &tlas : sss_group_tlas_array) {
@@ -1394,9 +1424,11 @@ void MetalDevice::update_bvh(BVHMetal *bvh_metal)
   }
 
   // Allocate required buffers for BLAS array.
-  uint64_t buffer_size = blas_array.size() * sizeof(uint64_t);
-  blas_buffer = [mtlDevice newBufferWithLength:buffer_size options:MTLResourceStorageModeShared];
-  metal_mem_alloc(blas_buffer);
+  if (!blas_array.empty()) {
+    uint64_t buffer_size = blas_array.size() * sizeof(uint64_t);
+    blas_buffer = [mtlDevice newBufferWithLength:buffer_size options:MTLResourceStorageModeShared];
+    metal_mem_alloc(blas_buffer);
+  }
 
   if (!sss_group_tlas_array.empty()) {
     uint64_t sss_buf_size = sss_group_tlas_array.size() * sizeof(uint64_t);

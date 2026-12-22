@@ -1659,9 +1659,12 @@ bool ObjectManager::ensure_compiled_instance_plan(Scene *scene)
     }
   }
 #ifdef WITH_EMBREE
-  if (scene->params.bvh_layout == BVH_LAYOUT_EMBREE ||
-      scene->params.bvh_layout == BVH_LAYOUT_AUTO)
-  {
+  const BVHLayout resolved_layout = (scene->device != nullptr) ?
+                                        BVHParams::best_bvh_layout(
+                                            scene->params.bvh_layout,
+                                            scene->device->get_bvh_layout_mask(0)) :
+                                        scene->params.bvh_layout;
+  if (resolved_layout == BVH_LAYOUT_EMBREE) {
     policy.max_depth = min(policy.max_depth, int(RTC_MAX_INSTANCE_LEVEL_COUNT));
   }
 #endif

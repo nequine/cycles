@@ -372,9 +372,11 @@ static id<MTLBuffer> patch_resource(void *address_in_arg_buffer, int index = 0)
 void MetalDeviceQueue::init_execution()
 {
   /* Populate blas_array. */
-  uint64_t *blas_array = (uint64_t *)metal_device_->blas_buffer.contents;
-  for (uint64_t slot = 0; slot < metal_device_->blas_array.size(); ++slot) {
-    write_resource(blas_array, metal_device_->blas_array[slot], slot);
+  if (metal_device_->blas_buffer) {
+    uint64_t *blas_array = (uint64_t *)metal_device_->blas_buffer.contents;
+    for (uint64_t slot = 0; slot < metal_device_->blas_array.size(); ++slot) {
+      write_resource(blas_array, metal_device_->blas_array[slot], slot);
+    }
   }
 
   /* Populate sss_group_tlas_array (P2.4). */
@@ -545,9 +547,16 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
             }
           }
         }
-        [mtlComputeCommandEncoder useResources:metal_device_->unique_blas_array.data()
-                                         count:metal_device_->unique_blas_array.size()
-                                         usage:MTLResourceUsageRead];
+        if (!metal_device_->unique_blas_array.empty()) {
+          [mtlComputeCommandEncoder useResources:metal_device_->unique_blas_array.data()
+                                           count:metal_device_->unique_blas_array.size()
+                                           usage:MTLResourceUsageRead];
+        }
+        if (!metal_device_->unique_ias_array.empty()) {
+          [mtlComputeCommandEncoder useResources:metal_device_->unique_ias_array.data()
+                                           count:metal_device_->unique_ias_array.size()
+                                           usage:MTLResourceUsageRead];
+        }
       }
 
       for (int table = 0; table < METALRT_TABLE_NUM; table++) {

@@ -712,10 +712,49 @@ void Scene::update_kernel_features()
   dscene.data.max_sort_keys = dscene.data.max_shaders * sort_subbuckets;
 
   /* Inform the device of the BVH limits. If this returns true, all BVHs
-   * and kernels need to be rebuilt. Include packed PointInstancer instances
-   * so MetalRT extended limits (> 2^24) auto-enable before TLAS build. */
-  const size_t total_tlas_instances = count_total_tlas_instances(objects);
-  if (device->set_bvh_limits(total_tlas_instances, kernel_max_prim_count)) {
+   * and kernels need to be rebuilt. Check each single IAS independently
+   * (root TLAS + packed PointInstancer instances + root-attached InstanceGroups,
+   * and each compiled sub-IAS InstanceGroup) so nested hierarchies stay under
+   * MetalRT's 2^24 per-IAS limit whenever no single IAS exceeds it. */
+  const CompiledInstancePlan *ml_plan = (!instance_groups.empty()) ?
+                                            &object_manager->compiled_instance_plan() :
+                                            nullptr;
+  size_t max_single_ias_instances = count_total_tlas_instances(objects);
+  if (ml_plan != nullptr && ml_plan->total_entry_count > 0) {
+    const size_t num_groups = ml_plan->groups.size();
+    vector<uint8_t> is_referenced_as_child(num_groups, 0);
+    for (const CompiledInstanceGroup &cg : ml_plan->groups) {
+      for (const CompiledInstanceEntry &ce : cg.entries) {
+        if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP &&
+            ce.compiled_child_group_index >= 0 &&
+            size_t(ce.compiled_child_group_index) < num_groups)
+        {
+          is_referenced_as_child[ce.compiled_child_group_index] = 1;
+        }
+      }
+    }
+
+    size_t root_instances = max_single_ias_instances;
+    for (size_t gi = 0; gi < num_groups; ++gi) {
+      const CompiledInstanceGroup &cg = ml_plan->groups[gi];
+      if (cg.is_root_attached) {
+        if (is_referenced_as_child[gi]) {
+          /* Wrapped as a single identity instance in root TLAS so its sub-IAS
+           * entries keep their local ias_instance_base starting at 0. */
+          root_instances += 1;
+          max_single_ias_instances = max(max_single_ias_instances, size_t(cg.total_ias_instances));
+        }
+        else {
+          root_instances += size_t(cg.total_ias_instances);
+        }
+      }
+      else {
+        max_single_ias_instances = max(max_single_ias_instances, size_t(cg.total_ias_instances));
+      }
+    }
+    max_single_ias_instances = max(max_single_ias_instances, root_instances);
+  }
+  if (device->set_bvh_limits(max_single_ias_instances, kernel_max_prim_count)) {
     kernels_loaded = false;
     for (Geometry *geom : geometry) {
       geom->need_update_rebuild = true;

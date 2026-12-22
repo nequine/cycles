@@ -7,6 +7,9 @@
 #ifdef WITH_EMBREE
 #  include "bvh/embree.h"
 #endif
+#ifdef WITH_METAL
+#  include "bvh/metal.h"
+#endif
 #include "bvh/params.h"
 
 #include "device/device.h"
@@ -121,12 +124,27 @@ void GeometryManager::device_update_bvh(Device *device,
 
   bool multilevel_root_dirty = false;
   bool has_multilevel_plan = false;
-#ifdef WITH_EMBREE
+#if defined(WITH_EMBREE) || defined(WITH_METAL)
   const CompiledInstancePlan *instance_plan = nullptr;
-  if (bparams.bvh_layout == BVH_LAYOUT_EMBREE && !scene->instance_groups.empty()) {
+  int max_multilevel_depth = 0;
+  bool is_multilevel_backend = false;
+#  ifdef WITH_EMBREE
+  if (bparams.bvh_layout == BVH_LAYOUT_EMBREE) {
+    is_multilevel_backend = true;
+    max_multilevel_depth = int(RTC_MAX_INSTANCE_LEVEL_COUNT);
+  }
+#  endif
+#  ifdef WITH_METAL
+  if (bparams.bvh_layout == BVH_LAYOUT_METAL) {
+    is_multilevel_backend = true;
+    max_multilevel_depth = MAX_INSTANCE_LEVELS;
+  }
+#  endif
+
+  if (is_multilevel_backend && !scene->instance_groups.empty()) {
     scene->object_manager->ensure_compiled_instance_plan(scene);
     const CompiledInstancePlan &plan = scene->object_manager->compiled_instance_plan();
-    if (plan.total_entry_count > 0 && plan.max_depth <= RTC_MAX_INSTANCE_LEVEL_COUNT) {
+    if (plan.total_entry_count > 0 && plan.max_depth <= max_multilevel_depth) {
       has_multilevel_plan = true;
       instance_plan = &plan;
 
@@ -143,6 +161,9 @@ void GeometryManager::device_update_bvh(Device *device,
           }
         }
       }
+
+      BVHParams group_bparams = bparams;
+      group_bparams.top_level = false;
 
       /* Bottom-up topological build / partial refit for InstanceGroup sub-IASes. */
       for (size_t gi = 0; gi < num_groups; ++gi) {
@@ -180,7 +201,7 @@ void GeometryManager::device_update_bvh(Device *device,
 
         if (cg.is_root_attached && !is_referenced_as_child[gi]) {
           /* Root-only groups are attached directly into the root TLAS below; skip
-           * building a duplicate standalone sub-IAS RTCScene. */
+           * building a duplicate standalone sub-IAS. */
           group->bvh.reset();
           if (dirty) {
             group_dirty[gi] = 1;
@@ -189,21 +210,46 @@ void GeometryManager::device_update_bvh(Device *device,
           continue;
         }
 
-        BVHEmbree *group_bvh = static_cast<BVHEmbree *>(group->bvh.get());
-        if (!dirty && group_bvh != nullptr && group_bvh->group_attach_set_matches(cg)) {
-          continue;
-        }
+#  ifdef WITH_EMBREE
+        if (bparams.bvh_layout == BVH_LAYOUT_EMBREE) {
+          BVHEmbree *group_bvh = static_cast<BVHEmbree *>(group->bvh.get());
+          if (!dirty && group_bvh != nullptr && group_bvh->group_attach_set_matches(cg)) {
+            continue;
+          }
 
-        if (group_bvh == nullptr) {
-          group->bvh = BVH::create(bparams, scene->geometry, scene->objects, device);
-          group_bvh = static_cast<BVHEmbree *>(group->bvh.get());
-        }
-        group_bvh->set_instance_group(&cg);
+          if (group_bvh == nullptr) {
+            group->bvh = BVH::create(group_bparams, scene->geometry, scene->objects, device);
+            group_bvh = static_cast<BVHEmbree *>(group->bvh.get());
+          }
+          group_bvh->set_instance_group(&cg);
 
-        const bool group_can_refit = (group_bvh->scene != nullptr) && !own_topo_modified &&
-                                     scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
-                                     group_bvh->entry_structure_matches(cg);
-        device->build_bvh(group_bvh, progress, group_can_refit);
+          const bool group_can_refit = (group_bvh->scene != nullptr) && !own_topo_modified &&
+                                       scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
+                                       group_bvh->entry_structure_matches(cg);
+          device->build_bvh(group_bvh, progress, group_can_refit);
+        }
+#  endif
+#  ifdef WITH_METAL
+        if (bparams.bvh_layout == BVH_LAYOUT_METAL) {
+          BVH *group_bvh = group->bvh.get();
+          if (!dirty && group_bvh != nullptr && bvh_metal_group_attach_set_matches(group_bvh, cg))
+          {
+            continue;
+          }
+
+          if (group_bvh == nullptr) {
+            group->bvh = BVH::create(group_bparams, scene->geometry, scene->objects, device);
+            group_bvh = group->bvh.get();
+          }
+          bvh_metal_set_instance_group(group_bvh, &cg);
+
+          const bool group_can_refit = bvh_metal_has_accel_struct(group_bvh) &&
+                                       !own_topo_modified &&
+                                       scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
+                                       bvh_metal_entry_structure_matches(group_bvh, cg);
+          device->build_bvh(group_bvh, progress, group_can_refit);
+        }
+#  endif
         group_dirty[gi] = 1;
         if (cg.is_root_attached) {
           multilevel_root_dirty = true;
@@ -221,8 +267,8 @@ void GeometryManager::device_update_bvh(Device *device,
     }
     else if (plan.total_entry_count > 0) {
       LOG_ERROR << "GeometryManager::device_update_bvh: CompiledInstancePlan max_depth ("
-                << int(plan.max_depth) << ") exceeds RTC_MAX_INSTANCE_LEVEL_COUNT ("
-                << RTC_MAX_INSTANCE_LEVEL_COUNT << "); skipping multi-level BVH attachment.";
+                << int(plan.max_depth) << ") exceeds max supported instance level count ("
+                << max_multilevel_depth << "); skipping multi-level BVH attachment.";
     }
   }
 #endif
@@ -244,8 +290,10 @@ void GeometryManager::device_update_bvh(Device *device,
   }
 
   bool refit = false;
+  bool handled_refit = false;
 #ifdef WITH_EMBREE
   if (bparams.bvh_layout == BVH_LAYOUT_EMBREE) {
+    handled_refit = true;
     BVHEmbree *bvh_embree = static_cast<BVHEmbree *>(bvh);
     bvh_embree->set_instance_plan(has_multilevel_plan ? instance_plan : nullptr);
     if (has_multilevel_plan && instance_plan != nullptr) {
@@ -264,15 +312,73 @@ void GeometryManager::device_update_bvh(Device *device,
       refit = can_refit && bvh->attach_set_matches(scene->objects);
     }
   }
-  else
 #endif
-  {
+#ifdef WITH_METAL
+  if (!handled_refit && bparams.bvh_layout == BVH_LAYOUT_METAL) {
+    handled_refit = true;
+    bvh_metal_set_instance_plan(bvh, has_multilevel_plan ? instance_plan : nullptr);
+    if (has_multilevel_plan && instance_plan != nullptr) {
+      const bool can_refit_root_ml = scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
+                                     !objects_changed &&
+                                     (update_flags & VISIBILITY_MODIFIED) == 0 &&
+                                     bvh_metal_has_accel_struct(bvh) &&
+                                     bvh_metal_root_entry_structure_matches(bvh, *instance_plan);
+      refit = can_refit_root_ml &&
+              (bvh->attach_set_matches(scene->objects) || multilevel_root_dirty);
+    }
+    else {
+      const bool can_refit = scene->params.bvh_type == BVH_TYPE_DYNAMIC;
+      refit = can_refit && bvh->attach_set_matches(scene->objects);
+    }
+  }
+#endif
+  if (!handled_refit) {
     const bool can_refit = scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
                            (bparams.bvh_layout == BVHLayout::BVH_LAYOUT_OPTIX ||
                             bparams.bvh_layout == BVHLayout::BVH_LAYOUT_METAL);
     refit = can_refit && bvh->attach_set_matches(scene->objects);
   }
   device->build_bvh(bvh, progress, refit);
+
+#ifdef WITH_METAL
+  if (bparams.bvh_layout == BVH_LAYOUT_METAL && has_multilevel_plan && instance_plan != nullptr &&
+      dscene->instance_entries.size() > 0)
+  {
+    /* Sync root-only InstanceGroup entry offsets to their actual hardware
+     * descriptor bases in the MetalRT root TLAS, and keep non-root entries at
+     * their group-local ias_instance_base. */
+    const vector<std::pair<uint32_t, uint32_t>> &root_bases = bvh_metal_root_entry_ias_bases(bvh);
+    KernelInstanceEntry *kentries = dscene->instance_entries.data();
+    const size_t num_kentries = dscene->instance_entries.size();
+    vector<uint32_t> desired_bases(num_kentries, 0);
+    vector<uint8_t> has_desired_base(num_kentries, 0);
+    for (const CompiledInstanceGroup &cg : instance_plan->groups) {
+      for (const CompiledInstanceEntry &ce : cg.entries) {
+        if (ce.entry_id < num_kentries) {
+          desired_bases[ce.entry_id] = ce.ias_instance_base;
+          has_desired_base[ce.entry_id] = 1;
+        }
+      }
+    }
+    for (const auto &entry_base : root_bases) {
+      if (entry_base.first < num_kentries) {
+        desired_bases[entry_base.first] = entry_base.second;
+        has_desired_base[entry_base.first] = 1;
+      }
+    }
+    bool patched = false;
+    for (size_t id = 0; id < num_kentries; ++id) {
+      if (has_desired_base[id] && kentries[id].ias_instance_base != desired_bases[id]) {
+        kentries[id].ias_instance_base = desired_bases[id];
+        patched = true;
+      }
+    }
+    if (patched) {
+      dscene->instance_entries.copy_to_device();
+      dscene->instance_entries.clear_modified();
+    }
+  }
+#endif
 
   if (progress.get_cancel()) {
     return;

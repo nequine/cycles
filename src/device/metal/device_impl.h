@@ -54,6 +54,9 @@ class MetalDevice : public Device {
   vector<id<MTLAccelerationStructure>> unique_blas_array;
 
   API_AVAILABLE(macos(11.0))
+  vector<id<MTLAccelerationStructure>> unique_ias_array;
+
+  API_AVAILABLE(macos(11.0))
   vector<id<MTLAccelerationStructure>> blas_array;
 
   API_AVAILABLE(macos(11.0))
@@ -66,6 +69,7 @@ class MetalDevice : public Device {
   void prepare_residency();
   void metal_mem_alloc(id<MTLResource> allocation);
   void metal_mem_free(id<MTLResource> allocation);
+  void defer_release(id<MTLResource> allocation);
 
   /* For externally-owned resources (e.g. graphics interop buffers) which need to be resident for
    * kernels to access them, but shouldn't be included in our stats. */

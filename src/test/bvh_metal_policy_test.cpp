@@ -327,6 +327,83 @@ TEST(BVHMetalPolicy, ExtendedLimitsInteractivityYieldPolicy)
             0);
 }
 
+TEST(BVHMetalPolicy, NestedFiftyMillionEffectiveInstancesStaysUnderPerIASLimit)
+{
+  /* 10,000 trees x 5,000 leaves = 50,000,000 effective instances,
+   * while max_single_ias_instances = 10,000 <= 2^24. */
+  const size_t max_single_ias_instances = 10000;
+  const size_t max_prim_count = 50000;
+  EXPECT_FALSE(compute_metal_multilevel_needs_extended_limits(max_single_ias_instances,
+                                                              max_prim_count));
+
+  const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+      max_single_ias_instances,
+      BVH_TYPE_DYNAMIC,
+      /*support_refit_blas=*/true,
+      /*requested_refit=*/true,
+      /*device_extended_limits=*/false);
+  EXPECT_FALSE(policy.extended_limits);
+  EXPECT_TRUE(policy.allow_refit_fast_build);
+  EXPECT_TRUE(policy.refit);
+  EXPECT_FALSE(policy.use_fast_trace);
+}
+
+TEST(BVHMetalPolicy, PerIASPolicyEnablesExtendedLimitsDeviceWideIfAnySingleIASExceedsLimit)
+{
+  const size_t inst_boundary = size_t(1) << 24;
+  const size_t prim_boundary = size_t(1) << 28;
+
+  EXPECT_FALSE(compute_metal_multilevel_needs_extended_limits(inst_boundary, prim_boundary));
+  EXPECT_TRUE(compute_metal_multilevel_needs_extended_limits(inst_boundary + 1, 50000));
+  EXPECT_TRUE(compute_metal_multilevel_needs_extended_limits(10000, prim_boundary + 1));
+
+  /* Once device-wide extended_limits is enabled, even smaller sub-IASes receive
+   * extended_limits = true so all BLASes and IASes match. */
+  const bool device_extended = compute_metal_multilevel_needs_extended_limits(inst_boundary + 1,
+                                                                              50000);
+  EXPECT_TRUE(device_extended);
+  const MetalTLASBuildPolicy sub_policy = compute_metal_tlas_build_policy(
+      5000,
+      BVH_TYPE_DYNAMIC,
+      /*support_refit_blas=*/true,
+      /*requested_refit=*/true,
+      device_extended);
+  EXPECT_TRUE(sub_policy.extended_limits);
+}
+
+TEST(BVHMetalPolicy, MultiEntryIASUserIDAndInstanceOffsetRoundTrip)
+{
+  struct EntrySpec {
+    uint32_t entry_id;
+    uint32_t base_offset;
+    uint32_t count;
+  };
+  const EntrySpec entries[] = {
+      {0u, 0u, 1500000u},
+      {17u, 1500000u, 2200000u},
+      {65535u, 3700000u, 1000000u},
+  };
+
+  /* Regular single-level root object userIDs must never set the multi-level flag. */
+  EXPECT_FALSE(is_metal_multilevel_user_id(0u));
+  EXPECT_FALSE(is_metal_multilevel_user_id(12345u));
+  EXPECT_FALSE(is_metal_multilevel_user_id(uint32_t(1u << 28)));
+
+  for (const EntrySpec &e : entries) {
+    const uint32_t encoded = encode_metal_multilevel_user_id(e.entry_id);
+    EXPECT_TRUE(is_metal_multilevel_user_id(encoded));
+    EXPECT_EQ(encoded, (kMetalRTMultilevelUserIDFlag | (e.entry_id & 0xFFFFu)));
+    EXPECT_EQ(decode_metal_multilevel_entry_id(encoded), e.entry_id);
+
+    const uint32_t local_indices[] = {0u, 1u, e.count / 2u, e.count - 1u};
+    for (const uint32_t local : local_indices) {
+      const uint32_t hw_instance_id = e.base_offset + local;
+      EXPECT_EQ(decode_metal_multilevel_local_instance_index(hw_instance_id, e.base_offset),
+                local);
+    }
+  }
+}
+
 CCL_NAMESPACE_END
 
 #ifdef CYCLES_BVH_METAL_POLICY_STANDALONE_MAIN

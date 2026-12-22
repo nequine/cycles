@@ -6,6 +6,7 @@
 
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 
 #include "bvh/params.h"
 
@@ -15,6 +16,20 @@ CCL_NAMESPACE_BEGIN
  * instance count (unpacked objects + packed PointInstancer instances) exceeds
  * this threshold require MTLAccelerationStructureUsageExtendedLimits. */
 static constexpr size_t kMetalRTStandardMaxInstances = (size_t(1) << 24);
+
+/* Standard MetalRT primitive limit (2^28 = 268,435,456). */
+static constexpr size_t kMetalRTStandardMaxPrimitives = (size_t(1) << 28);
+
+/* Multi-level MetalRT instance userID encoding (shared with kernel/device/metal/bvh.h):
+ * - Bit 31 set identifies a multi-level InstanceGroup entry (regular single-level
+ *   root objects and packed instances leave bit 31 clear).
+ * - Bit 30 set alongside bit 31 identifies a transparent root wrapper instance
+ *   used when an InstanceGroup is both root-attached and referenced as a child,
+ *   so its sub-IAS entries keep their local ias_instance_base starting at 0.
+ * - Bits 0..15 hold the compiled entry_id (uint16_t, up to 65,535 entries). */
+static constexpr uint32_t kMetalRTMultilevelUserIDFlag = (1u << 31);
+static constexpr uint32_t kMetalRTMultilevelWrapperFlag = (1u << 30);
+static constexpr uint32_t kMetalRTMultilevelEntryIDMask = 0xFFFFu;
 
 /* Per-dispatch intersection ray cap and concurrent path state cap under MetalRT
  * extended limits (> 2^24 instances or > 2^28 primitives) so individual Metal
@@ -122,6 +137,51 @@ inline int compute_metal_extended_limits_yield_ms(bool extended_limits,
     return 0;
   }
   return (env_override_ms >= 0) ? env_override_ms : kMetalRTExtendedLimitsYieldMs;
+}
+
+/* Compute whether MetalRT extended limits must be enabled device-wide for a
+ * multi-level scene. Each IAS (root TLAS and each compiled InstanceGroup sub-IAS)
+ * is checked independently against kMetalRTStandardMaxInstances (2^24), so e.g.
+ * 10,000 x 5,000 = 50M effective instances stay under standard limits. If any
+ * single IAS exceeds 2^24 instances or any BLAS exceeds 2^28 primitives, extended
+ * limits enable device-wide across all BLASes and IASes. */
+inline bool compute_metal_multilevel_needs_extended_limits(size_t max_single_ias_instances,
+                                                           size_t max_prim_count)
+{
+  return (max_single_ias_instances > kMetalRTStandardMaxInstances) ||
+         (max_prim_count > kMetalRTStandardMaxPrimitives);
+}
+
+inline uint32_t encode_metal_multilevel_user_id(uint32_t entry_id)
+{
+  return kMetalRTMultilevelUserIDFlag | (entry_id & kMetalRTMultilevelEntryIDMask);
+}
+
+inline uint32_t encode_metal_multilevel_wrapper_user_id()
+{
+  return kMetalRTMultilevelUserIDFlag | kMetalRTMultilevelWrapperFlag;
+}
+
+inline bool is_metal_multilevel_user_id(uint32_t user_id)
+{
+  return (user_id & kMetalRTMultilevelUserIDFlag) != 0u;
+}
+
+inline bool is_metal_multilevel_wrapper_user_id(uint32_t user_id)
+{
+  constexpr uint32_t kMask = kMetalRTMultilevelUserIDFlag | kMetalRTMultilevelWrapperFlag;
+  return (user_id & kMask) == kMask;
+}
+
+inline uint32_t decode_metal_multilevel_entry_id(uint32_t user_id)
+{
+  return user_id & kMetalRTMultilevelEntryIDMask;
+}
+
+inline uint32_t decode_metal_multilevel_local_instance_index(uint32_t level_instance_id,
+                                                             uint32_t entry_ias_instance_base)
+{
+  return level_instance_id - entry_ias_instance_base;
 }
 
 CCL_NAMESPACE_END

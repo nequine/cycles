@@ -8,9 +8,11 @@
 #  include <chrono>
 #  include <cstring>
 #  include <thread>
+#  include <unordered_set>
 #  include <vector>
 
 #  include "scene/hair.h"
+#  include "scene/instance_group.h"
 #  include "scene/mesh.h"
 #  include "scene/object.h"
 #  include "scene/pointcloud.h"
@@ -22,6 +24,7 @@
 #  include "device/device.h"
 #  include "device/metal/bvh.h"
 #  include "device/metal/bvh_policy.h"
+#  include "device/metal/device_impl.h"
 #  include "device/metal/util.h"
 
 CCL_NAMESPACE_BEGIN
@@ -195,6 +198,252 @@ void BVHMetal::set_accel_struct(id<MTLAccelerationStructure> new_accel_struct)
   if (new_accel_struct) {
     accel_struct = new_accel_struct;
   }
+}
+
+API_AVAILABLE(macos(11.0))
+void BVHMetal::set_accel_struct_deferred(id<MTLAccelerationStructure> new_accel_struct)
+{
+  if (accel_struct) {
+    if (device != nullptr) {
+      static_cast<MetalDevice *>(device)->defer_release(accel_struct);
+    }
+    else {
+      [accel_struct release];
+    }
+    accel_struct = nil;
+  }
+
+  if (new_accel_struct) {
+    accel_struct = new_accel_struct;
+  }
+}
+
+void BVHMetal::set_instance_plan(const CompiledInstancePlan *plan)
+{
+  instance_plan_ = plan;
+}
+
+void BVHMetal::set_instance_group(const CompiledInstanceGroup *group)
+{
+  instance_group_ = group;
+  is_instance_group_ = (group != nullptr);
+}
+
+void BVHMetal::clear_instance_entry_tracking()
+{
+  entry_ids_.clear();
+  entry_counts_.clear();
+  entry_motion_steps_.clear();
+  entry_child_as_.clear();
+  entry_is_group_.clear();
+  entry_is_attached_.clear();
+  entry_is_wrapper_.clear();
+  entry_visibility_.clear();
+}
+
+API_AVAILABLE(macos(11.0))
+const BVHMetal *BVHMetal::resolve_entry_bvh(const CompiledInstanceEntry &entry)
+{
+  if (entry.child == nullptr) {
+    return nullptr;
+  }
+  if (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) {
+    const InstanceGroup *child_group = static_cast<const InstanceGroup *>(entry.child);
+    if (!child_group->bvh) {
+      return nullptr;
+    }
+    return static_cast<const BVHMetal *>(child_group->bvh.get());
+  }
+  const Object *leaf_ob = static_cast<const Object *>(entry.child);
+  if (!leaf_ob->is_traceable()) {
+    return nullptr;
+  }
+  const Geometry *geom = leaf_ob->get_geometry();
+  if (!geom || !geom->bvh) {
+    return nullptr;
+  }
+  return static_cast<const BVHMetal *>(geom->bvh.get());
+}
+
+void BVHMetal::record_entry_tracking(const CompiledInstanceEntry &entry,
+                                     const BVHMetal *child_bvh,
+                                     const bool is_wrapper)
+{
+  const bool has_child_as = (child_bvh != nullptr && child_bvh->accel_struct != nil);
+  const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
+  const uint16_t steps = (entry.num_motion_steps > 1) ? entry.num_motion_steps : uint16_t(1);
+  const uint8_t is_attached = (entry.instance_count > 0 && entry.visibility != 0 && has_child_as) ?
+                                  1 :
+                                  0;
+
+  entry_ids_.push_back(entry.entry_id);
+  entry_counts_.push_back(entry.instance_count);
+  entry_motion_steps_.push_back(steps);
+  entry_child_as_.push_back(has_child_as ? (const void *)child_bvh->accel_struct : nullptr);
+  entry_is_group_.push_back(is_group);
+  entry_is_attached_.push_back(is_attached);
+  entry_is_wrapper_.push_back(is_wrapper ? 1 : 0);
+  entry_visibility_.push_back(entry.visibility);
+}
+
+bool BVHMetal::entry_matches_recorded(const CompiledInstanceEntry &entry,
+                                      const size_t slot_index,
+                                      const bool check_child_as,
+                                      const bool check_visibility) const
+{
+  if (slot_index >= entry_ids_.size()) {
+    return false;
+  }
+  const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
+  const uint16_t steps = (entry.num_motion_steps > 1) ? entry.num_motion_steps : uint16_t(1);
+  const BVHMetal *child_bvh = resolve_entry_bvh(entry);
+  const void *child_as = (child_bvh != nullptr && child_bvh->accel_struct != nil) ?
+                             (const void *)child_bvh->accel_struct :
+                             nullptr;
+  const uint8_t should_attach = (entry.instance_count > 0 && entry.visibility != 0 &&
+                                 child_as != nullptr) ?
+                                    1 :
+                                    0;
+  if (entry_is_wrapper_[slot_index] != 0 || entry_ids_[slot_index] != entry.entry_id ||
+      entry_counts_[slot_index] != entry.instance_count ||
+      entry_motion_steps_[slot_index] != steps || entry_is_group_[slot_index] != is_group ||
+      entry_is_attached_[slot_index] != should_attach)
+  {
+    return false;
+  }
+  if (check_visibility && entry_visibility_[slot_index] != entry.visibility) {
+    return false;
+  }
+  if (check_child_as && entry_child_as_[slot_index] != child_as) {
+    return false;
+  }
+  return true;
+}
+
+bool BVHMetal::group_attach_set_matches(const CompiledInstanceGroup &group) const
+{
+  if (entry_ids_.size() != group.entries.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < group.entries.size(); ++i) {
+    if (!entry_matches_recorded(group.entries[i], i, true, true)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool BVHMetal::entry_structure_matches(const CompiledInstanceGroup &group) const
+{
+  if (entry_ids_.size() != group.entries.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < group.entries.size(); ++i) {
+    if (!entry_matches_recorded(group.entries[i], i, false, false)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static vector<uint8_t> compute_referenced_as_child_groups(const CompiledInstancePlan &plan)
+{
+  const size_t num_groups = plan.groups.size();
+  vector<uint8_t> is_referenced_as_child(num_groups, 0);
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP &&
+          ce.compiled_child_group_index >= 0 &&
+          size_t(ce.compiled_child_group_index) < num_groups)
+      {
+        is_referenced_as_child[ce.compiled_child_group_index] = 1;
+      }
+    }
+  }
+  return is_referenced_as_child;
+}
+
+bool BVHMetal::root_entry_structure_matches(const CompiledInstancePlan &plan) const
+{
+  const vector<uint8_t> is_referenced_as_child = compute_referenced_as_child_groups(plan);
+  size_t slot_index = 0;
+  for (size_t gi = 0; gi < plan.groups.size(); ++gi) {
+    const CompiledInstanceGroup &cg = plan.groups[gi];
+    if (!cg.is_root_attached) {
+      continue;
+    }
+    if (is_referenced_as_child[gi]) {
+      if (slot_index >= entry_ids_.size() || entry_is_wrapper_[slot_index] == 0 ||
+          entry_ids_[slot_index] != uint32_t(gi) || entry_counts_[slot_index] != 1u)
+      {
+        return false;
+      }
+      slot_index++;
+    }
+    else {
+      for (const CompiledInstanceEntry &ce : cg.entries) {
+        if (!entry_matches_recorded(ce, slot_index, false, false)) {
+          return false;
+        }
+        slot_index++;
+      }
+    }
+  }
+  return slot_index == entry_ids_.size();
+}
+
+API_AVAILABLE(macos(11.0))
+id<MTLAccelerationStructure> BVHMetal::make_null_BLAS(id<MTLDevice> mtl_device,
+                                                      id<MTLCommandQueue> queue)
+{
+  id<MTLBuffer> nullBuf = [mtl_device newBufferWithLength:sizeof(packed_float3)
+                                                  options:MTLResourceStorageModeShared];
+
+  /* Create an acceleration structure. */
+  MTLAccelerationStructureTriangleGeometryDescriptor *geomDesc =
+      [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+  geomDesc.vertexBuffer = nullBuf;
+  geomDesc.vertexBufferOffset = 0;
+  geomDesc.vertexStride = sizeof(packed_float3);
+  geomDesc.indexBuffer = nullBuf;
+  geomDesc.indexBufferOffset = 0;
+  geomDesc.indexType = MTLIndexTypeUInt32;
+  geomDesc.triangleCount = 0;
+  geomDesc.intersectionFunctionTableOffset = 0;
+  geomDesc.opaque = true;
+  geomDesc.allowDuplicateIntersectionFunctionInvocation = false;
+
+  MTLPrimitiveAccelerationStructureDescriptor *accelDesc =
+      [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+  accelDesc.geometryDescriptors = @[ geomDesc ];
+  if (extended_limits) {
+    accelDesc.usage |= MTLAccelerationStructureUsageExtendedLimits;
+  }
+
+  MTLAccelerationStructureSizes accelSizes = [mtl_device
+      accelerationStructureSizesWithDescriptor:accelDesc];
+  id<MTLAccelerationStructure> null_as = [mtl_device
+      newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
+  id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
+                                                     options:MTLResourceStorageModePrivate];
+  id<MTLBuffer> sizeBuf = [mtl_device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
+  id<MTLAccelerationStructureCommandEncoder> accelEnc =
+      [accelCommands accelerationStructureCommandEncoder];
+  [accelEnc buildAccelerationStructure:null_as
+                            descriptor:accelDesc
+                         scratchBuffer:scratchBuf
+                   scratchBufferOffset:0];
+  [accelEnc endEncoding];
+  [accelCommands commit];
+  [accelCommands waitUntilCompleted];
+
+  /* free temp resources */
+  [scratchBuf release];
+  [nullBuf release];
+  [sizeBuf release];
+
+  return null_as;
 }
 
 bool BVHMetal::build_BLAS_mesh(Progress &progress,
@@ -1383,6 +1632,549 @@ static MTLComponentTransform component_transform_make_unit()
 
 #  endif
 
+static void write_transposed_transform(float *dst, const Transform &tfm)
+{
+  const auto *src = (const float *)&tfm;
+  for (int c = 0; c < 12; c++) {
+    dst[c] = src[(c / 3) + 4 * (c % 3)];
+  }
+}
+
+static void write_identity_matrix(float *dst)
+{
+  memset(dst, 0, sizeof(float) * 12);
+  dst[0] = dst[4] = dst[8] = 1.0f;
+}
+
+static uint32_t compute_metal_instance_mask(const uint32_t visibility, const bool traceable)
+{
+  if (!traceable || visibility == 0u) {
+    return 0u;
+  }
+  const uint32_t mask = visibility & 0xFFu;
+  return (mask == 0u) ? 0xFFu : mask;
+}
+
+static void write_entry_instance_descriptors(
+    const CompiledInstanceEntry &ce,
+    const uint32_t user_id,
+    const uint32_t accel_struct_index,
+    const bool child_traceable,
+    const bool use_instance_motion,
+    const bool effective_pcmi,
+    const uint32_t instance_base,
+    const uint32_t motion_transform_base,
+    id<MTLBuffer> instanceBuf,
+    MTLPackedFloat4x3 *matrix_motion_transforms,
+    void *decomposed_motion_transforms_ptr)
+{
+  const uint32_t count = ce.instance_count;
+  if (count == 0) {
+    return;
+  }
+  const uint32_t src_steps = (ce.num_motion_steps > 1) ? uint32_t(ce.num_motion_steps) : 1u;
+  const bool has_per_inst_vis = !ce.instance_visibility.empty();
+
+  auto fill_range = [&](size_t begin, size_t end) {
+    if (use_instance_motion) {
+      MTLAccelerationStructureMotionInstanceDescriptor *instances =
+          (MTLAccelerationStructureMotionInstanceDescriptor *)[instanceBuf contents];
+      for (size_t inst = begin; inst < end; ++inst) {
+        const uint32_t vis = (has_per_inst_vis && inst < ce.instance_visibility.size()) ?
+                                 ce.instance_visibility[inst] :
+                                 ce.visibility;
+        const uint32_t mask = compute_metal_instance_mask(vis, child_traceable);
+        const uint32_t slot = motion_transform_base + uint32_t(inst) * src_steps;
+
+        MTLAccelerationStructureMotionInstanceDescriptor &desc = instances[instance_base + inst];
+        desc.accelerationStructureIndex = accel_struct_index;
+        desc.userID = user_id;
+        desc.mask = mask;
+        desc.motionStartTime = 0.0f;
+        desc.motionEndTime = 1.0f;
+        desc.motionTransformsStartIndex = slot;
+        desc.motionTransformsCount = src_steps;
+        desc.motionStartBorderMode = MTLMotionBorderModeClamp;
+        desc.motionEndBorderMode = MTLMotionBorderModeClamp;
+        desc.intersectionFunctionTableOffset = 0;
+        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+
+        const Transform *src_tfms = ce.transforms.data() + inst * src_steps;
+#  if defined(MAC_OS_VERSION_15_0)
+        if (effective_pcmi) {
+          if (@available(macos 15.0, *)) {
+            MTLComponentTransform *dst_decomp =
+                (MTLComponentTransform *)decomposed_motion_transforms_ptr;
+            if (src_steps > 1) {
+              array<DecomposedTransform> decomp(src_steps);
+              transform_motion_decompose(decomp.data(), src_tfms, src_steps);
+              for (uint32_t step = 0; step < src_steps; ++step) {
+                dst_decomp[slot + step] = decomposed_to_component_transform(decomp[step]);
+              }
+            }
+            else {
+              DecomposedTransform decomp;
+              transform_motion_decompose(&decomp, src_tfms, 1);
+              dst_decomp[slot] = decomposed_to_component_transform(decomp);
+            }
+          }
+        }
+        else
+#  endif
+        {
+          (void)decomposed_motion_transforms_ptr;
+          for (uint32_t step = 0; step < src_steps; ++step) {
+            write_transposed_transform((float *)&matrix_motion_transforms[slot + step],
+                                       src_tfms[step]);
+          }
+        }
+      }
+    }
+    else {
+      MTLAccelerationStructureUserIDInstanceDescriptor *instances =
+          (MTLAccelerationStructureUserIDInstanceDescriptor *)[instanceBuf contents];
+      for (size_t inst = begin; inst < end; ++inst) {
+        const uint32_t vis = (has_per_inst_vis && inst < ce.instance_visibility.size()) ?
+                                 ce.instance_visibility[inst] :
+                                 ce.visibility;
+        const uint32_t mask = compute_metal_instance_mask(vis, child_traceable);
+
+        MTLAccelerationStructureUserIDInstanceDescriptor &desc = instances[instance_base + inst];
+        desc.accelerationStructureIndex = accel_struct_index;
+        desc.userID = user_id;
+        desc.mask = mask;
+        desc.intersectionFunctionTableOffset = 0;
+        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+        write_transposed_transform((float *)&desc.transformationMatrix, ce.transforms[inst]);
+      }
+    }
+  };
+
+  if (count >= 4096) {
+    parallel_for(blocked_range<size_t>(0, count, 4096),
+                 [&](const blocked_range<size_t> &r) { fill_range(r.begin(), r.end()); });
+  }
+  else {
+    fill_range(0, count);
+  }
+}
+
+bool BVHMetal::build_group(Progress &progress,
+                           id<MTLDevice> mtl_device,
+                           id<MTLCommandQueue> queue,
+                           const CompiledInstanceGroup &group,
+                           bool refit)
+{
+  @autoreleasepool {
+    instance_group_ = &group;
+    is_instance_group_ = true;
+    root_entry_ias_bases.clear();
+
+    if (group.level_depth > MAX_INSTANCE_LEVELS) {
+      const string err_msg = string_printf(
+          "BVHMetal::build_group: CompiledInstanceGroup level_depth (%d) exceeds "
+          "MAX_INSTANCE_LEVELS (%d)",
+          int(group.level_depth),
+          MAX_INSTANCE_LEVELS);
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      return false;
+    }
+
+    uint64_t total_instances_64 = 0;
+    uint64_t total_motion_64 = 0;
+    bool has_motion_entries = false;
+    for (const CompiledInstanceEntry &ce : group.entries) {
+      if (ce.entry_id > kMetalRTMultilevelEntryIDMask) {
+        const string err_msg = string_printf(
+            "BVHMetal::build_group: entry_id (%u) exceeds MetalRT userID 16-bit limit (%u)",
+            ce.entry_id,
+            kMetalRTMultilevelEntryIDMask);
+        LOG_ERROR << err_msg;
+        if (device) {
+          device->set_error(err_msg);
+        }
+        return false;
+      }
+      const uint32_t src_steps = (ce.num_motion_steps > 1) ? uint32_t(ce.num_motion_steps) : 1u;
+      if (ce.transforms.size() < size_t(ce.instance_count) * size_t(src_steps)) {
+        const string err_msg = string_printf(
+            "BVHMetal::build_group: entry %u transform count (%zu) smaller than expected (%zu)",
+            ce.entry_id,
+            ce.transforms.size(),
+            size_t(ce.instance_count) * size_t(src_steps));
+        LOG_ERROR << err_msg;
+        if (device) {
+          device->set_error(err_msg);
+        }
+        return false;
+      }
+      total_instances_64 += ce.instance_count;
+      total_motion_64 += uint64_t(ce.instance_count) * uint64_t(src_steps);
+      if (ce.num_motion_steps > 1 && ce.instance_count > 0) {
+        has_motion_entries = true;
+      }
+    }
+
+    if (total_instances_64 > UINT32_MAX || total_motion_64 > UINT32_MAX) {
+      const string err_msg = "BVHMetal::build_group: instance or motion transform count overflow";
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      return false;
+    }
+
+    const uint32_t num_ias_instances = uint32_t(total_instances_64);
+    const bool use_instance_motion = motion_blur && has_motion_entries;
+    const uint32_t num_motion_transforms = use_instance_motion ? uint32_t(total_motion_64) : 0u;
+    bool effective_pcmi = false;
+#  if defined(MAC_OS_VERSION_15_0)
+    if (@available(macos 15.0, *)) {
+      effective_pcmi = use_pcmi;
+    }
+#  endif
+
+    if (num_ias_instances == 0) {
+      clear_instance_entry_tracking();
+      unique_blas_array.clear();
+      unique_ias_array.clear();
+      set_accel_struct_deferred(nil);
+      last_ias_instance_count = 0;
+      last_ias_motion_count = 0;
+      last_ias_use_motion = false;
+      last_ias_use_pcmi = false;
+      last_ias_extended_limits = extended_limits;
+      return true;
+    }
+
+    const bool can_refit_match = refit && (accel_struct != nil) &&
+                                 (num_ias_instances == last_ias_instance_count) &&
+                                 (num_motion_transforms == last_ias_motion_count) &&
+                                 (use_instance_motion == last_ias_use_motion) &&
+                                 (effective_pcmi == last_ias_use_pcmi) &&
+                                 (extended_limits == last_ias_extended_limits);
+    const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
+        num_ias_instances,
+        static_cast<BVHType>(params.bvh_type),
+        support_refit_blas(),
+        can_refit_match,
+        extended_limits);
+    refit = policy.refit;
+
+    const size_t instance_size = use_instance_motion ?
+                                     sizeof(MTLAccelerationStructureMotionInstanceDescriptor) :
+                                     sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+    id<MTLBuffer> instanceBuf = [mtl_device
+        newBufferWithLength:(size_t)num_ias_instances * instance_size
+                    options:MTLResourceStorageModeShared];
+    if (instanceBuf == nil) {
+      const string err_msg = string_printf(
+          "System is out of GPU memory (Metal sub-IAS instance buffer allocation failed for %u "
+          "instances)",
+          num_ias_instances);
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      return false;
+    }
+
+    id<MTLBuffer> motion_transforms_buf = nil;
+    MTLPackedFloat4x3 *matrix_motion_transforms = nullptr;
+    void *decomposed_motion_transforms_ptr = nullptr;
+    if (use_instance_motion && num_motion_transforms > 0) {
+#  if defined(MAC_OS_VERSION_15_0)
+      if (effective_pcmi) {
+        if (@available(macos 15.0, *)) {
+          motion_transforms_buf = [mtl_device
+              newBufferWithLength:(size_t)num_motion_transforms * sizeof(MTLComponentTransform)
+                          options:MTLResourceStorageModeShared];
+          if (motion_transforms_buf != nil) {
+            decomposed_motion_transforms_ptr = motion_transforms_buf.contents;
+          }
+        }
+      }
+      else
+#  endif
+      {
+        motion_transforms_buf = [mtl_device
+            newBufferWithLength:(size_t)num_motion_transforms * sizeof(MTLPackedFloat4x3)
+                        options:MTLResourceStorageModeShared];
+        if (motion_transforms_buf != nil) {
+          matrix_motion_transforms = (MTLPackedFloat4x3 *)motion_transforms_buf.contents;
+        }
+      }
+      if (motion_transforms_buf == nil) {
+        const string err_msg = string_printf(
+            "System is out of GPU memory (Metal sub-IAS motion transform allocation failed for %u "
+            "transforms)",
+            num_motion_transforms);
+        LOG_ERROR << err_msg;
+        if (device) {
+          device->set_error(err_msg);
+        }
+        [instanceBuf release];
+        return false;
+      }
+    }
+
+    NSMutableArray *all_children = [NSMutableArray array];
+    unordered_map<const void *, int> child_mapping;
+    vector<id<MTLAccelerationStructure>> collected_blas;
+    vector<id<MTLAccelerationStructure>> collected_ias;
+    unordered_set<const void *> seen_blas;
+    unordered_set<const void *> seen_ias;
+
+    auto add_unique_blas = [&](id<MTLAccelerationStructure> as) {
+      if (as && seen_blas.insert((const void *)as).second) {
+        collected_blas.push_back(as);
+      }
+    };
+    auto add_unique_ias = [&](id<MTLAccelerationStructure> as) {
+      if (as && seen_ias.insert((const void *)as).second) {
+        collected_ias.push_back(as);
+      }
+    };
+    auto get_child_index = [&](id<MTLAccelerationStructure> child_as) -> uint32_t {
+      const void *key = (const void *)child_as;
+      auto it = child_mapping.find(key);
+      if (it != child_mapping.end()) {
+        return uint32_t(it->second);
+      }
+      const int idx = (int)[all_children count];
+      child_mapping[key] = idx;
+      [all_children addObject:child_as];
+      return uint32_t(idx);
+    };
+
+    clear_instance_entry_tracking();
+    entry_ids_.reserve(group.entries.size());
+    entry_counts_.reserve(group.entries.size());
+    entry_motion_steps_.reserve(group.entries.size());
+    entry_child_as_.reserve(group.entries.size());
+    entry_is_group_.reserve(group.entries.size());
+    entry_is_attached_.reserve(group.entries.size());
+    entry_is_wrapper_.reserve(group.entries.size());
+    entry_visibility_.reserve(group.entries.size());
+
+    uint32_t instance_index = 0;
+    uint32_t motion_transform_index = 0;
+    for (const CompiledInstanceEntry &ce : group.entries) {
+      const BVHMetal *child_bvh = resolve_entry_bvh(ce);
+      record_entry_tracking(ce, child_bvh, false);
+
+      if (ce.instance_count == 0) {
+        continue;
+      }
+
+      const bool child_traceable = (child_bvh != nullptr && child_bvh->accel_struct != nil);
+      id<MTLAccelerationStructure> target_as = nil;
+      if (child_traceable) {
+        target_as = child_bvh->accel_struct;
+        if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) {
+          add_unique_ias(child_bvh->accel_struct);
+          for (id<MTLAccelerationStructure> sub_ias : child_bvh->unique_ias_array) {
+            add_unique_ias(sub_ias);
+          }
+          for (id<MTLAccelerationStructure> sub_blas : child_bvh->unique_blas_array) {
+            add_unique_blas(sub_blas);
+          }
+        }
+        else {
+          add_unique_blas(child_bvh->accel_struct);
+        }
+      }
+      else {
+        if (!null_BLAS) {
+          null_BLAS = make_null_BLAS(mtl_device, queue);
+        }
+        target_as = null_BLAS;
+        add_unique_blas(null_BLAS);
+      }
+
+      const uint32_t accel_struct_index = get_child_index(target_as);
+      const uint32_t user_id = encode_metal_multilevel_user_id(ce.entry_id);
+      const uint32_t src_steps = (ce.num_motion_steps > 1) ? uint32_t(ce.num_motion_steps) : 1u;
+
+      write_entry_instance_descriptors(ce,
+                                       user_id,
+                                       accel_struct_index,
+                                       child_traceable,
+                                       use_instance_motion,
+                                       effective_pcmi,
+                                       instance_index,
+                                       motion_transform_index,
+                                       instanceBuf,
+                                       matrix_motion_transforms,
+                                       decomposed_motion_transforms_ptr);
+      instance_index += ce.instance_count;
+      if (use_instance_motion) {
+        motion_transform_index += ce.instance_count * src_steps;
+      }
+    }
+
+    assert(instance_index == num_ias_instances);
+    assert(!use_instance_motion || motion_transform_index == num_motion_transforms);
+
+    if (use_instance_motion) {
+      BVH_status(
+          "Building motion sub-IAS   | %7u instances | %7u motion transforms | depth %d",
+          num_ias_instances,
+          num_motion_transforms,
+          int(group.level_depth));
+    }
+    else {
+      BVH_status("Building sub-IAS          | %7u instances | depth %d",
+                 num_ias_instances,
+                 int(group.level_depth));
+    }
+
+    MTLInstanceAccelerationStructureDescriptor *accelDesc =
+        [MTLInstanceAccelerationStructureDescriptor descriptor];
+    accelDesc.instanceCount = num_ias_instances;
+    accelDesc.instanceDescriptorType = use_instance_motion ?
+                                           MTLAccelerationStructureInstanceDescriptorTypeMotion :
+                                           MTLAccelerationStructureInstanceDescriptorTypeUserID;
+    accelDesc.instanceDescriptorBuffer = instanceBuf;
+    accelDesc.instanceDescriptorBufferOffset = 0;
+    accelDesc.instanceDescriptorStride = instance_size;
+    accelDesc.instancedAccelerationStructures = all_children;
+
+    if (use_instance_motion) {
+      accelDesc.motionTransformBuffer = motion_transforms_buf;
+      accelDesc.motionTransformCount = num_motion_transforms;
+#  if defined(MAC_OS_VERSION_15_0)
+      if (@available(macos 15.0, *)) {
+        accelDesc.motionTransformStride = 0;
+        accelDesc.motionTransformType = effective_pcmi ? MTLTransformTypeComponent :
+                                                         MTLTransformTypePackedFloat4x3;
+      }
+#  endif
+    }
+
+    if (policy.extended_limits) {
+      accelDesc.usage |= MTLAccelerationStructureUsageExtendedLimits;
+    }
+    if (policy.allow_refit_fast_build) {
+      accelDesc.usage |= (MTLAccelerationStructureUsageRefit |
+                          MTLAccelerationStructureUsagePreferFastBuild);
+    }
+    else if (@available(macos 26.0, *)) {
+      if (policy.use_fast_trace) {
+        accelDesc.usage |= MTLAccelerationStructureUsagePreferFastIntersection;
+      }
+    }
+
+    MTLAccelerationStructureSizes accelSizes = [mtl_device
+        accelerationStructureSizesWithDescriptor:accelDesc];
+    const size_t scratch_size = refit ? accelSizes.refitScratchBufferSize :
+                                        accelSizes.buildScratchBufferSize;
+    id<MTLAccelerationStructure> new_accel = [mtl_device
+        newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
+    id<MTLBuffer> scratchBuf = (scratch_size > 0) ?
+                                   [mtl_device newBufferWithLength:scratch_size
+                                                           options:MTLResourceStorageModePrivate] :
+                                   nil;
+    if (new_accel == nil || (scratch_size > 0 && scratchBuf == nil)) {
+      const string err_msg = string_printf(
+          "System is out of GPU memory (Metal sub-IAS allocation failed for %u instances)",
+          num_ias_instances);
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      if (new_accel) {
+        [new_accel release];
+      }
+      if (scratchBuf) {
+        [scratchBuf release];
+      }
+      if (motion_transforms_buf) {
+        [motion_transforms_buf release];
+      }
+      [instanceBuf release];
+      return false;
+    }
+
+    id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
+    id<MTLAccelerationStructureCommandEncoder> accelEnc =
+        accelCommands ? [accelCommands accelerationStructureCommandEncoder] : nil;
+    if (accelCommands == nil || accelEnc == nil) {
+      const string err_msg = string_printf(
+          "Failed to create Metal command encoder for sub-IAS (%u instances)", num_ias_instances);
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      [new_accel release];
+      if (scratchBuf) {
+        [scratchBuf release];
+      }
+      if (motion_transforms_buf) {
+        [motion_transforms_buf release];
+      }
+      [instanceBuf release];
+      return false;
+    }
+
+    if (refit) {
+      [accelEnc refitAccelerationStructure:accel_struct
+                                descriptor:accelDesc
+                               destination:new_accel
+                             scratchBuffer:scratchBuf
+                       scratchBufferOffset:0];
+    }
+    else {
+      [accelEnc buildAccelerationStructure:new_accel
+                                descriptor:accelDesc
+                             scratchBuffer:scratchBuf
+                       scratchBufferOffset:0];
+    }
+    [accelEnc endEncoding];
+    [accelCommands commit];
+    [accelCommands waitUntilCompleted];
+
+    if (motion_transforms_buf) {
+      [motion_transforms_buf release];
+    }
+    [instanceBuf release];
+    if (scratchBuf) {
+      [scratchBuf release];
+    }
+
+    if (accelCommands.status == MTLCommandBufferStatusError) {
+      const string err_msg = string_printf(
+          "Metal sub-IAS %s failed (%u instances): %s",
+          refit ? "refit" : "build",
+          num_ias_instances,
+          metal_command_buffer_error_description(accelCommands).c_str());
+      LOG_ERROR << err_msg;
+      if (device) {
+        device->set_error(err_msg);
+      }
+      [new_accel release];
+      return false;
+    }
+
+    /* Defer-release the replaced acceleration structure so in-flight command buffers
+     * cannot observe a UAF after partial sub-IAS refit or rebuild. */
+    set_accel_struct_deferred(new_accel);
+    last_ias_instance_count = num_ias_instances;
+    last_ias_motion_count = num_motion_transforms;
+    last_ias_use_motion = use_instance_motion;
+    last_ias_use_pcmi = effective_pcmi;
+    last_ias_extended_limits = extended_limits;
+
+    unique_blas_array = std::move(collected_blas);
+    unique_ias_array = std::move(collected_ias);
+
+    return true;
+  }
+}
+
 bool BVHMetal::build_TLAS(Progress &progress,
                           id<MTLDevice> mtl_device,
                           id<MTLCommandQueue> queue,
@@ -1391,58 +2183,18 @@ bool BVHMetal::build_TLAS(Progress &progress,
   /* Wait for all BLAS builds to finish. */
   g_bvh_build_throttler.wait_for_all();
 
-  auto make_null_BLAS = [this](id<MTLDevice> mtl_device,
-                               id<MTLCommandQueue> queue) -> id<MTLAccelerationStructure> {
-    id<MTLBuffer> nullBuf = [mtl_device newBufferWithLength:sizeof(packed_float3)
-                                                    options:MTLResourceStorageModeShared];
+  root_entry_ias_bases.clear();
+  clear_instance_entry_tracking();
 
-    /* Create an acceleration structure. */
-    MTLAccelerationStructureTriangleGeometryDescriptor *geomDesc =
-        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-    geomDesc.vertexBuffer = nullBuf;
-    geomDesc.vertexBufferOffset = 0;
-    geomDesc.vertexStride = sizeof(packed_float3);
-    geomDesc.indexBuffer = nullBuf;
-    geomDesc.indexBufferOffset = 0;
-    geomDesc.indexType = MTLIndexTypeUInt32;
-    geomDesc.triangleCount = 0;
-    geomDesc.intersectionFunctionTableOffset = 0;
-    geomDesc.opaque = true;
-    geomDesc.allowDuplicateIntersectionFunctionInvocation = false;
-
-    MTLPrimitiveAccelerationStructureDescriptor *accelDesc =
-        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-    accelDesc.geometryDescriptors = @[ geomDesc ];
-    if (extended_limits) {
-      accelDesc.usage |= MTLAccelerationStructureUsageExtendedLimits;
-    }
-
-    MTLAccelerationStructureSizes accelSizes = [mtl_device
-        accelerationStructureSizesWithDescriptor:accelDesc];
-    id<MTLAccelerationStructure> accel_struct = [mtl_device
-        newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
-    id<MTLBuffer> scratchBuf = [mtl_device newBufferWithLength:accelSizes.buildScratchBufferSize
-                                                       options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> sizeBuf = [mtl_device newBufferWithLength:8
-                                                    options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> accelCommands = [queue commandBuffer];
-    id<MTLAccelerationStructureCommandEncoder> accelEnc =
-        [accelCommands accelerationStructureCommandEncoder];
-    [accelEnc buildAccelerationStructure:accel_struct
-                              descriptor:accelDesc
-                           scratchBuffer:scratchBuf
-                     scratchBufferOffset:0];
-    [accelEnc endEncoding];
-    [accelCommands commit];
-    [accelCommands waitUntilCompleted];
-
-    /* free temp resources */
-    [scratchBuf release];
-    [nullBuf release];
-    [sizeBuf release];
-
-    return accel_struct;
-  };
+  const CompiledInstancePlan *active_plan = (instance_plan_ != nullptr &&
+                                             instance_plan_->total_entry_count > 0 &&
+                                             instance_plan_->max_depth <= MAX_INSTANCE_LEVELS) ?
+                                                instance_plan_ :
+                                                nullptr;
+  vector<uint8_t> is_referenced_as_child;
+  if (active_plan != nullptr) {
+    is_referenced_as_child = compute_referenced_as_child_groups(*active_plan);
+  }
 
   uint32_t num_instances = 0;
   uint32_t num_packed_instances = 0;
@@ -1451,6 +2203,13 @@ bool BVHMetal::build_TLAS(Progress &progress,
   for (Object *ob : objects) {
     num_instances++;
     num_packed_instances += (uint32_t)ob->instance_tfm.size();
+    if (!ob->attach_to_root) {
+      /* Leaf prototypes referenced by InstanceGroups emit a masked-out null_BLAS
+       * placeholder (1 identity transform in motion TLASes) so regular root
+       * instance_id == ob->get_device_index() stays intact without double-attaching. */
+      num_motion_transforms++;
+      continue;
+    }
 
     if (ob->use_motion()) {
       num_motion_transforms += max((size_t)1, ob->get_motion().size());
@@ -1461,6 +2220,57 @@ bool BVHMetal::build_TLAS(Progress &progress,
     }
   }
 
+  uint64_t num_ml_root_instances_64 = 0;
+  uint64_t num_ml_motion_transforms_64 = 0;
+  if (active_plan != nullptr) {
+    for (size_t gi = 0; gi < active_plan->groups.size(); ++gi) {
+      const CompiledInstanceGroup &cg = active_plan->groups[gi];
+      if (!cg.is_root_attached) {
+        continue;
+      }
+      if (is_referenced_as_child[gi]) {
+        /* Root-attached group also referenced as a child: wrap its sub-IAS as
+         * a single identity instance so its entries keep local ias_instance_base == 0. */
+        num_ml_root_instances_64 += 1;
+        num_ml_motion_transforms_64 += 1;
+      }
+      else {
+        for (const CompiledInstanceEntry &ce : cg.entries) {
+          if (ce.entry_id > kMetalRTMultilevelEntryIDMask) {
+            const string err_msg = string_printf(
+                "BVHMetal::build_TLAS: entry_id (%u) exceeds MetalRT userID 16-bit limit (%u)",
+                ce.entry_id,
+                kMetalRTMultilevelEntryIDMask);
+            LOG_ERROR << err_msg;
+            if (device) {
+              device->set_error(err_msg);
+            }
+            return false;
+          }
+          const uint32_t src_steps = (ce.num_motion_steps > 1) ? uint32_t(ce.num_motion_steps) :
+                                                                 1u;
+          if (ce.transforms.size() < size_t(ce.instance_count) * size_t(src_steps)) {
+            const string err_msg = string_printf(
+                "BVHMetal::build_TLAS: entry %u transform count (%zu) smaller than expected (%zu)",
+                ce.entry_id,
+                ce.transforms.size(),
+                size_t(ce.instance_count) * size_t(src_steps));
+            LOG_ERROR << err_msg;
+            if (device) {
+              device->set_error(err_msg);
+            }
+            return false;
+          }
+          num_ml_root_instances_64 += ce.instance_count;
+          num_ml_motion_transforms_64 += uint64_t(ce.instance_count) * uint64_t(src_steps);
+          if (ce.num_motion_steps > 1 && ce.instance_count > 0) {
+            num_motion_instances++;
+          }
+        }
+      }
+    }
+  }
+
   const bool use_instance_motion = motion_blur && num_motion_instances;
   /* Atelier packed instances: emit N TLAS descriptors per packed prototype
    * starting at packed_tlas_offset == objects.size(). Motion blur is gated
@@ -1468,29 +2278,75 @@ bool BVHMetal::build_TLAS(Progress &progress,
    * non-motion UserID descriptor path. */
   const bool have_packed = (num_packed_instances > 0) && !use_instance_motion;
   const uint32_t packed_tlas_offset = num_instances;
-  const uint32_t num_tlas_instances = num_instances + (have_packed ? num_packed_instances : 0);
+  const uint32_t root_ml_base = num_instances + (have_packed ? num_packed_instances : 0u);
+  const uint64_t total_tlas_64 = uint64_t(root_ml_base) + num_ml_root_instances_64;
+  const uint64_t total_motion_64 = uint64_t(num_motion_transforms) + num_ml_motion_transforms_64;
+  if (total_tlas_64 > UINT32_MAX || total_motion_64 > UINT32_MAX) {
+    const string err_msg = "BVHMetal::build_TLAS: instance or motion transform count overflow";
+    LOG_ERROR << err_msg;
+    if (device) {
+      device->set_error(err_msg);
+    }
+    return false;
+  }
+
+  const uint32_t num_tlas_instances = uint32_t(total_tlas_64);
+  num_motion_transforms = use_instance_motion ? uint32_t(total_motion_64) : 0u;
+  bool effective_pcmi = false;
+#  if defined(MAC_OS_VERSION_15_0)
+  if (@available(macos 15.0, *)) {
+    effective_pcmi = use_pcmi;
+  }
+#  endif
+
+  const bool can_refit_match = refit && (accel_struct != nil) &&
+                               (num_tlas_instances == last_tlas_instance_count) &&
+                               (num_motion_transforms == last_ias_motion_count) &&
+                               (use_instance_motion == last_ias_use_motion) &&
+                               (effective_pcmi == last_ias_use_pcmi) &&
+                               (extended_limits == last_ias_extended_limits);
   const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
       num_tlas_instances,
       static_cast<BVHType>(params.bvh_type),
       support_refit_blas(),
-      refit && (num_tlas_instances == last_tlas_instance_count),
+      can_refit_match,
       extended_limits);
   refit = policy.refit;
   const bool use_fast_trace_bvh = policy.use_fast_trace;
 
   NSMutableArray *all_blas = [NSMutableArray array];
-  unordered_map<const BVHMetal *, int> instance_mapping;
+  unordered_map<const void *, int> instance_mapping;
+  vector<id<MTLAccelerationStructure>> collected_blas;
+  vector<id<MTLAccelerationStructure>> collected_ias;
+  unordered_set<const void *> seen_blas;
+  unordered_set<const void *> seen_ias;
 
-  /* Lambda function to build/retrieve the BLAS index mapping */
-  auto get_blas_index = [&](const BVHMetal *blas) {
-    auto it = instance_mapping.find(blas);
+  auto add_unique_blas = [&](id<MTLAccelerationStructure> as) {
+    if (as && seen_blas.insert((const void *)as).second) {
+      collected_blas.push_back(as);
+    }
+  };
+  auto add_unique_ias = [&](id<MTLAccelerationStructure> as) {
+    if (as && seen_ias.insert((const void *)as).second) {
+      collected_ias.push_back(as);
+    }
+  };
+
+  /* Lambda function to build/retrieve the child acceleration structure index mapping */
+  auto get_child_index = [&](id<MTLAccelerationStructure> child_as) {
+    id<MTLAccelerationStructure> target = child_as ? child_as : null_BLAS;
+    const void *key = (const void *)target;
+    auto it = instance_mapping.find(key);
     if (it != instance_mapping.end()) {
       return it->second;
     }
     int blas_index = (int)[all_blas count];
-    instance_mapping[blas] = blas_index;
-    [all_blas addObject:(blas ? blas->accel_struct : null_BLAS)];
+    instance_mapping[key] = blas_index;
+    [all_blas addObject:target];
     return blas_index;
+  };
+  auto get_blas_index = [&](const BVHMetal *blas) {
+    return get_child_index((blas && blas->accel_struct) ? blas->accel_struct : nil);
   };
 
   size_t instance_size;
@@ -1520,15 +2376,16 @@ bool BVHMetal::build_TLAS(Progress &progress,
   }
   id<MTLBuffer> motion_transforms_buf = nil;
   MTLPackedFloat4x3 *matrix_motion_transforms = nullptr;
+  void *decomposed_motion_transforms_ptr = nullptr;
 #  if defined(MAC_OS_VERSION_15_0)
   MTLComponentTransform *decomposed_motion_transforms = nullptr;
 #  endif
   if (use_instance_motion && num_motion_transforms) {
 #  if defined(MAC_OS_VERSION_15_0)
-    if (use_pcmi) {
+    if (effective_pcmi) {
       if (@available(macos 15.0, *)) {
         motion_transforms_buf = [mtl_device
-            newBufferWithLength:num_motion_transforms * sizeof(MTLComponentTransform)
+            newBufferWithLength:(size_t)num_motion_transforms * sizeof(MTLComponentTransform)
                         options:MTLResourceStorageModeShared];
         if (motion_transforms_buf == nil) {
           const string err_msg = string_printf(
@@ -1545,13 +2402,14 @@ bool BVHMetal::build_TLAS(Progress &progress,
           return false;
         }
         decomposed_motion_transforms = (MTLComponentTransform *)motion_transforms_buf.contents;
+        decomposed_motion_transforms_ptr = motion_transforms_buf.contents;
       }
     }
     else
 #  endif
     {
       motion_transforms_buf = [mtl_device
-          newBufferWithLength:num_motion_transforms * sizeof(MTLPackedFloat4x3)
+          newBufferWithLength:(size_t)num_motion_transforms * sizeof(MTLPackedFloat4x3)
                       options:MTLResourceStorageModeShared];
       if (motion_transforms_buf == nil) {
         const string err_msg = string_printf(
@@ -1571,6 +2429,20 @@ bool BVHMetal::build_TLAS(Progress &progress,
     }
   }
 
+  auto write_identity_motion_transform = [&](const uint32_t slot) {
+#  if defined(MAC_OS_VERSION_15_0)
+    if (effective_pcmi) {
+      if (@available(macos 15.0, *)) {
+        decomposed_motion_transforms[slot] = component_transform_make_unit();
+      }
+    }
+    else
+#  endif
+    {
+      write_identity_matrix((float *)&matrix_motion_transforms[slot]);
+    }
+  };
+
   uint32_t instance_index = 0;
   uint32_t motion_transform_index = 0;
 
@@ -1580,7 +2452,56 @@ bool BVHMetal::build_TLAS(Progress &progress,
   for (Object *ob : objects) {
     /* Skip non-traceable objects */
     const Geometry *geom = ob->get_geometry();
-    const BVHMetal *blas = static_cast<const BVHMetal *>(geom->bvh.get());
+    const BVHMetal *blas = (geom && geom->bvh) ? static_cast<const BVHMetal *>(geom->bvh.get()) :
+                                                 nullptr;
+    if (!ob->attach_to_root) {
+      /* Preserve blas_array[ob->index] for local intersection on leaf prototypes,
+       * while emitting a masked-out null_BLAS placeholder in the root TLAS so the
+       * prototype is never double-attached and regular root instance_ids remain aligned. */
+      if (!null_BLAS) {
+        null_BLAS = make_null_BLAS(mtl_device, queue);
+      }
+      if (blas && blas->accel_struct) {
+        blas_array.push_back(blas->accel_struct);
+        add_unique_blas(blas->accel_struct);
+      }
+      else {
+        blas_array.push_back(null_BLAS);
+      }
+      add_unique_blas(null_BLAS);
+      const uint32_t accel_struct_index = (uint32_t)get_blas_index(nullptr);
+      const int currIndex = instance_index++;
+      if (use_instance_motion) {
+        MTLAccelerationStructureMotionInstanceDescriptor *instances =
+            (MTLAccelerationStructureMotionInstanceDescriptor *)[instanceBuf contents];
+        MTLAccelerationStructureMotionInstanceDescriptor &desc = instances[currIndex];
+        desc.accelerationStructureIndex = accel_struct_index;
+        desc.userID = 0;
+        desc.mask = 0;
+        desc.motionStartTime = 0.0f;
+        desc.motionEndTime = 1.0f;
+        desc.motionTransformsStartIndex = motion_transform_index;
+        desc.motionTransformsCount = 1;
+        desc.motionStartBorderMode = MTLMotionBorderModeClamp;
+        desc.motionEndBorderMode = MTLMotionBorderModeClamp;
+        desc.intersectionFunctionTableOffset = 0;
+        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+        write_identity_motion_transform(motion_transform_index++);
+      }
+      else {
+        MTLAccelerationStructureUserIDInstanceDescriptor *instances =
+            (MTLAccelerationStructureUserIDInstanceDescriptor *)[instanceBuf contents];
+        MTLAccelerationStructureUserIDInstanceDescriptor &desc = instances[currIndex];
+        desc.accelerationStructureIndex = accel_struct_index;
+        desc.userID = 0;
+        desc.mask = 0;
+        desc.intersectionFunctionTableOffset = 0;
+        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+        write_identity_matrix((float *)&desc.transformationMatrix);
+      }
+      continue;
+    }
+
     if (!blas || !blas->accel_struct || !ob->is_traceable()) {
       /* Place a degenerate instance, to ensure [[instance_id]] equals ob->get_device_index()
        * in our intersection functions */
@@ -1592,9 +2513,11 @@ bool BVHMetal::build_TLAS(Progress &progress,
         null_BLAS = make_null_BLAS(mtl_device, queue);
       }
       blas_array.push_back(null_BLAS);
+      add_unique_blas(null_BLAS);
     }
     else {
       blas_array.push_back(blas->accel_struct);
+      add_unique_blas(blas->accel_struct);
     }
 
     uint32_t accel_struct_index = get_blas_index(blas);
@@ -1651,10 +2574,12 @@ bool BVHMetal::build_TLAS(Progress &progress,
         desc.motionTransformsCount = key_count;
 
 #  if defined(MAC_OS_VERSION_15_0)
-        if (use_pcmi) {
-          for (int i = 0; i < key_count; i++) {
-            decomposed_motion_transforms[motion_transform_index++] =
-                decomposed_to_component_transform(decomp[i]);
+        if (effective_pcmi) {
+          if (@available(macos 15.0, *)) {
+            for (int i = 0; i < key_count; i++) {
+              decomposed_motion_transforms[motion_transform_index++] =
+                  decomposed_to_component_transform(decomp[i]);
+            }
           }
         }
         else
@@ -1664,10 +2589,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
           for (int i = 0; i < key_count; i++) {
             float *t = (float *)&matrix_motion_transforms[motion_transform_index++];
             /* Transpose transform */
-            const auto *src = (const float *)&keys[i];
-            for (int i = 0; i < 12; i++) {
-              t[i] = src[(i / 3) + 4 * (i % 3)];
-            }
+            write_transposed_transform(t, keys[i]);
           }
         }
       }
@@ -1675,16 +2597,18 @@ bool BVHMetal::build_TLAS(Progress &progress,
         desc.motionTransformsCount = 1;
 
 #  if defined(MAC_OS_VERSION_15_0)
-        if (use_pcmi) {
-          if (ob->get_geometry()->is_instanced()) {
-            DecomposedTransform decomp;
-            transform_motion_decompose(&decomp, &ob->get_tfm(), 1);
-            decomposed_motion_transforms[motion_transform_index++] =
-                decomposed_to_component_transform(decomp);
-          }
-          else {
-            decomposed_motion_transforms[motion_transform_index++] =
-                component_transform_make_unit();
+        if (effective_pcmi) {
+          if (@available(macos 15.0, *)) {
+            if (ob->get_geometry()->is_instanced()) {
+              DecomposedTransform decomp;
+              transform_motion_decompose(&decomp, &ob->get_tfm(), 1);
+              decomposed_motion_transforms[motion_transform_index++] =
+                  decomposed_to_component_transform(decomp);
+            }
+            else {
+              decomposed_motion_transforms[motion_transform_index++] =
+                  component_transform_make_unit();
+            }
           }
         }
         else
@@ -1693,15 +2617,11 @@ bool BVHMetal::build_TLAS(Progress &progress,
           float *t = (float *)&matrix_motion_transforms[motion_transform_index++];
           if (ob->get_geometry()->is_instanced()) {
             /* Transpose transform */
-            const auto *src = (const float *)&ob->get_tfm();
-            for (int i = 0; i < 12; i++) {
-              t[i] = src[(i / 3) + 4 * (i % 3)];
-            }
+            write_transposed_transform(t, ob->get_tfm());
           }
           else {
             /* Clear transform to identity matrix */
-            memset(t, 0, sizeof(float) * 12);
-            t[0] = t[4] = t[8] = 1.0f;
+            write_identity_matrix(t);
           }
         }
       }
@@ -1717,14 +2637,13 @@ bool BVHMetal::build_TLAS(Progress &progress,
         if (!null_BLAS) {
           null_BLAS = make_null_BLAS(mtl_device, queue);
         }
+        add_unique_blas(null_BLAS);
         desc.accelerationStructureIndex = get_blas_index(nullptr);
         desc.userID = 0;
         desc.mask = 0;
         desc.intersectionFunctionTableOffset = 0;
         desc.options = MTLAccelerationStructureInstanceOptionOpaque;
-        float *t = (float *)&desc.transformationMatrix;
-        memset(t, 0, sizeof(float) * 12);
-        t[0] = t[4] = t[8] = 1.0f;
+        write_identity_matrix((float *)&desc.transformationMatrix);
         continue;
       }
 
@@ -1737,15 +2656,11 @@ bool BVHMetal::build_TLAS(Progress &progress,
       float *t = (float *)&desc.transformationMatrix;
       if (ob->get_geometry()->is_instanced()) {
         /* Transpose transform */
-        const auto *src = (const float *)&ob->get_tfm();
-        for (int i = 0; i < 12; i++) {
-          t[i] = src[(i / 3) + 4 * (i % 3)];
-        }
+        write_transposed_transform(t, ob->get_tfm());
       }
       else {
         /* Clear transform to identity matrix */
-        memset(t, 0, sizeof(float) * 12);
-        t[0] = t[4] = t[8] = 1.0f;
+        write_identity_matrix(t);
       }
     }
   }
@@ -1760,24 +2675,22 @@ bool BVHMetal::build_TLAS(Progress &progress,
       }
 
       const Geometry *geom = ob->get_geometry();
-      const BVHMetal *blas = static_cast<const BVHMetal *>(geom->bvh.get());
-      const bool traceable = blas && blas->accel_struct && ob->is_traceable();
+      const BVHMetal *blas = (geom && geom->bvh) ?
+                                 static_cast<const BVHMetal *>(geom->bvh.get()) :
+                                 nullptr;
+      const bool traceable = ob->attach_to_root && blas && blas->accel_struct && ob->is_traceable();
       if (!traceable && !null_BLAS) {
         null_BLAS = make_null_BLAS(mtl_device, queue);
       }
+      add_unique_blas(traceable ? blas->accel_struct : null_BLAS);
       const uint32_t accel_struct_index = get_blas_index(traceable ? blas : nullptr);
 
       const uint32_t vis = ob->visibility_for_tracing();
-      uint32_t mask = 0;
-      if (traceable && vis != 0) {
-        mask = vis & 0xFF;
-        if (0 == mask) {
-          mask = 0xFF;
-        }
-      }
+      const uint32_t mask = compute_metal_instance_mask(vis, traceable);
 
       const size_t count = ob->instance_tfm.size();
       const uint32_t base_index = packed_tlas_offset + (uint32_t)ob->instance_offset;
+      assert(base_index + count <= root_ml_base);
       const Transform *tfms = ob->instance_tfm.data();
 
       auto fill_range = [&](size_t begin, size_t end) {
@@ -1788,12 +2701,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
           desc.mask = mask;
           desc.intersectionFunctionTableOffset = 0;
           desc.options = MTLAccelerationStructureInstanceOptionOpaque;
-
-          float *t = (float *)&desc.transformationMatrix;
-          const auto *src = (const float *)&tfms[k];
-          for (int c = 0; c < 12; c++) {
-            t[c] = src[(c / 3) + 4 * (c % 3)];
-          }
+          write_transposed_transform((float *)&desc.transformationMatrix, tfms[k]);
         }
       };
 
@@ -1805,13 +2713,154 @@ bool BVHMetal::build_TLAS(Progress &progress,
         fill_range(0, count);
       }
     }
+    instance_index = root_ml_base;
   }
+
+  if (active_plan != nullptr) {
+    for (size_t gi = 0; gi < active_plan->groups.size(); ++gi) {
+      const CompiledInstanceGroup &cg = active_plan->groups[gi];
+      if (!cg.is_root_attached) {
+        continue;
+      }
+
+      if (is_referenced_as_child[gi]) {
+        const InstanceGroup *src_group = cg.source;
+        const BVHMetal *group_bvh = (src_group && src_group->bvh) ?
+                                        static_cast<const BVHMetal *>(src_group->bvh.get()) :
+                                        nullptr;
+        const bool group_traceable = (group_bvh != nullptr && group_bvh->accel_struct != nil);
+        id<MTLAccelerationStructure> target_as = nil;
+        if (group_traceable) {
+          target_as = group_bvh->accel_struct;
+          add_unique_ias(group_bvh->accel_struct);
+          for (id<MTLAccelerationStructure> sub_ias : group_bvh->unique_ias_array) {
+            add_unique_ias(sub_ias);
+          }
+          for (id<MTLAccelerationStructure> sub_blas : group_bvh->unique_blas_array) {
+            add_unique_blas(sub_blas);
+          }
+        }
+        else {
+          if (!null_BLAS) {
+            null_BLAS = make_null_BLAS(mtl_device, queue);
+          }
+          target_as = null_BLAS;
+          add_unique_blas(null_BLAS);
+        }
+
+        const uint32_t accel_struct_index = (uint32_t)get_child_index(target_as);
+        const uint32_t wrapper_user_id = encode_metal_multilevel_wrapper_user_id();
+        const uint32_t mask = group_traceable ? 0xFFu : 0u;
+        const uint32_t currIndex = instance_index++;
+
+        entry_ids_.push_back(uint32_t(gi));
+        entry_counts_.push_back(1u);
+        entry_motion_steps_.push_back(1u);
+        entry_child_as_.push_back(group_traceable ? (const void *)group_bvh->accel_struct :
+                                                    nullptr);
+        entry_is_group_.push_back(1u);
+        entry_is_attached_.push_back(group_traceable ? 1u : 0u);
+        entry_is_wrapper_.push_back(1u);
+        entry_visibility_.push_back(PATH_RAY_VISIBILITY_OBJECT_ALL);
+
+        if (use_instance_motion) {
+          MTLAccelerationStructureMotionInstanceDescriptor *instances =
+              (MTLAccelerationStructureMotionInstanceDescriptor *)[instanceBuf contents];
+          MTLAccelerationStructureMotionInstanceDescriptor &desc = instances[currIndex];
+          desc.accelerationStructureIndex = accel_struct_index;
+          desc.userID = wrapper_user_id;
+          desc.mask = mask;
+          desc.motionStartTime = 0.0f;
+          desc.motionEndTime = 1.0f;
+          desc.motionTransformsStartIndex = motion_transform_index;
+          desc.motionTransformsCount = 1;
+          desc.motionStartBorderMode = MTLMotionBorderModeClamp;
+          desc.motionEndBorderMode = MTLMotionBorderModeClamp;
+          desc.intersectionFunctionTableOffset = 0;
+          desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+          write_identity_motion_transform(motion_transform_index++);
+        }
+        else {
+          MTLAccelerationStructureUserIDInstanceDescriptor *instances =
+              (MTLAccelerationStructureUserIDInstanceDescriptor *)[instanceBuf contents];
+          MTLAccelerationStructureUserIDInstanceDescriptor &desc = instances[currIndex];
+          desc.accelerationStructureIndex = accel_struct_index;
+          desc.userID = wrapper_user_id;
+          desc.mask = mask;
+          desc.intersectionFunctionTableOffset = 0;
+          desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+          write_identity_matrix((float *)&desc.transformationMatrix);
+        }
+        continue;
+      }
+
+      const uint32_t root_group_base = instance_index;
+      for (const CompiledInstanceEntry &ce : cg.entries) {
+        const BVHMetal *child_bvh = resolve_entry_bvh(ce);
+        record_entry_tracking(ce, child_bvh, false);
+        root_entry_ias_bases.push_back({ce.entry_id, root_group_base + ce.ias_instance_base});
+
+        if (ce.instance_count == 0) {
+          continue;
+        }
+
+        const bool child_traceable = (child_bvh != nullptr && child_bvh->accel_struct != nil);
+        id<MTLAccelerationStructure> target_as = nil;
+        if (child_traceable) {
+          target_as = child_bvh->accel_struct;
+          if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) {
+            add_unique_ias(child_bvh->accel_struct);
+            for (id<MTLAccelerationStructure> sub_ias : child_bvh->unique_ias_array) {
+              add_unique_ias(sub_ias);
+            }
+            for (id<MTLAccelerationStructure> sub_blas : child_bvh->unique_blas_array) {
+              add_unique_blas(sub_blas);
+            }
+          }
+          else {
+            add_unique_blas(child_bvh->accel_struct);
+          }
+        }
+        else {
+          if (!null_BLAS) {
+            null_BLAS = make_null_BLAS(mtl_device, queue);
+          }
+          target_as = null_BLAS;
+          add_unique_blas(null_BLAS);
+        }
+
+        const uint32_t accel_struct_index = (uint32_t)get_child_index(target_as);
+        const uint32_t user_id = encode_metal_multilevel_user_id(ce.entry_id);
+        const uint32_t src_steps = (ce.num_motion_steps > 1) ? uint32_t(ce.num_motion_steps) : 1u;
+
+        assert(instance_index == root_group_base + ce.ias_instance_base);
+        write_entry_instance_descriptors(ce,
+                                         user_id,
+                                         accel_struct_index,
+                                         child_traceable,
+                                         use_instance_motion,
+                                         effective_pcmi,
+                                         instance_index,
+                                         motion_transform_index,
+                                         instanceBuf,
+                                         matrix_motion_transforms,
+                                         decomposed_motion_transforms_ptr);
+        instance_index += ce.instance_count;
+        if (use_instance_motion) {
+          motion_transform_index += ce.instance_count * src_steps;
+        }
+      }
+    }
+  }
+
+  assert(instance_index == num_tlas_instances);
+  assert(!use_instance_motion || motion_transform_index == num_motion_transforms);
 
   if (use_instance_motion) {
     BVH_status(
         "Building motion TLAS      | %7d instances | %7d motion instances | %7d motion "
         "transforms",
-        (int)num_instances,
+        (int)num_tlas_instances,
         (int)num_motion_instances,
         (int)num_motion_transforms);
   }
@@ -1821,7 +2870,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
                (int)num_packed_instances);
   }
   else {
-    BVH_status("Building TLAS      | %7d instances", (int)num_instances);
+    BVH_status("Building TLAS      | %7d instances", (int)num_tlas_instances);
   }
 
   MTLInstanceAccelerationStructureDescriptor *accelDesc =
@@ -1840,8 +2889,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
 #  if defined(MAC_OS_VERSION_15_0)
     if (@available(macos 15.0, *)) {
       accelDesc.motionTransformStride = 0;
-      accelDesc.motionTransformType = use_pcmi ? MTLTransformTypeComponent :
-                                                 MTLTransformTypePackedFloat4x3;
+      accelDesc.motionTransformType = effective_pcmi ? MTLTransformTypeComponent :
+                                                       MTLTransformTypePackedFloat4x3;
     }
 #  endif
   }
@@ -1861,14 +2910,15 @@ bool BVHMetal::build_TLAS(Progress &progress,
 
   MTLAccelerationStructureSizes accelSizes = [mtl_device
       accelerationStructureSizesWithDescriptor:accelDesc];
+  const size_t scratch_size = refit ? accelSizes.refitScratchBufferSize :
+                                      accelSizes.buildScratchBufferSize;
   id<MTLAccelerationStructure> accel = [mtl_device
       newAccelerationStructureWithSize:accelSizes.accelerationStructureSize];
-  id<MTLBuffer> scratchBuf = (accelSizes.buildScratchBufferSize > 0) ?
-                                 [mtl_device
-                                     newBufferWithLength:accelSizes.buildScratchBufferSize
-                                                 options:MTLResourceStorageModePrivate] :
+  id<MTLBuffer> scratchBuf = (scratch_size > 0) ?
+                                 [mtl_device newBufferWithLength:scratch_size
+                                                         options:MTLResourceStorageModePrivate] :
                                  nil;
-  if (accel == nil || (accelSizes.buildScratchBufferSize > 0 && scratchBuf == nil)) {
+  if (accel == nil || (scratch_size > 0 && scratchBuf == nil)) {
     const string err_msg = string_printf(
         "System is out of GPU memory (Metal TLAS allocation failed for %u instances)",
         num_tlas_instances);
@@ -1955,14 +3005,16 @@ bool BVHMetal::build_TLAS(Progress &progress,
   }
 
   /* Cache top and bottom-level acceleration structs */
-  set_accel_struct(accel);
+  set_accel_struct_deferred(accel);
   last_tlas_instance_count = num_tlas_instances;
+  last_ias_instance_count = num_tlas_instances;
+  last_ias_motion_count = num_motion_transforms;
+  last_ias_use_motion = use_instance_motion;
+  last_ias_use_pcmi = effective_pcmi;
+  last_ias_extended_limits = extended_limits;
 
-  unique_blas_array.clear();
-  unique_blas_array.reserve(all_blas.count);
-  [all_blas enumerateObjectsUsingBlock:^(id<MTLAccelerationStructure> blas, NSUInteger, BOOL *) {
-    unique_blas_array.push_back(blas);
-  }];
+  unique_blas_array = std::move(collected_blas);
+  unique_ias_array = std::move(collected_ias);
 
   build_sss_group_TLASes(mtl_device, queue, use_instance_motion, use_fast_trace_bvh);
 
