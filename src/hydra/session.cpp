@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "hydra/session.h"
+#include "hydra/instancer.h"
 #include "scene/geometry.h"
+#include "scene/instance_group.h"
 #include "scene/object.h"
 #include "scene/shader.h"
 // Have to include shader.h before background.h so that 'set_shader' uses the correct 'set'
@@ -16,9 +18,14 @@
 #include "scene/volume.h"
 #include "session/session.h"
 
+#include <pxr/imaging/hd/changeTracker.h>
+#include <pxr/imaging/hd/renderIndex.h>
+#include <pxr/imaging/hd/sceneDelegate.h>
+
 #include <algorithm>
 #include <bitset>
 #include <cstring>
+#include <functional>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -31,6 +38,7 @@ struct HdCyclesSession::GlobalAttrSnapshot {
   std::bitset<ATTR_STD_NUM> std_attrs;
   unordered_set<ustring> named_attrs;
   unordered_map<const Shader *, ShaderAttrEntry> per_shader;
+  unordered_map<const Geometry *, ShaderAttrEntry> per_geom_overrides;
 };
 
 namespace {
@@ -247,28 +255,109 @@ void HdCyclesSession::DeferRemove(std::set<Object *> &&objects,
   _removedGeometry.merge(std::move(geometry));
 }
 
+void HdCyclesSession::DeferRemove(std::set<InstanceGroup *> &&instanceGroups)
+{
+  std::lock_guard<std::mutex> lock(_removedMutex);
+  _removedInstanceGroups.merge(std::move(instanceGroups));
+}
+
+void HdCyclesSession::TrackInstanceGroupOwner(InstanceGroup *group, HdCyclesInstancer *owner)
+{
+  if (!group) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(_instanceGroupOwnersMutex);
+  if (owner) {
+    _instanceGroupOwners[group] = owner;
+  }
+  else {
+    _instanceGroupOwners.erase(group);
+  }
+}
+
+void HdCyclesSession::UntrackInstanceGroupOwner(InstanceGroup *group)
+{
+  if (!group) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(_instanceGroupOwnersMutex);
+  _instanceGroupOwners.erase(group);
+}
+
 void HdCyclesSession::FlushRemovedNodes()
 {
+  std::set<InstanceGroup *> instanceGroups;
   std::set<Object *> objects;
   std::set<Geometry *> geometry;
   {
     std::lock_guard<std::mutex> lock(_removedMutex);
-    if (_removedObjects.empty() && _removedGeometry.empty()) {
+    if (_removedInstanceGroups.empty() && _removedObjects.empty() && _removedGeometry.empty()) {
       return;
     }
+    instanceGroups = std::move(_removedInstanceGroups);
     objects = std::move(_removedObjects);
     geometry = std::move(_removedGeometry);
+    _removedInstanceGroups.clear();
     _removedObjects.clear();
     _removedGeometry.clear();
   }
   Scene *const scene = session->scene.get();
+
+  /* Detach deleted children from any surviving InstanceGroups before freeing nodes. */
+  if (!instanceGroups.empty() || !objects.empty()) {
+    std::unordered_map<InstanceGroup *, HdCyclesInstancer *> owners;
+    {
+      std::lock_guard<std::mutex> lock(_instanceGroupOwnersMutex);
+      owners = _instanceGroupOwners;
+    }
+    for (InstanceGroup *group : scene->instance_groups) {
+      if (!group || instanceGroups.count(group) != 0) {
+        continue;
+      }
+      bool modified = false;
+      for (size_t i = group->entries.size(); i-- > 0;) {
+        const InstanceEntry &entry = group->entries[i];
+        const bool dead_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP &&
+                                 instanceGroups.count(static_cast<InstanceGroup *>(entry.child)) !=
+                                     0);
+        const bool dead_object = (entry.child_type == InstanceEntry::CHILD_OBJECT &&
+                                  objects.count(static_cast<Object *>(entry.child)) != 0);
+        if (dead_group || dead_object) {
+          Node *dead_child = entry.child;
+          auto owner_it = owners.find(group);
+          if (owner_it != owners.end() && owner_it->second) {
+            owner_it->second->RemoveStaleEntryLocked(dead_child);
+          }
+          else {
+            vector<InstanceEntry> kept;
+            kept.reserve(group->entries.size() - 1);
+            for (size_t k = 0; k < group->entries.size(); ++k) {
+              if (k != i) {
+                kept.push_back(std::move(group->entries[k]));
+              }
+            }
+            group->entries.swap(kept);
+          }
+          modified = true;
+        }
+      }
+      if (modified) {
+        group->tag_update(scene, TOPOLOGY_MODIFIED);
+        _globalAttrsDirty.store(true, std::memory_order_release);
+      }
+    }
+  }
+
+  if (!instanceGroups.empty()) {
+    scene->delete_nodes(instanceGroups);
+  }
   if (!objects.empty()) {
     scene->delete_nodes(objects);
   }
   if (!geometry.empty()) {
     scene->delete_nodes(geometry);
   }
-  if (!objects.empty() || !geometry.empty()) {
+  if (!instanceGroups.empty() || !objects.empty() || !geometry.empty()) {
     _sceneOrderDirty.store(true, std::memory_order_release);
   }
 }
@@ -276,7 +365,139 @@ void HdCyclesSession::FlushRemovedNodes()
 bool HdCyclesSession::HasPendingRemovedNodes() const
 {
   std::lock_guard<std::mutex> lock(_removedMutex);
-  return !_removedObjects.empty() || !_removedGeometry.empty();
+  return !_removedInstanceGroups.empty() || !_removedObjects.empty() || !_removedGeometry.empty();
+}
+
+namespace {
+
+int clamp_motion_steps(int steps)
+{
+  steps = std::max(3, std::min(steps, int(Object::MAX_MOTION_STEPS)));
+  if ((steps & 1) == 0) {
+    steps = (steps < int(Object::MAX_MOTION_STEPS)) ? (steps + 1) : (steps - 1);
+  }
+  return steps;
+}
+
+}  // namespace
+
+HdCyclesSession::ShutterConfig HdCyclesSession::GetShutterConfig() const
+{
+  std::lock_guard<std::mutex> lock(_shutterMutex);
+  return _shutterConfig;
+}
+
+bool HdCyclesSession::SetMotionBlur(bool enabled)
+{
+  std::lock_guard<std::mutex> lock(_shutterMutex);
+  if (_shutterConfig.motionBlur == enabled) {
+    return false;
+  }
+  _shutterConfig.motionBlur = enabled;
+  _shutterConfig.revision++;
+  return true;
+}
+
+bool HdCyclesSession::SetShutterOpen(float shutterOpen)
+{
+  std::lock_guard<std::mutex> lock(_shutterMutex);
+  if (_shutterConfig.shutterOpen == shutterOpen) {
+    return false;
+  }
+  _shutterConfig.shutterOpen = shutterOpen;
+  _shutterConfig.revision++;
+  return true;
+}
+
+bool HdCyclesSession::SetShutterClose(float shutterClose)
+{
+  std::lock_guard<std::mutex> lock(_shutterMutex);
+  if (_shutterConfig.shutterClose == shutterClose) {
+    return false;
+  }
+  _shutterConfig.shutterClose = shutterClose;
+  _shutterConfig.revision++;
+  return true;
+}
+
+bool HdCyclesSession::SetMotionSteps(int motionSteps)
+{
+  const int clamped = clamp_motion_steps(motionSteps);
+  std::lock_guard<std::mutex> lock(_shutterMutex);
+  if (_shutterConfig.motionSteps == clamped) {
+    return false;
+  }
+  _shutterConfig.motionSteps = clamped;
+  _shutterConfig.revision++;
+  return true;
+}
+
+void HdCyclesSession::RegisterInstancer(HdCyclesInstancer *instancer)
+{
+  if (!instancer) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(_motionRegistryMutex);
+  _activeInstancers.insert(instancer);
+}
+
+void HdCyclesSession::UnregisterInstancer(HdCyclesInstancer *instancer)
+{
+  if (!instancer) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(_motionRegistryMutex);
+  _activeInstancers.erase(instancer);
+}
+
+void HdCyclesSession::RegisterMotionRprim(HdRprim *rprim,
+                                          HdRenderIndex *renderIndex,
+                                          const SdfPath &id)
+{
+  if (!rprim || !renderIndex || id.IsEmpty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(_motionRegistryMutex);
+  _activeMotionRprims[rprim] = MotionRprimEntry{renderIndex, id};
+}
+
+void HdCyclesSession::UnregisterMotionRprim(HdRprim *rprim)
+{
+  if (!rprim) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(_motionRegistryMutex);
+  _activeMotionRprims.erase(rprim);
+}
+
+void HdCyclesSession::DirtyMotionDependents()
+{
+  std::vector<std::pair<HdRenderIndex *, SdfPath>> instancers;
+  std::vector<MotionRprimEntry> rprims;
+  {
+    std::lock_guard<std::mutex> lock(_motionRegistryMutex);
+    instancers.reserve(_activeInstancers.size());
+    for (HdCyclesInstancer *inst : _activeInstancers) {
+      if (inst && inst->GetDelegate()) {
+        instancers.emplace_back(&inst->GetDelegate()->GetRenderIndex(), inst->GetId());
+      }
+    }
+    rprims.reserve(_activeMotionRprims.size());
+    for (const auto &[rprim, entry] : _activeMotionRprims) {
+      (void)rprim;
+      if (entry.renderIndex) {
+        rprims.push_back(entry);
+      }
+    }
+  }
+  for (const auto &[ri, id] : instancers) {
+    ri->GetChangeTracker().MarkInstancerDirty(
+        id, HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyPrimvar);
+  }
+  for (const MotionRprimEntry &entry : rprims) {
+    entry.renderIndex->GetChangeTracker().MarkRprimDirty(
+        entry.id, HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyInstancer);
+  }
 }
 
 Shader *HdCyclesSession::AcquireSharedShader(const std::string &digest)
@@ -372,6 +593,99 @@ void HdCyclesSession::UntrackMaterialBinding(Geometry *geom)
   _geometryMaterial.erase(prev);
 }
 
+void HdCyclesSession::TrackMaterialBinding(InstanceGroup *group,
+                                           const std::vector<SdfPath> &materialIds)
+{
+  if (!group) {
+    return;
+  }
+  std::vector<SdfPath> uniqueIds;
+  uniqueIds.reserve(materialIds.size());
+  for (const SdfPath &path : materialIds) {
+    if (path.IsEmpty()) {
+      continue;
+    }
+    if (std::find(uniqueIds.begin(), uniqueIds.end(), path) == uniqueIds.end()) {
+      uniqueIds.push_back(path);
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(_materialBindingsMutex);
+  auto prev = _instanceGroupMaterials.find(group);
+  if (prev != _instanceGroupMaterials.end()) {
+    if (prev->second == uniqueIds) {
+      return;
+    }
+    for (const SdfPath &oldPath : prev->second) {
+      auto matIt = _materialInstanceGroups.find(oldPath);
+      if (matIt != _materialInstanceGroups.end()) {
+        matIt->second.erase(group);
+        if (matIt->second.empty()) {
+          _materialInstanceGroups.erase(matIt);
+        }
+      }
+    }
+    if (uniqueIds.empty()) {
+      _instanceGroupMaterials.erase(prev);
+      return;
+    }
+    prev->second = uniqueIds;
+  }
+  else {
+    if (uniqueIds.empty()) {
+      return;
+    }
+    _instanceGroupMaterials.emplace(group, uniqueIds);
+  }
+  for (const SdfPath &path : uniqueIds) {
+    _materialInstanceGroups[path].insert(group);
+  }
+}
+
+void HdCyclesSession::UntrackMaterialBinding(InstanceGroup *group)
+{
+  if (!group) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(_materialBindingsMutex);
+  auto prev = _instanceGroupMaterials.find(group);
+  if (prev == _instanceGroupMaterials.end()) {
+    return;
+  }
+  for (const SdfPath &oldPath : prev->second) {
+    auto matIt = _materialInstanceGroups.find(oldPath);
+    if (matIt != _materialInstanceGroups.end()) {
+      matIt->second.erase(group);
+      if (matIt->second.empty()) {
+        _materialInstanceGroups.erase(matIt);
+      }
+    }
+  }
+  _instanceGroupMaterials.erase(prev);
+}
+
+void HdCyclesSession::NotifyMaterialModified(const SdfPath &materialId)
+{
+  if (materialId.IsEmpty()) {
+    return;
+  }
+  std::vector<InstanceGroup *> groups;
+  {
+    std::lock_guard<std::mutex> lock(_materialBindingsMutex);
+    auto matIt = _materialInstanceGroups.find(materialId);
+    if (matIt == _materialInstanceGroups.end()) {
+      return;
+    }
+    groups.assign(matIt->second.begin(), matIt->second.end());
+  }
+  Scene *const scene = session->scene.get();
+  for (InstanceGroup *group : groups) {
+    if (group) {
+      group->tag_update(scene, OVERRIDES_MODIFIED);
+    }
+  }
+}
+
 void HdCyclesSession::RebindMaterialGeometries(const SdfPath &materialId,
                                                Shader *oldShader,
                                                Shader *newShader)
@@ -380,13 +694,20 @@ void HdCyclesSession::RebindMaterialGeometries(const SdfPath &materialId,
     return;
   }
   std::vector<Geometry *> geoms;
+  std::vector<InstanceGroup *> groups;
   {
     std::lock_guard<std::mutex> lock(_materialBindingsMutex);
     auto matIt = _materialGeometries.find(materialId);
-    if (matIt == _materialGeometries.end()) {
-      return;
+    if (matIt != _materialGeometries.end()) {
+      geoms.assign(matIt->second.begin(), matIt->second.end());
     }
-    geoms.assign(matIt->second.begin(), matIt->second.end());
+    auto grpIt = _materialInstanceGroups.find(materialId);
+    if (grpIt != _materialInstanceGroups.end()) {
+      groups.assign(grpIt->second.begin(), grpIt->second.end());
+    }
+  }
+  if (geoms.empty() && groups.empty()) {
+    return;
   }
   Scene *const scene = session->scene.get();
   for (Geometry *geom : geoms) {
@@ -402,6 +723,29 @@ void HdCyclesSession::RebindMaterialGeometries(const SdfPath &materialId,
       newShader->tag_used(scene);
       geom->set_used_shaders(shaders);
       geom->tag_update(scene, false);
+    }
+  }
+  for (InstanceGroup *group : groups) {
+    if (!group) {
+      continue;
+    }
+    bool changed = false;
+    for (InstanceEntry &entry : group->entries) {
+      if (entry.group_shader_override == oldShader) {
+        entry.group_shader_override = newShader;
+        changed = true;
+      }
+      for (size_t i = 0; i < entry.instance_shader_overrides.size(); ++i) {
+        if (entry.instance_shader_overrides[i] == oldShader) {
+          entry.instance_shader_overrides[i] = newShader;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      newShader->tag_used(scene);
+      group->tag_update(scene, OVERRIDES_MODIFIED);
+      _globalAttrsDirty.store(true, std::memory_order_release);
     }
   }
 }
@@ -441,6 +785,17 @@ void HdCyclesSession::CanonicalizeSceneOrder()
      * object->index values even when no separate OBJECT_ADDED/REMOVED tag accompanied the sort. */
     scene->geometry_manager->tag_update(scene, GeometryManager::UPDATE_ALL);
     scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
+  }
+
+  auto group_less = [](const InstanceGroup *a, const InstanceGroup *b) -> bool {
+    return compare_ustring_lex(a->name, b->name) < 0;
+  };
+  if (!std::is_sorted(
+          scene->instance_groups.begin(), scene->instance_groups.end(), group_less))
+  {
+    scene->instance_groups.stable_sort(group_less);
+    scene->object_manager->tag_update(scene, ObjectManager::UPDATE_ALL);
+    scene->geometry_manager->tag_update(scene, GeometryManager::UPDATE_ALL);
   }
 }
 
@@ -630,6 +985,101 @@ void HdCyclesSession::RefreshGlobalAttributesLocked(const Scene *scene)
         }
       }
     }
+
+    /* Merge AttributeRequestSets from all InstanceGroup override shaders onto
+     * every reachable leaf prototype Geometry so Phase-2 PopulatePrimvars()
+     * populates UVs/primvars needed by overriding materials. */
+    if (!scene->instance_groups.empty()) {
+      unordered_map<const InstanceGroup *, vector<const Geometry *>> group_geoms;
+      std::function<const vector<const Geometry *> &(const InstanceGroup *,
+                                                     unordered_set<const InstanceGroup *> &)>
+          collect_group_geoms = [&](const InstanceGroup *group,
+                                    unordered_set<const InstanceGroup *> &visiting)
+          -> const vector<const Geometry *> & {
+        auto cached = group_geoms.find(group);
+        if (cached != group_geoms.end()) {
+          return cached->second;
+        }
+        vector<const Geometry *> &out = group_geoms[group];
+        if (!group || !visiting.insert(group).second) {
+          return out;
+        }
+        unordered_set<const Geometry *> unique_geoms;
+        for (const InstanceEntry &entry : group->entries) {
+          if (!entry.child) {
+            continue;
+          }
+          if (entry.child_type == InstanceEntry::CHILD_OBJECT) {
+            const Geometry *geom = static_cast<const Object *>(entry.child)->get_geometry();
+            if (geom) {
+              unique_geoms.insert(geom);
+            }
+          }
+          else {
+            const InstanceGroup *child_group = static_cast<const InstanceGroup *>(entry.child);
+            const vector<const Geometry *> &child_geoms = collect_group_geoms(
+                child_group, visiting);
+            unique_geoms.insert(child_geoms.begin(), child_geoms.end());
+          }
+        }
+        visiting.erase(group);
+        out.assign(unique_geoms.begin(), unique_geoms.end());
+        return out;
+      };
+
+      for (const InstanceGroup *group : scene->instance_groups) {
+        if (!group) {
+          continue;
+        }
+        for (const InstanceEntry &entry : group->entries) {
+          if (!entry.child) {
+            continue;
+          }
+          vector<const Shader *> overrides;
+          if (entry.group_shader_override != nullptr) {
+            overrides.push_back(entry.group_shader_override);
+          }
+          for (const Shader *sh : entry.instance_shader_overrides) {
+            if (sh != nullptr) {
+              overrides.push_back(sh);
+            }
+          }
+          if (overrides.empty()) {
+            continue;
+          }
+
+          auto merge_onto_geom = [&](const Geometry *geom) {
+            if (!geom) {
+              return;
+            }
+            GlobalAttrSnapshot::ShaderAttrEntry &dst = snap->per_geom_overrides[geom];
+            for (const Shader *sh : overrides) {
+              const auto it = snap->per_shader.find(sh);
+              if (it == snap->per_shader.end()) {
+                continue;
+              }
+              dst.std_attrs |= it->second.std_attrs;
+              for (const ustring &attr_name : it->second.named_attrs) {
+                dst.named_attrs.insert(attr_name);
+              }
+            }
+          };
+
+          if (entry.child_type == InstanceEntry::CHILD_OBJECT) {
+            merge_onto_geom(static_cast<const Object *>(entry.child)->get_geometry());
+          }
+          else {
+            unordered_set<const InstanceGroup *> visiting;
+            visiting.insert(group);
+            const vector<const Geometry *> &geoms = collect_group_geoms(
+                static_cast<const InstanceGroup *>(entry.child), visiting);
+            for (const Geometry *geom : geoms) {
+              merge_onto_geom(geom);
+            }
+          }
+        }
+      }
+    }
   }
 
   {
@@ -669,6 +1119,12 @@ bool HdCyclesSession::NeedAttributeForGeometry(const Geometry *geom, AttributeSt
         return true;
       }
     }
+    const auto ovIt = snap->per_geom_overrides.find(geom);
+    if (ovIt != snap->per_geom_overrides.end() &&
+        ovIt->second.std_attrs.test(static_cast<size_t>(std)))
+    {
+      return true;
+    }
   }
 
   return false;
@@ -704,6 +1160,12 @@ bool HdCyclesSession::NeedAttributeForGeometry(const Geometry *geom, ustring nam
       {
         return true;
       }
+    }
+    const auto ovIt = snap->per_geom_overrides.find(geom);
+    if (ovIt != snap->per_geom_overrides.end() &&
+        ovIt->second.named_attrs.find(name) != ovIt->second.named_attrs.end())
+    {
+      return true;
     }
   }
 
@@ -761,6 +1223,17 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
   if (renderBuffer == _displayAovBinding.renderBuffer) {
     _displayAovBinding.renderBuffer = nullptr;
   }
+}
+
+bool HdCyclesSession::HasAovBinding(const TfToken &aovName) const
+{
+  std::lock_guard<std::mutex> lock(_aovMutex);
+  for (const HdRenderPassAovBinding &binding : _aovBindings) {
+    if (binding.aovName == aovName) {
+      return true;
+    }
+  }
+  return false;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

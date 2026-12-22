@@ -19,8 +19,16 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
+
+PXR_NAMESPACE_OPEN_SCOPE
+class HdRenderIndex;
+class HdRprim;
+PXR_NAMESPACE_CLOSE_SCOPE
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+class HdCyclesInstancer;
 
 struct SceneLock {
   SceneLock(const PXR_NS::HdRenderParam *renderParam);
@@ -58,8 +66,40 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
    * so no frame ever shows a prim the stage no longer has. */
   void DeferRemove(std::set<CCL_NS::Object *> &&objects,
                    std::set<CCL_NS::Geometry *> &&geometry);
+  void DeferRemove(std::set<CCL_NS::InstanceGroup *> &&instanceGroups);
   void FlushRemovedNodes();
   bool HasPendingRemovedNodes() const;
+
+  void TrackInstanceGroupOwner(CCL_NS::InstanceGroup *group, HdCyclesInstancer *owner);
+  void UntrackInstanceGroupOwner(CCL_NS::InstanceGroup *group);
+
+  struct ShutterConfig {
+    bool motionBlur = false;
+    float shutterOpen = -0.25f;
+    float shutterClose = 0.25f;
+    int motionSteps = 3;
+    uint64_t revision = 0;
+
+    bool operator==(const ShutterConfig &o) const
+    {
+      return motionBlur == o.motionBlur && shutterOpen == o.shutterOpen &&
+             shutterClose == o.shutterClose && motionSteps == o.motionSteps;
+    }
+  };
+
+  ShutterConfig GetShutterConfig() const;
+  bool SetMotionBlur(bool enabled);
+  bool SetShutterOpen(float shutterOpen);
+  bool SetShutterClose(float shutterClose);
+  bool SetMotionSteps(int motionSteps);
+
+  void RegisterInstancer(HdCyclesInstancer *instancer);
+  void UnregisterInstancer(HdCyclesInstancer *instancer);
+  void RegisterMotionRprim(PXR_NS::HdRprim *rprim,
+                           PXR_NS::HdRenderIndex *renderIndex,
+                           const PXR_NS::SdfPath &id);
+  void UnregisterMotionRprim(PXR_NS::HdRprim *rprim);
+  void DirtyMotionDependents();
 
   /* Atelier patch 0053: content-hashed shader deduplication across
    * HdCyclesMaterial prims, plus material-to-geometry binding tracking so
@@ -73,6 +113,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   void TrackMaterialBinding(CCL_NS::Geometry *geom, const PXR_NS::SdfPath &materialId);
   void UntrackMaterialBinding(CCL_NS::Geometry *geom);
+  void TrackMaterialBinding(CCL_NS::InstanceGroup *group,
+                            const std::vector<PXR_NS::SdfPath> &materialIds);
+  void UntrackMaterialBinding(CCL_NS::InstanceGroup *group);
+  void NotifyMaterialModified(const PXR_NS::SdfPath &materialId);
   void RebindMaterialGeometries(const PXR_NS::SdfPath &materialId,
                                 CCL_NS::Shader *oldShader,
                                 CCL_NS::Shader *newShader);
@@ -188,6 +232,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   void RemoveAovBinding(PXR_NS::HdRenderBuffer *renderBuffer);
 
+  bool HasAovBinding(const PXR_NS::TfToken &aovName) const;
+
   CCL_NS::Session *session;
   bool keep_nodes;
 
@@ -204,8 +250,23 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void FlushDeletedNodes();
 
   mutable std::mutex _removedMutex;
+  std::set<CCL_NS::InstanceGroup *> _removedInstanceGroups;
   std::set<CCL_NS::Object *> _removedObjects;
   std::set<CCL_NS::Geometry *> _removedGeometry;
+
+  mutable std::mutex _instanceGroupOwnersMutex;
+  std::unordered_map<CCL_NS::InstanceGroup *, HdCyclesInstancer *> _instanceGroupOwners;
+
+  mutable std::mutex _shutterMutex;
+  ShutterConfig _shutterConfig;
+
+  struct MotionRprimEntry {
+    PXR_NS::HdRenderIndex *renderIndex = nullptr;
+    PXR_NS::SdfPath id;
+  };
+  mutable std::mutex _motionRegistryMutex;
+  std::unordered_set<HdCyclesInstancer *> _activeInstancers;
+  std::unordered_map<PXR_NS::HdRprim *, MotionRprimEntry> _activeMotionRprims;
 
   struct SharedShaderEntry {
     CCL_NS::Shader *shader = nullptr;
@@ -217,6 +278,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::unordered_map<PXR_NS::SdfPath, std::unordered_set<CCL_NS::Geometry *>, PXR_NS::SdfPath::Hash>
       _materialGeometries;
   std::unordered_map<CCL_NS::Geometry *, PXR_NS::SdfPath> _geometryMaterial;
+  std::unordered_map<PXR_NS::SdfPath,
+                     std::unordered_set<CCL_NS::InstanceGroup *>,
+                     PXR_NS::SdfPath::Hash>
+      _materialInstanceGroups;
+  std::unordered_map<CCL_NS::InstanceGroup *, std::vector<PXR_NS::SdfPath>> _instanceGroupMaterials;
   std::atomic<bool> _lightsDirty{true};
   std::atomic<bool> _sceneOrderDirty{false};
   std::atomic<bool> _hasDeletedNodes{false};

@@ -1550,11 +1550,13 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
             session->MarkSceneOrderDirty();
             _shaderDigest = digest;
             _shader->tag_update(lock.scene);
+            session->NotifyMaterialModified(id);
             session->MarkGlobalAttributesDirty();
           }
         }
         else {
           _shader->tag_update(lock.scene);
+          session->NotifyMaterialModified(id);
           session->MarkGlobalAttributesDirty();
         }
         needRebuild = false;
@@ -1625,6 +1627,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
           }
           _shader->set_graph(std::move(graph));
           _shader->tag_update(lock.scene);
+          session->NotifyMaterialModified(id);
           session->RegisterSharedShader(digest, _shader);
           session->MarkSceneOrderDirty();
           session->MarkGlobalAttributesDirty();
@@ -1659,6 +1662,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
         }
         _shader->set_graph(std::move(graph));
         _shader->tag_update(lock.scene);
+        session->NotifyMaterialModified(id);
         session->MarkGlobalAttributesDirty();
       }
     }

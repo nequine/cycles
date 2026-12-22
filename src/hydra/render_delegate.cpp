@@ -17,6 +17,7 @@
 #include "hydra/render_pass.h"
 #include "hydra/session.h"
 #include "hydra/volume.h"
+#include "scene/camera.h"
 #include "scene/image.h"
 #include "scene/integrator.h"
 #include "scene/scene.h"
@@ -373,7 +374,7 @@ HdRenderPassSharedPtr HdCyclesDelegate::CreateRenderPass(HdRenderIndex *index,
 HdInstancer *HdCyclesDelegate::CreateInstancer(HdSceneDelegate *delegate,
                                                const SdfPath &instancerId)
 {
-  return new HdCyclesInstancer(delegate, instancerId);
+  return new HdCyclesInstancer(delegate, instancerId, _renderParam.get());
 }
 
 void HdCyclesDelegate::DestroyInstancer(HdInstancer *instancer)
@@ -613,6 +614,27 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       HdCyclesRenderSettingsTokens->textureLimit,
       VtValue(scene->params.texture_limit),
   });
+  const HdCyclesSession::ShutterConfig shutterCfg = _renderParam->GetShutterConfig();
+  descriptors.push_back({
+      "Motion Blur",
+      HdCyclesRenderSettingsTokens->motionBlur,
+      VtValue(shutterCfg.motionBlur),
+  });
+  descriptors.push_back({
+      "Shutter Open",
+      HdCyclesRenderSettingsTokens->shutterOpen,
+      VtValue(shutterCfg.shutterOpen),
+  });
+  descriptors.push_back({
+      "Shutter Close",
+      HdCyclesRenderSettingsTokens->shutterClose,
+      VtValue(shutterCfg.shutterClose),
+  });
+  descriptors.push_back({
+      "Motion Steps",
+      HdCyclesRenderSettingsTokens->motionSteps,
+      VtValue(shutterCfg.motionSteps),
+  });
 
   for (const SocketType &socket : scene->integrator->type->inputs) {
     descriptors.push_back({socket.ui_name.string(),
@@ -716,6 +738,66 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
       ++_settingsVersion;
     }
   }
+  else if (key == HdCyclesRenderSettingsTokens->motionBlur) {
+    const HdCyclesSession::ShutterConfig prev = _renderParam->GetShutterConfig();
+    const bool next = VtValue::Cast<bool>(value).GetWithDefault(prev.motionBlur);
+    if (_renderParam->SetMotionBlur(next)) {
+      {
+        const SceneLock lock(_renderParam.get());
+        scene->integrator->set_motion_blur(next);
+        scene->integrator->tag_update(scene, Integrator::UPDATE_ALL);
+        _renderParam->MarkGlobalAttributesDirty();
+      }
+      _renderParam->DirtyMotionDependents();
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->shutterOpen) {
+    const HdCyclesSession::ShutterConfig prev = _renderParam->GetShutterConfig();
+    const float next = VtValue::Cast<float>(value).GetWithDefault(prev.shutterOpen);
+    if (_renderParam->SetShutterOpen(next)) {
+      const HdCyclesSession::ShutterConfig cur = _renderParam->GetShutterConfig();
+      {
+        const SceneLock lock(_renderParam.get());
+        if (cur.shutterClose > cur.shutterOpen) {
+          scene->camera->set_shuttertime(cur.shutterClose - cur.shutterOpen);
+          scene->camera->tag_modified();
+        }
+        _renderParam->MarkGlobalAttributesDirty();
+      }
+      _renderParam->DirtyMotionDependents();
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->shutterClose) {
+    const HdCyclesSession::ShutterConfig prev = _renderParam->GetShutterConfig();
+    const float next = VtValue::Cast<float>(value).GetWithDefault(prev.shutterClose);
+    if (_renderParam->SetShutterClose(next)) {
+      const HdCyclesSession::ShutterConfig cur = _renderParam->GetShutterConfig();
+      {
+        const SceneLock lock(_renderParam.get());
+        if (cur.shutterClose > cur.shutterOpen) {
+          scene->camera->set_shuttertime(cur.shutterClose - cur.shutterOpen);
+          scene->camera->tag_modified();
+        }
+        _renderParam->MarkGlobalAttributesDirty();
+      }
+      _renderParam->DirtyMotionDependents();
+      ++_settingsVersion;
+    }
+  }
+  else if (key == HdCyclesRenderSettingsTokens->motionSteps) {
+    const HdCyclesSession::ShutterConfig prev = _renderParam->GetShutterConfig();
+    const int next = VtValue::Cast<int>(value).GetWithDefault(prev.motionSteps);
+    if (_renderParam->SetMotionSteps(next)) {
+      {
+        const SceneLock lock(_renderParam.get());
+        _renderParam->MarkGlobalAttributesDirty();
+      }
+      _renderParam->DirtyMotionDependents();
+      ++_settingsVersion;
+    }
+  }
   else {
     const std::string &keyString = key.GetString();
     if (keyString.rfind("cycles:integrator:", 0) == 0) {
@@ -773,6 +855,18 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
   }
   if (key == HdCyclesRenderSettingsTokens->textureLimit) {
     return VtValue(scene->params.texture_limit);
+  }
+  if (key == HdCyclesRenderSettingsTokens->motionBlur) {
+    return VtValue(_renderParam->GetShutterConfig().motionBlur);
+  }
+  if (key == HdCyclesRenderSettingsTokens->shutterOpen) {
+    return VtValue(_renderParam->GetShutterConfig().shutterOpen);
+  }
+  if (key == HdCyclesRenderSettingsTokens->shutterClose) {
+    return VtValue(_renderParam->GetShutterConfig().shutterClose);
+  }
+  if (key == HdCyclesRenderSettingsTokens->motionSteps) {
+    return VtValue(_renderParam->GetShutterConfig().motionSteps);
   }
 
   const std::string &keyString = key.GetString();

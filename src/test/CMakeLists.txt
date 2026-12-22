@@ -31,6 +31,7 @@ set(SRC
   bvh_embree_refit_test.cpp
   bvh_metal_policy_test.cpp
   hydra_determinism_test.cpp
+  hydra_multilevel_test.cpp
   integrator_adaptive_sampling_test.cpp
   integrator_guiding_test.cpp
   integrator_render_scheduler_test.cpp
@@ -160,6 +161,23 @@ if(NOT WITH_GTESTS)
     BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
   )
   add_test(NAME cycles_hydra_determinism_test COMMAND cycles_hydra_determinism_test)
+
+  add_executable(cycles_hydra_multilevel_test hydra_multilevel_test.cpp)
+  target_compile_definitions(cycles_hydra_multilevel_test PRIVATE
+    CYCLES_HYDRA_MULTILEVEL_STANDALONE_MAIN
+    GLOG_NO_ABBREVIATED_SEVERITIES=1
+    TBB_USE_DEBUG=$<CONFIG:DEBUG>
+  )
+  target_link_libraries(cycles_hydra_multilevel_test PRIVATE ${LIB})
+  if(TARGET cycles_hydra)
+    target_compile_definitions(cycles_hydra_multilevel_test PRIVATE CYCLES_HAS_HYDRA_SESSION)
+    target_link_libraries(cycles_hydra_multilevel_test PRIVATE cycles_hydra)
+  endif()
+  set_target_properties(cycles_hydra_multilevel_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    BUILD_RPATH "${CMAKE_BINARY_DIR}/../embree4-ml/lib;${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+  )
+  add_test(NAME cycles_hydra_multilevel_test COMMAND cycles_hydra_multilevel_test)
 
   add_executable(cycles_scene_determinism_test scene_determinism_test.cpp)
   target_compile_definitions(cycles_scene_determinism_test PRIVATE

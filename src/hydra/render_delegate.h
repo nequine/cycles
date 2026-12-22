@@ -31,7 +31,11 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((useTextureCache, "cycles:use_texture_cache")) \
     ((autoTextureCache, "cycles:auto_texture_cache")) \
     ((textureCachePath, "cycles:texture_cache_path")) \
-    ((textureLimit, "cycles:texture_limit"))
+    ((textureLimit, "cycles:texture_limit")) \
+    ((motionBlur, "cycles:motion_blur")) \
+    ((shutterOpen, "cycles:shutter_open")) \
+    ((shutterClose, "cycles:shutter_close")) \
+    ((motionSteps, "cycles:motion_steps"))
 // clang-format on
 
 TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);

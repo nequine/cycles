@@ -16,6 +16,9 @@
 #include <pxr/imaging/hd/timeSampleArray.h>
 #include <pxr/imaging/hd/types.h>
 
+#include <cstdlib>
+#include <cstring>
+
 PXR_NAMESPACE_OPEN_SCOPE
 class HdSceneDelegate;
 class SdfPath;
@@ -87,6 +90,95 @@ void SampleTyped(const typename PXR_NS::HdTypedSampledDataSource<T>::Handle &ds,
   }
 }
 
+/* Uniformly resample a typed data source across [shutterOpen, shutterClose]
+ * at `motionSteps` evenly spaced times. Returns true if the track is
+ * time-varying (emitting `motionSteps` samples); returns false if missing,
+ * disabled, or constant across the shutter (emitting a single sample at 0). */
+template<typename T>
+bool SampleUniformShutter(const typename PXR_NS::HdTypedSampledDataSource<T>::Handle &ds,
+                          const float shutterOpen,
+                          const float shutterClose,
+                          const int motionSteps,
+                          std::vector<T> &out)
+{
+  out.clear();
+  if (!ds) {
+    return false;
+  }
+  if (motionSteps <= 1 || shutterClose <= shutterOpen) {
+    out.push_back(ds->GetTypedValue(0.0f));
+    return false;
+  }
+  std::vector<float> times;
+  const bool hasSamples = ds->GetContributingSampleTimesForInterval(
+      shutterOpen, shutterClose, &times);
+  if (!hasSamples || times.size() <= 1) {
+    out.push_back(ds->GetTypedValue(0.0f));
+    return false;
+  }
+  out.resize(static_cast<size_t>(motionSteps));
+  const float invDenom = 1.0f / static_cast<float>(motionSteps - 1);
+  bool anyDiff = false;
+  for (int s = 0; s < motionSteps; ++s) {
+    const float u = static_cast<float>(s) * invDenom;
+    const float t = shutterOpen + (shutterClose - shutterOpen) * u;
+    out[static_cast<size_t>(s)] = ds->GetTypedValue(t);
+    if (s > 0 && out[static_cast<size_t>(s)] != out[0]) {
+      anyDiff = true;
+    }
+  }
+  if (!anyDiff) {
+    T first = std::move(out[0]);
+    out.clear();
+    out.push_back(std::move(first));
+    return false;
+  }
+  return true;
+}
+
+/* Untyped variant of SampleUniformShutter() for primvars whose value type may
+ * vary (such as instanceRotations holding vec4f[], quatf[], or quath[]). */
+inline bool SampleUniformShutterValue(const PXR_NS::HdSampledDataSourceHandle &ds,
+                                      const float shutterOpen,
+                                      const float shutterClose,
+                                      const int motionSteps,
+                                      std::vector<PXR_NS::VtValue> &out)
+{
+  out.clear();
+  if (!ds) {
+    return false;
+  }
+  if (motionSteps <= 1 || shutterClose <= shutterOpen) {
+    out.push_back(ds->GetValue(0.0f));
+    return false;
+  }
+  std::vector<float> times;
+  const bool hasSamples = ds->GetContributingSampleTimesForInterval(
+      shutterOpen, shutterClose, &times);
+  if (!hasSamples || times.size() <= 1) {
+    out.push_back(ds->GetValue(0.0f));
+    return false;
+  }
+  out.resize(static_cast<size_t>(motionSteps));
+  const float invDenom = 1.0f / static_cast<float>(motionSteps - 1);
+  bool anyDiff = false;
+  for (int s = 0; s < motionSteps; ++s) {
+    const float u = static_cast<float>(s) * invDenom;
+    const float t = shutterOpen + (shutterClose - shutterOpen) * u;
+    out[static_cast<size_t>(s)] = ds->GetValue(t);
+    if (s > 0 && out[static_cast<size_t>(s)] != out[0]) {
+      anyDiff = true;
+    }
+  }
+  if (!anyDiff) {
+    PXR_NS::VtValue first = std::move(out[0]);
+    out.clear();
+    out.push_back(std::move(first));
+    return false;
+  }
+  return true;
+}
+
 /* Read a primvar's value at shutter offset 0. */
 PXR_NS::VtValue ReadPrimvar(const PXR_NS::HdPrimvarsSchema &primvars, const PXR_NS::TfToken &name);
 
@@ -108,5 +200,16 @@ void ApplyPrimvars(CCL_NS::AttributeSet &attributes,
                    PXR_NS::VtValue value,
                    CCL_NS::AttributeElement elem,
                    CCL_NS::AttributeStandard std);
+
+/* Kill-switch env var HD_CYCLES_MULTILEVEL_INSTANCES (default enabled).
+ * Read dynamically so tests can toggle between =1 and =0 in one process. */
+inline bool MultilevelInstancesEnabled()
+{
+  const char *env = std::getenv("HD_CYCLES_MULTILEVEL_INSTANCES");
+  if (!env || env[0] == '\0') {
+    return true;
+  }
+  return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0);
+}
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

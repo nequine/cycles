@@ -99,8 +99,25 @@ void ApplyPrimvars(AttributeSet &attributes,
                    AttributeElement elem,
                    AttributeStandard std)
 {
+  /* Constant primvars may arrive as scalars; normalize them to 1-element arrays. */
+  if (elem == ATTR_ELEMENT_OBJECT && !value.IsArrayValued()) {
+    if (value.IsHolding<float>()) {
+      value = VtFloatArray{value.UncheckedGet<float>()};
+    }
+    else if (value.IsHolding<GfVec2f>()) {
+      value = VtVec2fArray{value.UncheckedGet<GfVec2f>()};
+    }
+    else if (value.IsHolding<GfVec3f>()) {
+      value = VtVec3fArray{value.UncheckedGet<GfVec3f>()};
+    }
+    else if (value.IsHolding<GfVec4f>()) {
+      value = VtVec4fArray{value.UncheckedGet<GfVec4f>()};
+    }
+  }
+
   const void *data = HdGetValueData(value);
-  size_t size = value.GetArraySize();
+  const size_t arrayCount = value.GetArraySize();
+  size_t size = arrayCount;
 
   const HdType valueType = HdGetValueTupleType(value).type;
 
@@ -149,9 +166,14 @@ void ApplyPrimvars(AttributeSet &attributes,
 
   Attribute *const attr = attributes.add(name, attrType, elem);
   attr->std = std;
+  if (elem == ATTR_ELEMENT_INSTANCE_ARRAY) {
+    attr->resize(arrayCount);
+  }
 
   assert(size == attr->data_sizeof() * attr->size);
-  std::memcpy(attr->data_for_write(), data, size);
+  if (size > 0 && data != nullptr) {
+    std::memcpy(attr->data_for_write(), data, size);
+  }
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

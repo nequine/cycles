@@ -40,6 +40,7 @@
 #include "kernel/geom/attribute.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 CCL_NAMESPACE_BEGIN
@@ -1651,6 +1652,12 @@ bool ObjectManager::ensure_compiled_instance_plan(Scene *scene)
   }
 
   InstanceCompilePolicy policy;
+  if (const char *env_max_depth = std::getenv("HD_CYCLES_MULTILEVEL_MAX_DEPTH")) {
+    const int parsed = std::atoi(env_max_depth);
+    if (parsed >= 1) {
+      policy.max_depth = min(policy.max_depth, min(parsed, MAX_INSTANCE_LEVELS));
+    }
+  }
 #ifdef WITH_EMBREE
   if (scene->params.bvh_layout == BVH_LAYOUT_EMBREE ||
       scene->params.bvh_layout == BVH_LAYOUT_AUTO)

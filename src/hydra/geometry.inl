@@ -9,8 +9,12 @@
 #include "hydra/session.h"
 #include "hydra/util.h"
 #include "scene/geometry.h"
+#include "scene/hair.h"
+#include "scene/instance_group.h"
 #include "scene/light.h"
+#include "scene/mesh.h"
 #include "scene/object.h"
+#include "scene/pointcloud.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
 #include "scene/volume.h"
@@ -20,7 +24,10 @@
 
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/vt/value.h>
+#include <algorithm>
+#include <cstring>
 #include <type_traits>
+#include <unordered_map>
 
 #include <pxr/imaging/hd/dataSource.h>
 #include <pxr/imaging/hd/materialBindingSchema.h>
@@ -44,6 +51,151 @@ inline bool instance_packing_enabled()
     return !(env == "0" || env == "false");
   }();
   return enabled;
+}
+
+/* Device & geometry capability gate for InstanceGroup multi-level instancing
+ * (spec §5.1). MetalRT v1 gates InstanceGroup to Geometry::MESH only; Embree,
+ * OptiX, HIPRT, and oneAPI allow MESH, HAIR, and POINTCLOUD. Volumes and BVH2
+ * devices fall back to flattened per-object instances. */
+inline bool device_supports_multilevel(const Device *device, const Geometry *geom)
+{
+  if (!device || !geom) {
+    return false;
+  }
+  if (geom->geometry_type == Geometry::VOLUME) {
+    return false;
+  }
+  const DeviceType devType = device->info.type;
+  const BVHLayoutMask bvhMask = device->get_bvh_layout_mask(0);
+#if defined(WITH_EMBREE)
+  if (devType == DEVICE_CPU && (bvhMask & BVH_LAYOUT_EMBREE) != 0) {
+    return true;
+  }
+#endif
+#if defined(WITH_METAL)
+  if (devType == DEVICE_METAL && (bvhMask & BVH_LAYOUT_METAL) != 0) {
+    return (geom->geometry_type == Geometry::MESH);
+  }
+#endif
+#if defined(WITH_OPTIX)
+  if (devType == DEVICE_OPTIX && (bvhMask & BVH_LAYOUT_OPTIX) != 0) {
+    return true;
+  }
+#endif
+#if defined(WITH_HIPRT)
+  if (devType == DEVICE_HIP && (bvhMask & BVH_LAYOUT_HIPRT) != 0) {
+    return true;
+  }
+#endif
+#if defined(WITH_ONEAPI)
+  if (devType == DEVICE_ONEAPI && (bvhMask & BVH_LAYOUT_EMBREE) != 0) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+template<typename CyclesBase>
+inline CyclesBase *clone_geometry_with_override_shader(Scene *scene,
+                                                       const CyclesBase *src,
+                                                       Shader *overrideShader,
+                                                       const ustring &cloneName)
+{
+  if (!scene || !src || !overrideShader) {
+    return nullptr;
+  }
+  CyclesBase *dst = scene->create_node<CyclesBase>();
+  dst->name = cloneName;
+  dst->set_motion_steps(src->get_motion_steps());
+  dst->set_use_motion_blur(src->get_use_motion_blur());
+
+  auto copy_attributes = [](const AttributeSet &srcAttrs, AttributeSet &dstAttrs) {
+    for (const Attribute &a : srcAttrs.attributes) {
+      if (a.std == ATTR_STD_POSITION || a.std == ATTR_STD_RADIUS) {
+        if (Attribute *existing = dstAttrs.find(a.std)) {
+          existing->resize(a.size);
+          const size_t bytes = a.data_sizeof() * a.size;
+          if (bytes > 0 && a.data()) {
+            std::memcpy(existing->data_for_write(), a.data(), bytes);
+          }
+          continue;
+        }
+      }
+      Attribute *da = dstAttrs.add(a.name, a.type, a.element);
+      da->std = a.std;
+      da->flags = a.flags;
+      da->resize(a.size);
+      const size_t bytes = a.data_sizeof() * a.size;
+      if (bytes > 0 && a.data()) {
+        std::memcpy(da->data_for_write(), a.data(), bytes);
+      }
+    }
+  };
+
+  /* Node::set() takes ownership of array arguments (emptying the source), so
+   * always copy into a temporary before calling set_* on the clone. */
+  if constexpr (std::is_same_v<CyclesBase, Mesh>) {
+    dst->set_subdivision_type(src->get_subdivision_type());
+    dst->resize_mesh(int(src->num_verts()), int(src->num_triangles()));
+    array<int> tris = const_cast<Mesh *>(src)->get_triangles();
+    array<int> shaders = const_cast<Mesh *>(src)->get_shader();
+    array<bool> smooth = const_cast<Mesh *>(src)->get_smooth();
+    dst->set_triangles(tris);
+    dst->set_shader(shaders);
+    dst->set_smooth(smooth);
+    copy_attributes(src->attributes, dst->attributes);
+    if (src->num_verts() > 0) {
+      dst->tag_position_modified();
+    }
+    dst->tag_triangles_modified();
+    dst->tag_shader_modified();
+    dst->tag_smooth_modified();
+  }
+  else if constexpr (std::is_same_v<CyclesBase, Hair>) {
+    dst->resize_curves(int(src->num_curves()), int(src->num_keys()));
+    array<int> firstKey = const_cast<Hair *>(src)->get_curve_first_key();
+    array<int> curveShader = const_cast<Hair *>(src)->get_curve_shader();
+    dst->set_curve_first_key(firstKey);
+    dst->set_curve_shader(curveShader);
+    dst->curve_shape = src->curve_shape;
+    copy_attributes(src->attributes, dst->attributes);
+    dst->tag_position_modified();
+    dst->tag_radius_modified();
+    dst->tag_curve_first_key_modified();
+    dst->tag_curve_shader_modified();
+  }
+  else if constexpr (std::is_same_v<CyclesBase, PointCloud>) {
+    dst->resize(int(src->num_points()));
+    array<int> shaders = const_cast<PointCloud *>(src)->get_shader();
+    dst->set_shader(shaders);
+    copy_attributes(src->attributes, dst->attributes);
+    dst->tag_position_modified();
+    dst->tag_radius_modified();
+    dst->tag_shader_modified();
+  }
+  else {
+    scene->delete_node(dst);
+    return nullptr;
+  }
+
+  array<Node *> used(1);
+  used[0] = overrideShader;
+  overrideShader->tag_used(scene);
+  dst->set_used_shaders(used);
+  dst->tag_update(scene, true);
+  return dst;
+}
+
+inline void set_object_param_float3(Object *instance, const ustring &name, const GfVec3f &v)
+{
+  const packed_float3 val(make_float3(v[0], v[1], v[2]));
+  for (ParamValue &param : instance->attributes) {
+    if (param.name() == name) {
+      param = ParamValue(name, TypeVector, 1, &val);
+      return;
+    }
+  }
+  instance->attributes.emplace_back(name, TypeVector, 1, &val);
 }
 
 template<typename Base, typename CyclesBase>
@@ -86,26 +238,26 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     return;
   }
 
+  auto *const hdSession = static_cast<HdCyclesSession *>(renderParam);
+  const HdCyclesSession::ShutterConfig shutter = hdSession->GetShutterConfig();
+  const bool motionChanged = (_lastMotionRevision != shutter.revision);
+
+  if (!_motionRegistered && !std::is_same_v<CyclesBase, Volume>) {
+    hdSession->RegisterMotionRprim(this, &sceneDelegate->GetRenderIndex(), Base::GetId());
+    _motionRegistered = true;
+  }
+
   Base::_UpdateInstancer(sceneDelegate, dirtyBits);
   HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), Base::GetInstancerId());
   Base::_UpdateVisibility(sceneDelegate, dirtyBits);
 
-  /* Atelier patch 0037 — transform-only fast path. A parent xform change
-   * (the viewport's live drag preview on a container) marks every
-   * descendant's world transform dirty; the full Sync below then
-   * re-composes each descendant's whole container TWICE (the GetPrim here
-   * and Gather's own GetPrim), runs the locked structure phase and
-   * Populate, for a matrix-only change — measured ~1 s per move on a
-   * 2.7k-prim scene (docs/viewport-interactivity.md, the heavy floor's
-   * L6). When the prim is already initialized and the ONLY dirty bit is
-   * transform (no instancer — instance transforms need the instancer
-   * chain, 0019/0021's contracts, so those take the full path), read the
-   * xform, set the objects' transforms, tag under one short lock — done.
-   * The pass id (a static path hash), visibility, linking and material
-   * are untouched by a pure transform change, so skipping their passes is
-   * exact, not approximate. */
-  if (_geom && *dirtyBits == HdChangeTracker::DirtyTransform
-      && !HdChangeTracker::IsInstancerDirty(*dirtyBits, Base::GetId())) {
+  /* Atelier patch 0037 — transform-only fast path. Skip when attached to an
+   * InstanceGroup, when motion blur is active, or when motion settings changed
+   * so InstanceGroup leaf transforms and motion arrays stay synchronized. */
+  if (_geom && !_attachedGroup && !motionChanged && !shutter.motionBlur &&
+      *dirtyBits == HdChangeTracker::DirtyTransform &&
+      !HdChangeTracker::IsInstancerDirty(*dirtyBits, Base::GetId()))
+  {
     const SdfPath &id = Base::GetId();
     const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
     if (auto matrixDs = HdXformSchema::GetFromParent(prim.dataSource).GetMatrix()) {
@@ -114,15 +266,13 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     else {
       _geomTransform = GfMatrix4d(1.0);
     }
-    const float metersPerUnit =
-        static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
+    const float metersPerUnit = hdSession->GetStageMetersPerUnit();
     const Transform tfm = transform_scale(make_float3(metersPerUnit)) *
                           convert_transform(_geomTransform);
-    // No instancer on this path: exactly one object (created by
-    // InitializeLocked); guard anyway and fall through to the full path
-    // if the invariant ever breaks.
     if (_instances.size() == 1) {
       _instances[0]->set_tfm(tfm);
+      array<Transform> emptyMotion;
+      _instances[0]->set_motion(emptyMotion);
       {
         const SceneLock lock(renderParam);
         _instances[0]->tag_update(lock.scene);
@@ -132,20 +282,15 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
-  /* ---- Gather (W6, docs/performance-plan.md): every scene-index read,
-   * unlocked. USD runs per-prim Sync across its worker pool; these reads
-   * used to sit under the scene mutex, serializing the whole sync —
-   * measured 16 workers with ~76-94% of each blocked on the mutex. Only
-   * the Cycles-state writes in the commit section below take the lock,
-   * so the reads (the implicit-to-mesh resolution included) parallelize.
-   * ---- */
+  /* ---- Gather (W6, docs/performance-plan.md): every scene-index read, unlocked. ---- */
 
   const SdfPath &id = Base::GetId();
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
 
   const HdCyclesMaterial *material = nullptr;
-  if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
+  const bool dirtyMaterial = (*dirtyBits & HdChangeTracker::DirtyMaterialId) != 0;
+  if (dirtyMaterial) {
     SdfPath materialId;
     /* Purpose here matches #HdCyclesDelegate::GetMaterialBindingPurpose. */
     if (auto pathDs =
@@ -160,74 +305,115 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
                                                  Base::GetMaterialId()));
   }
 
-  if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
+  /* Contract 1: cycles:materialOverrides::hasExplicitBinding on leaf Rprims. */
+  if (primDs) {
+    const HdContainerDataSourceHandle matOvDs =
+        HdContainerDataSource::Cast(primDs->Get(TfToken("cycles:materialOverrides")));
+    if (const auto ds = HdSampledDataSource::Cast(
+            matOvDs ? matOvDs->Get(TfToken("hasExplicitBinding")) : nullptr))
+    {
+      const VtValue val = ds->GetValue(0.0f);
+      if (val.IsHolding<bool>()) {
+        _hasExplicitMaterialBinding = val.UncheckedGet<bool>();
+      }
+      else {
+        _hasExplicitMaterialBinding = !Base::GetMaterialId().IsEmpty();
+      }
+    }
+    else {
+      _hasExplicitMaterialBinding = !Base::GetMaterialId().IsEmpty();
+    }
+  }
+  else {
+    _hasExplicitMaterialBinding = !Base::GetMaterialId().IsEmpty();
+  }
+
+  /* Contract 2: sample leaf _geomTransform uniformly across shutter when motion_blur is on. */
+  const bool sampleLeafMotion = shutter.motionBlur && (shutter.shutterClose > shutter.shutterOpen) &&
+                                (shutter.motionSteps > 1);
+  if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) || motionChanged ||
+      _geomTransformSamples.empty())
+  {
     _geomTransform = GfMatrix4d(1.0);
+    _geomTransformSamples.clear();
     if (auto matrixDs = HdXformSchema::GetFromParent(primDs).GetMatrix()) {
       _geomTransform = matrixDs->GetTypedValue(0.0f);
+      if (sampleLeafMotion) {
+        SampleUniformShutter<GfMatrix4d>(matrixDs,
+                                         shutter.shutterOpen,
+                                         shutter.shutterClose,
+                                         shutter.motionSteps,
+                                         _geomTransformSamples);
+      }
+      else {
+        _geomTransformSamples.push_back(_geomTransform);
+      }
+    }
+    else {
+      _geomTransformSamples.push_back(GfMatrix4d(1.0));
     }
   }
 
-  /* Atelier patch (see below): true when this sync found the instancer's
-   * mask empty — every instance of the prototype hidden. */
+  const bool needInstanceSync = HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
+                                HdChangeTracker::IsInstancerDirty(*dirtyBits, id) ||
+                                motionChanged || dirtyMaterial;
   bool all_masked = false;
-
   HdCyclesInstancer *instancer = nullptr;
-  VtMatrix4dArray transforms;
-  if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
-      HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
-  {
+  HdCyclesInstancer::EntryBuildData multilevelEntryData;
+  HdCyclesInstancer::FlattenedInstanceData flatData;
+  bool useMultilevelCandidate = false;
+
+  if (needInstanceSync) {
     instancer = static_cast<HdCyclesInstancer *>(
         sceneDelegate->GetRenderIndex().GetInstancer(Base::GetInstancerId()));
     if (instancer) {
-      transforms = instancer->ComputeInstanceTransforms(id);
+      const bool mlEnabled = MultilevelInstancesEnabled();
+      if (mlEnabled && !std::is_same_v<CyclesBase, Volume>) {
+        useMultilevelCandidate = true;
+        instancer->BuildEntryDataUnlocked(
+            id, _geomTransformSamples, hdSession, multilevelEntryData);
+        all_masked = multilevelEntryData.allMasked;
+      }
+      if (!mlEnabled || std::is_same_v<CyclesBase, Volume>) {
+        instancer->ComputeFlattenedInstanceData(id, _geomTransformSamples, shutter, flatData);
+        all_masked = flatData.allMasked;
+      }
     }
     else {
-      // Default to a single instance with an identity transform
-      transforms.push_back(GfMatrix4d(1.0));
-    }
-
-    /* Atelier patch: an instancer's topology mask can legitimately hide
-     * every instance of a prototype at once (per-instance session
-     * visibility; a group toggle covers a whole aggregated instancer),
-     * which leaves ComputeInstanceTransforms empty. hdCycles has no
-     * zero-instance state: the resize below used to delete every object,
-     * _instances[0] included, and the next Sync dereferenced
-     * _instances[0] on an empty vector and crashed. Keep one stand-in
-     * object at an identity transform and zero its visibility after the
-     * visibility pass below instead. */
-    all_masked = instancer && transforms.empty();
-    if (transforms.empty()) {
-      transforms.push_back(GfMatrix4d(1.0));
+      flatData.instanceCount = 1;
+      flatData.numMotionSteps = (_geomTransformSamples.size() > 1) ?
+                                    static_cast<uint16_t>(_geomTransformSamples.size()) :
+                                    uint16_t(1);
+      flatData.transforms.resize(flatData.numMotionSteps);
+      for (uint16_t s = 0; s < flatData.numMotionSteps; ++s) {
+        flatData.transforms[s] = convert_transform(
+            (_geomTransformSamples.size() > 1) ? _geomTransformSamples[s] : _geomTransform);
+      }
     }
   }
 
-  /* Per-type reads (mesh topology/points/normals/primvars, the
-   * implicit-to-mesh resolution included). */
+  /* Per-type reads (mesh topology/points/normals/primvars, unlocked). */
   Gather(sceneDelegate, *dirtyBits);
 
-  /* Atelier patch: receiver/blocker set ids from cycles:lightLinking
-   * (UsdLux light/shadow linking, resolved by the Atelier viewport into
-   * Cycles set ids — receivers with identical linking share one). The
-   * values are read here, applied under the lock below. */
+  /* Atelier patch: receiver/blocker set ids from cycles:lightLinking. */
   bool have_light_linking = false;
   int receiver_light_set = 0;
   int blocker_shadow_set = 0;
   if (prim.dataSource) {
     const HdContainerDataSourceHandle linkingDs =
-        HdContainerDataSource::Cast(
-            prim.dataSource->Get(TfToken("cycles:lightLinking")));
+        HdContainerDataSource::Cast(prim.dataSource->Get(TfToken("cycles:lightLinking")));
     if (linkingDs) {
       have_light_linking = true;
-      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
-              linkingDs->Get(TfToken("receiverLightSet"))))
+      if (const HdSampledDataSourceHandle ds =
+              HdSampledDataSource::Cast(linkingDs->Get(TfToken("receiverLightSet"))))
       {
         const VtValue value = ds->GetValue(0.0f);
         if (value.IsHolding<int>()) {
           receiver_light_set = value.UncheckedGet<int>();
         }
       }
-      if (const HdSampledDataSourceHandle ds = HdSampledDataSource::Cast(
-              linkingDs->Get(TfToken("blockerShadowSet"))))
+      if (const HdSampledDataSourceHandle ds =
+              HdSampledDataSource::Cast(linkingDs->Get(TfToken("blockerShadowSet"))))
       {
         const VtValue value = ds->GetValue(0.0f);
         if (value.IsHolding<int>()) {
@@ -237,8 +423,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
-  /* Nested SSS group membership and priority (P2.4): read constant primvars
-   * primvars:cycles:sss_group_id / primvars:cycles:sss_priority (or cycles:sss container). */
+  /* Nested SSS group membership and priority (P2.4). */
   int sss_group_id = 0;
   int sss_priority = 0;
   bool have_sss_group_attrs = false;
@@ -289,255 +474,377 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
-  // Stable pass id for every instance object of this prim (see below).
   const int passId = HdCyclesPassIdFromPath(id);
-
-  /* Node-creation inputs, precomputed unlocked: the SdfPath string build
-   * and ustring interning, plus the random-id hash, used to sit inside
-   * the scene lock (Initialize), which made node creation the sync's
-   * main serializer (W6, measured). */
   const ustring geomName(Base::GetId().GetString());
   const uint geomRandomId = hash_string(geomName.c_str());
 
-  /* ---- Commit, three phases (W6 follow-up, docs/performance-plan.md).
-   * USD syncs prims in parallel, but the whole commit used to sit under
-   * the scene mutex, so the writes themselves serialized: on the island
-   * ~80% of a sync worker's samples were blocked on the mutex while the
-   * lock holder walked Populate* — per-mesh data writes. The writes
-   * split by what they touch: scene-graph structure and manager
-   * notifications are shared scene state (phases 1 and 3, locked); the
-   * per-geometry data writes (topology, points, normals, primvars) and
-   * the per-object writes (transforms, visibility, pass ids, linking
-   * sets) touch only this prim's nodes, which no other worker can
-   * reach (phase 2, unlocked, parallel across workers). The device
-   * update reads the result only at CommitResources, which runs after
-   * the whole sync phase under its own scene lock. ---- */
-
+  bool useMultilevel = false;
   bool pack = false;
   bool instances_dirty = false;
   bool linking_changed = false;
+  bool fallbackNeedsShaderClone = false;
+  std::vector<Shader *> fallbackResolvedShaders;
+
+  /* Determine whether a multilevel candidate must actually fall back (emissive /
+   * device / BVH2 / MetalRT non-mesh). If so, compute flattened data outside SceneLock. */
+  if (useMultilevelCandidate) {
+    bool supported = false;
+    {
+      const SceneLock lock(renderParam);
+      InitializeLocked(renderParam, geomName, geomRandomId);
+      if (dirtyMaterial) {
+        array<Node *> usedShaders(1);
+        if (material && material->GetCyclesShader()) {
+          usedShaders[0] = material->GetCyclesShader();
+        }
+        else if (_geom->geometry_type == Geometry::VOLUME) {
+          usedShaders[0] = lock.scene->default_volume;
+        }
+        else {
+          usedShaders[0] = lock.scene->default_surface;
+        }
+        for (Node *shader : usedShaders) {
+          static_cast<Shader *>(shader)->tag_used(lock.scene);
+        }
+        _geom->set_used_shaders(usedShaders);
+        hdSession->TrackMaterialBinding(_geom, Base::GetMaterialId());
+      }
+      PopulateShadersLocked(sceneDelegate, *dirtyBits, lock.scene);
+
+      const Device *device = hdSession->session->device.get();
+      supported = device_supports_multilevel(device, _geom) &&
+                  (lock.scene->params.bvh_layout != BVH_LAYOUT_BVH2);
+      if (supported) {
+        for (const Node *shaderNode : _geom->get_used_shaders()) {
+          if (static_cast<const Shader *>(shaderNode)->emission_sampling !=
+              EMISSION_SAMPLING_NONE)
+          {
+            supported = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!supported) {
+      instancer->ComputeFlattenedInstanceData(id, _geomTransformSamples, shutter, flatData);
+      all_masked = flatData.allMasked;
+    }
+    else {
+      useMultilevel = true;
+    }
+  }
 
   // Phase 1: scene-graph structure under the scene mutex.
   {
     const SceneLock lock(renderParam);
 
-    // Create the geometry + default instance on first sync (inside the one
-    // lock acquisition this prim takes).
     InitializeLocked(renderParam, geomName, geomRandomId);
 
-  if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
-    array<Node *> usedShaders(1);
-    if (material && material->GetCyclesShader()) {
-      usedShaders[0] = material->GetCyclesShader();
-    }
-    else if (_geom->geometry_type == Geometry::VOLUME) {
-      usedShaders[0] = lock.scene->default_volume;
-    }
-    else {
-      usedShaders[0] = lock.scene->default_surface;
-    }
+    if (!useMultilevelCandidate) {
+      if (dirtyMaterial) {
+        array<Node *> usedShaders(1);
+        if (material && material->GetCyclesShader()) {
+          usedShaders[0] = material->GetCyclesShader();
+        }
+        else if (_geom->geometry_type == Geometry::VOLUME) {
+          usedShaders[0] = lock.scene->default_volume;
+        }
+        else {
+          usedShaders[0] = lock.scene->default_surface;
+        }
 
-    for (Node *shader : usedShaders) {
-      static_cast<Shader *>(shader)->tag_used(lock.scene);
-    }
+        for (Node *shader : usedShaders) {
+          static_cast<Shader *>(shader)->tag_used(lock.scene);
+        }
 
-    _geom->set_used_shaders(usedShaders);
-    static_cast<HdCyclesSession *>(renderParam)
-        ->TrackMaterialBinding(_geom, Base::GetMaterialId());
-  }
-
-  PopulateShadersLocked(sceneDelegate, *dirtyBits, lock.scene);
-
-  /* Ensure the thread-safe global attribute snapshot reflects any shader, pass,
-   * or integrator changes before Phase-2 workers run Populate() unlocked. */
-  static_cast<HdCyclesSession *>(renderParam)->EnsureGlobalAttributesLocked(lock.scene);
-
-  if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
-      HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
-  {
-    // Make sure the first object attribute is the instanceId
-    assert(_instances[0]->attributes.size() >= 1 &&
-           _instances[0]->attributes.front().name() == HdAovTokens->instanceId.GetString());
-
-    _instances[0]->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
-                                                   instancer ? +0.0f : -1.0f);
-
-    // Atelier packed instances (docs/cycles-instancing.md): when enabled and
-    // the session runs CPU/Embree, the prim's instances live as a transform
-    // array on the prototype object and are ingested by Cycles as one Embree
-    // instance array — instead of one ccl::Object (scene-graph node, device
-    // record, attr map entry) per instance, which does not scale to the
-    // millions-of-instances scenes a PointInstancer carries. Gates fall
-    // back to per-object instances: non-mesh geometry, motion blur, emissive
-    // shaders (lights would collapse to one prototype light), and the env
-    // kill-switch HD_CYCLES_PACK_INSTANCES=0.
-    pack = (transforms.size() > 1) && instance_packing_enabled();
-    // Embree CPU and MetalRT GPU backends understand packed instances; other
-    // devices and BVH2 keep the per-object path (docs/cycles-instancing.md).
-    if (pack) {
-      const HdCyclesSession *session =
-          static_cast<HdCyclesSession *>(renderParam);
-      const Device *device = session->session->device.get();
-      const DeviceType devType = device->info.type;
-      bool deviceSupportsPacked = false;
-#if defined(WITH_EMBREE)
-      if (devType == DEVICE_CPU) {
-        deviceSupportsPacked = true;
+        _geom->set_used_shaders(usedShaders);
+        hdSession->TrackMaterialBinding(_geom, Base::GetMaterialId());
       }
+      PopulateShadersLocked(sceneDelegate, *dirtyBits, lock.scene);
+    }
+
+    if (needInstanceSync) {
+      /* Clear any old fallback override clones before re-evaluating instances. */
+      for (Geometry *cloneGeom : _fallbackOverrideGeoms) {
+        hdSession->DeleteNode(cloneGeom);
+      }
+      _fallbackOverrideGeoms.clear();
+
+      if (useMultilevel) {
+        /* If re-parented to a different instancer, unregister from the old one first. */
+        if (_attachedGroup && !_attachedInstancerId.IsEmpty() &&
+            _attachedInstancerId != Base::GetInstancerId())
+        {
+          if (auto *oldInst = static_cast<HdCyclesInstancer *>(
+                  sceneDelegate->GetRenderIndex().GetInstancer(_attachedInstancerId)))
+          {
+            oldInst->UnregisterChildLocked(hdSession, lock.scene, id, _instances[0]);
+          }
+          _attachedGroup = nullptr;
+          _attachedInstancerId = SdfPath();
+        }
+
+        for (size_t i = 1; i < _instances.size(); ++i) {
+          hdSession->DeleteNode(_instances[i]);
+        }
+        _instances.resize(1);
+
+        Object *leafObj = _instances[0];
+        if (leafObj->is_packed()) {
+          leafObj->instance_tfm.clear();
+          leafObj->tag_modified();
+        }
+        leafObj->set_geometry(_geom);
+        leafObj->attach_to_root = false;
+        leafObj->has_explicit_material_binding = _hasExplicitMaterialBinding;
+        leafObj->set_tfm(transform_identity());
+        array<Transform> emptyMotion;
+        leafObj->set_motion(emptyMotion);
+        leafObj->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(), +0.0f);
+
+        bool structOrOverrideChanged = false;
+        _attachedGroup = instancer->CommitChildEntryLocked(hdSession,
+                                                           lock.scene,
+                                                           id,
+                                                           InstanceEntry::CHILD_OBJECT,
+                                                           leafObj,
+                                                           _geomTransformSamples,
+                                                           multilevelEntryData,
+                                                           &structOrOverrideChanged);
+        _attachedInstancerId = Base::GetInstancerId();
+        if (structOrOverrideChanged) {
+          hdSession->MarkGlobalAttributesDirty();
+        }
+        instances_dirty = true;
+      }
+      else {
+        /* Flattened fallback (or un-instanced Rprim). */
+        if (_attachedGroup) {
+          if (!_attachedInstancerId.IsEmpty()) {
+            if (auto *oldInst = static_cast<HdCyclesInstancer *>(
+                    sceneDelegate->GetRenderIndex().GetInstancer(_attachedInstancerId)))
+            {
+              oldInst->UnregisterChildLocked(hdSession, lock.scene, id, _instances[0]);
+            }
+          }
+          _attachedGroup = nullptr;
+          _attachedInstancerId = SdfPath();
+        }
+
+        const size_t newSize = (flatData.instanceCount > 0) ? flatData.instanceCount : 1u;
+
+        /* Single-level packed instance path stays active only when no overrides,
+         * primvars, linking overrides, or motion blur require per-object state. */
+        pack = (instancer != nullptr) && (newSize > 1) && instance_packing_enabled() &&
+               !flatData.hasAnyOverrideOrPrimvar && (flatData.numMotionSteps <= 1) &&
+               (lock.scene->need_motion() == Scene::MOTION_NONE);
+        if (pack) {
+          const Device *device = hdSession->session->device.get();
+          const DeviceType devType = device->info.type;
+          bool deviceSupportsPacked = false;
+#if defined(WITH_EMBREE)
+          if (devType == DEVICE_CPU) {
+            deviceSupportsPacked = true;
+          }
 #endif
 #if defined(WITH_METAL)
-      if (devType == DEVICE_METAL &&
-          (device->get_bvh_layout_mask(0) & BVH_LAYOUT_METAL) != 0)
-      {
-        deviceSupportsPacked = true;
-      }
+          if (devType == DEVICE_METAL &&
+              (device->get_bvh_layout_mask(0) & BVH_LAYOUT_METAL) != 0)
+          {
+            deviceSupportsPacked = true;
+          }
 #endif
-      pack = deviceSupportsPacked &&
-             lock.scene->need_motion() == Scene::MOTION_NONE;
-    }
-    if (pack) {
-      for (const Node *shaderNode : _geom->get_used_shaders()) {
-        if (static_cast<const Shader *>(shaderNode)->emission_sampling !=
-            EMISSION_SAMPLING_NONE)
-        {
-          pack = false;
-          break;
+          pack = deviceSupportsPacked && (_geom->geometry_type == Geometry::MESH);
         }
-      }
-    }
-    if (pack && _geom->geometry_type != Geometry::MESH) {
-      pack = false;
-    }
-    if (pack) {
-      // Shrink back to the prototype object and drop any per-object
-      // instances from the unpacked path.
-      for (size_t i = 1; i < _instances.size(); ++i) {
-        static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
-      }
-      _instances.resize(1);
-    }
-    else {
-      const size_t oldSize = _instances.size();
-      const size_t newSize = transforms.size();
+        if (pack) {
+          for (const Node *shaderNode : _geom->get_used_shaders()) {
+            if (static_cast<const Shader *>(shaderNode)->emission_sampling !=
+                EMISSION_SAMPLING_NONE)
+            {
+              pack = false;
+              break;
+            }
+          }
+        }
 
-      /* Atelier patch: leaving the packed path. A previous sync may have
-       * packed this prim's instances onto the prototype object
-       * (instance_tfm, the >1-instance CPU/Embree fast path above). The
-       * array is a plain member invisible to socket-based modified
-       * tracking, so it survives this sync untouched and the device keeps
-       * drawing the stale packed instances alongside whatever per-object
-       * state follows - an instancer edit that drops a prim to a single
-       * instance (or disables packing: motion blur, an emissive shader)
-       * left the old instances on screen forever. Clear it so the
-       * per-object instances below are the only instance source, and tag
-       * the object so the device update sees the change. */
-      if (oldSize > 0 && _instances[0]->is_packed()) {
-        _instances[0]->instance_tfm.clear();
-        _instances[0]->tag_modified();
-      }
+        if (pack) {
+          for (size_t i = 1; i < _instances.size(); ++i) {
+            hdSession->DeleteNode(_instances[i]);
+          }
+          _instances.resize(1);
+          _instances[0]->attach_to_root = true;
+          _instances[0]->has_explicit_material_binding = _hasExplicitMaterialBinding;
+          _instances[0]->set_geometry(_geom);
+          _instances[0]->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
+                                                         +0.0f);
+        }
+        else {
+          const size_t oldSize = _instances.size();
+          if (oldSize > 0 && _instances[0]->is_packed()) {
+            _instances[0]->instance_tfm.clear();
+            _instances[0]->tag_modified();
+          }
+          for (size_t i = newSize; i < oldSize; ++i) {
+            hdSession->DeleteNode(_instances[i]);
+          }
+          _instances.resize(newSize);
+          for (size_t i = oldSize; i < newSize; ++i) {
+            _instances[i] = lock.scene->create_node<Object>();
+            InitializeInstance(static_cast<int>(i), geomRandomId);
+          }
+          for (Object *ob : _instances) {
+            ob->attach_to_root = true;
+            ob->has_explicit_material_binding = _hasExplicitMaterialBinding;
+            ob->set_geometry(_geom);
+          }
+          if (newSize > oldSize) {
+            hdSession->MarkSceneOrderDirty();
+          }
 
-      // Resize instance list
-      for (size_t i = newSize; i < oldSize; ++i) {
-        static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
-      }
-      _instances.resize(newSize);
-      for (size_t i = oldSize; i < newSize; ++i) {
-        _instances[i] = lock.scene->create_node<Object>();
-        InitializeInstance(static_cast<int>(i), geomRandomId);
-      }
-      if (newSize > oldSize) {
-        static_cast<HdCyclesSession *>(renderParam)->MarkSceneOrderDirty();
+          /* Resolve per-instance material overrides for flattened parity. */
+          if (instancer && !flatData.materialOverrides.empty() && !all_masked) {
+            Shader *baseShader = _geom->get_used_shaders().empty() ?
+                                     lock.scene->default_surface :
+                                     static_cast<Shader *>(_geom->get_used_shaders()[0]);
+            fallbackResolvedShaders.resize(newSize, baseShader);
+            for (size_t i = 0; i < newSize && i < flatData.materialOverrides.size(); ++i) {
+              const auto &ov = flatData.materialOverrides[i];
+              Shader *ovShader = ov.material ? ov.material->GetCyclesShader() : nullptr;
+              if (!ovShader) {
+                continue;
+              }
+              if (ov.strength == 1 || !_hasExplicitMaterialBinding) {
+                fallbackResolvedShaders[i] = ovShader;
+                ovShader->tag_used(lock.scene);
+              }
+            }
+            bool uniform = true;
+            for (size_t i = 1; i < newSize; ++i) {
+              if (fallbackResolvedShaders[i] != fallbackResolvedShaders[0]) {
+                uniform = false;
+                break;
+              }
+            }
+            if (uniform) {
+              if (fallbackResolvedShaders[0] != baseShader) {
+                Shader *uniformShader = fallbackResolvedShaders[0];
+                array<Node *> used = _geom->get_used_shaders();
+                if (used.empty()) {
+                  used.push_back_slow(uniformShader);
+                }
+                else {
+                  used[0] = uniformShader;
+                }
+                _geom->set_used_shaders(used);
+                hdSession->MarkGlobalAttributesDirty();
+              }
+            }
+            else {
+              fallbackNeedsShaderClone = true;
+              hdSession->MarkGlobalAttributesDirty();
+            }
+          }
+        }
+        instances_dirty = true;
       }
     }
-    instances_dirty = true;
-  }
+
+    /* Ensure the thread-safe global attribute snapshot reflects any shader,
+     * override, pass, or integrator changes before Phase-2 Populate(). */
+    hdSession->EnsureGlobalAttributesLocked(lock.scene);
   }  // Phase 1: scene mutex released here.
 
-  // Phase 2: per-prim data writes, unlocked — parallel across USD's sync
-  // workers. Everything below touches only this prim's geometry and
-  // instance objects.
-  if (instances_dirty) {
+  // Phase 2: per-prim data writes, unlocked.
+  if (instances_dirty && !useMultilevel) {
     if (pack) {
       Object *prototype = _instances[0];
-
-      prototype->instance_tfm.resize(transforms.size());
-      const GfMatrix4d &geomTransform = _geomTransform;
+      prototype->instance_tfm.resize(flatData.instanceCount);
       Transform *const packedTfm = prototype->instance_tfm.data();
-      const GfMatrix4d *const transformsData = transforms.cdata();
-      const size_t numTfms = transforms.size();
-      /* Atelier patch: pure math over disjoint slots, up to tens of
-       * millions of instances — parallelize the compose. */
+      const Transform *const srcTfms = flatData.transforms.data();
+      const size_t numTfms = flatData.instanceCount;
       parallel_for(blocked_range<size_t>(0, numTfms, 4096),
                    [&](const blocked_range<size_t> &r) {
                      for (size_t i = r.begin(); i != r.end(); i++) {
-                       packedTfm[i] = convert_transform(geomTransform * transformsData[i]);
+                       packedTfm[i] = srcTfms[i];
                      }
                    });
-      // The prototype's own transform no longer places anything; per-hit
-      // transforms come from the packed array.
       prototype->set_tfm(transform_identity());
-      // instance_tfm is a plain member, invisible to the socket-based
-      // modified tracking — tag explicitly so the object manager and the
-      // BVH rebuild see the change.
+      array<Transform> emptyMotion;
+      prototype->set_motion(emptyMotion);
       prototype->tag_modified();
     }
     else {
-      // Update transforms and instance IDs of all instances
-      for (size_t i = 0; i < transforms.size(); ++i) {
+      const uint16_t steps = (flatData.numMotionSteps > 1) ? flatData.numMotionSteps : uint16_t(1);
+      const size_t count = (flatData.instanceCount > 0) ? flatData.instanceCount : 1u;
+      for (size_t i = 0; i < count; ++i) {
         Object *const instance = _instances[i];
-        instance->set_tfm(convert_transform(_geomTransform * transforms[i]));
+        if (all_masked || flatData.transforms.empty()) {
+          instance->set_tfm(transform_identity());
+          array<Transform> emptyMotion;
+          instance->set_motion(emptyMotion);
+        }
+        else if (steps > 1) {
+          array<Transform> motionArr(steps);
+          for (uint16_t s = 0; s < steps; ++s) {
+            motionArr[s] = flatData.transforms[i * size_t(steps) + s];
+          }
+          instance->set_tfm(motionArr[steps / 2]);
+          instance->set_motion(motionArr);
+        }
+        else {
+          instance->set_tfm(flatData.transforms[i]);
+          array<Transform> emptyMotion;
+          instance->set_motion(emptyMotion);
+        }
 
-        // The first object attribute is the instanceId, see InitializeInstance()
         instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
                                                   instancer ? static_cast<float>(i) : -1.0f);
-      }
-    }
-  }
 
-  /* Atelier patch: a stand-in kept across an all-masked sync (empty
-   * instancer mask — every instance hidden) carries visibility 0; the
-   * mask coming back non-empty must restore it, and freshly created
-   * instances need the prim's visibility — the IsVisibilityDirty pass
-   * below does not run when only the mask changed. Covers both the
-   * packed and the per-object instance paths. */
-  for (Object *instance : _instances) {
-    instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_ALL : 0);
-  }
-
-  // Stable pass id for every instance object of this prim: a hash of the
-  // prim path (HdCyclesPassIdFromPath). Unconditional on purpose — the
-  // primId dirty bit never arrives through the scene-index flow, and the
-  // primId AOV (selection outline, exact picking) depends on the value.
-  // Every instance of an instanced prim carries the prim's id: a
-  // path-level selection — the only granularity a USD session has —
-  // outlines all of the prim's instances; per-instance ids stay possible
-  // later, each instance being its own Cycles Object with its own
-  // pass_id.
-  {
-    for (Object *instance : _instances) {
-      instance->set_pass_id(passId);
-    }
-  }
-
-  /* Atelier patch: receiver/blocker set ids from cycles:lightLinking —
-   * the values were gathered above. The per-object writes are phase-2
-   * data (this prim's instances only); the light-manager update they
-   * imply is a phase-3 notification below. */
-  if (have_light_linking) {
-    {
-      const uint set = static_cast<uint>(receiver_light_set);
-      for (Object *instance : _instances) {
-        if (instance->get_receiver_light_set() != set) {
-          instance->set_receiver_light_set(set);
-          linking_changed = true;
+        if (instancer && i < flatData.displayColors.size()) {
+          set_object_param_float3(instance, ustring("displayColor"), flatData.displayColors[i]);
         }
       }
     }
-    {
-      const uint set = static_cast<uint>(blocker_shadow_set);
-      for (Object *instance : _instances) {
-        if (instance->get_blocker_shadow_set() != set) {
-          instance->set_blocker_shadow_set(set);
+  }
+
+  for (Object *instance : _instances) {
+    instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_ALL : 0);
+  }
+  for (Object *instance : _instances) {
+    instance->set_pass_id(passId);
+  }
+
+  if (have_light_linking) {
+    const uint set = static_cast<uint>(receiver_light_set);
+    for (Object *instance : _instances) {
+      if (instance->get_receiver_light_set() != set) {
+        instance->set_receiver_light_set(set);
+        linking_changed = true;
+      }
+    }
+    const uint bset = static_cast<uint>(blocker_shadow_set);
+    for (Object *instance : _instances) {
+      if (instance->get_blocker_shadow_set() != bset) {
+        instance->set_blocker_shadow_set(bset);
+        linking_changed = true;
+      }
+    }
+  }
+
+  /* Apply ancestor instancer light/shadow linking overrides in flattened fallback mode. */
+  if (!useMultilevel && instancer && !all_masked) {
+    for (size_t i = 0; i < _instances.size(); ++i) {
+      if (i < flatData.hasReceiverLightSet.size() && flatData.hasReceiverLightSet[i]) {
+        const uint set = static_cast<uint>(std::max(0, flatData.receiverLightSet[i]));
+        if (_instances[i]->get_receiver_light_set() != set) {
+          _instances[i]->set_receiver_light_set(set);
+          linking_changed = true;
+        }
+      }
+      if (i < flatData.hasBlockerShadowSet.size() && flatData.hasBlockerShadowSet[i]) {
+        const uint bset = static_cast<uint>(std::max(0, flatData.blockerShadowSet[i]));
+        if (_instances[i]->get_blocker_shadow_set() != bset) {
+          _instances[i]->set_blocker_shadow_set(bset);
           linking_changed = true;
         }
       }
@@ -561,34 +868,53 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
-  /* Atelier patch: the all-masked stand-in renders nothing even though
-   * its prim is visible — the mask, not the prim, hides it. Runs after the
-   * visibility pass above so the order cannot matter. */
   if (all_masked) {
     for (Object *instance : _instances) {
       instance->set_visibility(0);
     }
   }
 
-  // Must happen after material ID update, so that attribute decisions can be made
-  // based on it (e.g. check whether an attribute is actually needed)
   bool rebuild = false;
-  Populate(sceneDelegate, static_cast<HdCyclesSession *>(renderParam), *dirtyBits, rebuild);
+  Populate(sceneDelegate, hdSession, *dirtyBits, rebuild);
 
-  // Phase 3: manager notifications under the scene mutex — the light
-  // tree update a linking change implies, and the geometry/object
-  // modified tags the device update reads at CommitResources.
+  // Phase 3: manager notifications and flattened per-instance override geometry clones.
   {
     const SceneLock lock(renderParam);
 
     PopulatePostLocked(lock.scene);
 
+    if (fallbackNeedsShaderClone && !fallbackResolvedShaders.empty()) {
+      Shader *baseShader = _geom->get_used_shaders().empty() ?
+                               lock.scene->default_surface :
+                               static_cast<Shader *>(_geom->get_used_shaders()[0]);
+      std::unordered_map<Shader *, Geometry *> shaderToGeom;
+      shaderToGeom[baseShader] = _geom;
+      size_t cloneIdx = 0;
+      for (size_t i = 0; i < _instances.size() && i < fallbackResolvedShaders.size(); ++i) {
+        Shader *targetShader = fallbackResolvedShaders[i];
+        auto it = shaderToGeom.find(targetShader);
+        if (it == shaderToGeom.end()) {
+          const ustring cloneName(id.GetString() + "__ov_" + std::to_string(cloneIdx++));
+          CyclesBase *clone = clone_geometry_with_override_shader(
+              lock.scene, _geom, targetShader, cloneName);
+          if (clone) {
+            _fallbackOverrideGeoms.push_back(clone);
+            shaderToGeom[targetShader] = clone;
+            it = shaderToGeom.find(targetShader);
+          }
+          else {
+            it = shaderToGeom.find(baseShader);
+          }
+        }
+        if (it != shaderToGeom.end()) {
+          _instances[i]->set_geometry(it->second);
+        }
+      }
+      hdSession->MarkSceneOrderDirty();
+    }
+
     if (linking_changed) {
-      /* The light tree stores receiver/blocker set memberships, so
-       * linking changes are a light-manager update; the object tags
-       * below carry the kernel object data. */
-      lock.scene->light_manager->tag_update(lock.scene,
-                                             LightManager::UPDATE_ALL);
+      lock.scene->light_manager->tag_update(lock.scene, LightManager::UPDATE_ALL);
     }
 
     if (_geom->is_modified() || rebuild) {
@@ -600,28 +926,23 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
+  _lastMotionRevision = shutter.revision;
   *dirtyBits = HdChangeTracker::Clean;
 }
-
 
 template<typename Base, typename CyclesBase>
 void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
 {
-  if (!_geom && _instances.empty()) {
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
+  if (_motionRegistered) {
+    session->UnregisterMotionRprim(this);
+    _motionRegistered = false;
+  }
+
+  if (!_geom && _instances.empty() && _fallbackOverrideGeoms.empty()) {
     return;
   }
 
-  /* W6 (docs/performance-plan.md): park the nodes on the session instead
-   * of deleting them here. Hydra removes prims one at a time on one
-   * thread, and the immediate delete is a scene-lock plus a linear
-   * erase_in_set scan per prim — O(N^2) across a big removal (86 s at
-   * 300k prims). The deferred queue deletes the whole batch under one
-   * lock at the next CommitResources (the commit boundary the removal
-   * would have been rendered at), and a session being destroyed never
-   * flushes — its Cycles session frees the scene wholesale. Both sets
-   * land in the same flush, so the objects-before-geometry ordering the
-   * immediate path needed no longer applies. */
-  auto *const session = static_cast<HdCyclesSession *>(renderParam);
   const bool keep_nodes = session->keep_nodes;
 
   if (_geom) {
@@ -633,12 +954,19 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
     if (_geom) {
       geometry.insert(_geom);
     }
+    for (Geometry *cloneGeom : _fallbackOverrideGeoms) {
+      geometry.insert(cloneGeom);
+    }
     session->DeferRemove(set<Object *>(_instances.begin(), _instances.end()),
                          std::move(geometry));
   }
+  _fallbackOverrideGeoms.clear();
+  _fallbackOverrideGeoms.shrink_to_fit();
   _instances.clear();
   _instances.shrink_to_fit();
   _geom = nullptr;
+  _attachedGroup = nullptr;
+  _attachedInstancerId = SdfPath();
 }
 
 template<typename Base, typename CyclesBase>
@@ -653,11 +981,9 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeLocked(HdRenderParam *renderP
   auto *const session = static_cast<HdCyclesSession *>(renderParam);
   Scene *const scene = session->session->scene.get();
 
-  // Create geometry
   _geom = scene->create_node<CyclesBase>();
   _geom->name = name;
 
-  // Create default instance
   _instances.push_back(scene->create_node<Object>());
   InitializeInstance(0, randomId);
   session->MarkSceneOrderDirty();

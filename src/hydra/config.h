@@ -31,6 +31,7 @@ class BufferParams;
 class Camera;
 class Geometry;
 class Hair;
+class InstanceGroup;
 class Light;
 class Mesh;
 class Object;

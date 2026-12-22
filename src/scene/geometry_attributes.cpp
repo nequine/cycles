@@ -23,6 +23,8 @@
 #include "util/progress.h"
 #include "util/set.h"
 
+#include <functional>
+
 CCL_NAMESPACE_BEGIN
 
 bool Geometry::need_attribute(const Scene *scene, AttributeStandard std)
@@ -921,6 +923,93 @@ void GeometryManager::device_update_attributes(Device *device,
             break;
           default:
             break;
+        }
+      }
+    }
+  }
+
+  /* Propagate AttributeRequestSets from InstanceGroup override shaders onto
+   * every reachable leaf Geometry so override-required UVs/primvars are
+   * included in device attribute maps even when the prototype's own shader
+   * does not request them. */
+  if (!scene->instance_groups.empty()) {
+    unordered_map<const InstanceGroup *, vector<Geometry *>> group_geoms;
+    std::function<const vector<Geometry *> &(const InstanceGroup *,
+                                             unordered_set<const InstanceGroup *> &)>
+        collect_group_geoms = [&](const InstanceGroup *group,
+                                  unordered_set<const InstanceGroup *> &visiting)
+        -> const vector<Geometry *> & {
+      auto cached = group_geoms.find(group);
+      if (cached != group_geoms.end()) {
+        return cached->second;
+      }
+      vector<Geometry *> &out = group_geoms[group];
+      if (!group || !visiting.insert(group).second) {
+        return out;
+      }
+      unordered_set<Geometry *> unique_geoms;
+      for (const InstanceEntry &entry : group->entries) {
+        if (!entry.child) {
+          continue;
+        }
+        if (entry.child_type == InstanceEntry::CHILD_OBJECT) {
+          Geometry *geom = static_cast<const Object *>(entry.child)->get_geometry();
+          if (geom) {
+            unique_geoms.insert(geom);
+          }
+        }
+        else {
+          const InstanceGroup *child_group = static_cast<const InstanceGroup *>(entry.child);
+          const vector<Geometry *> &child_geoms = collect_group_geoms(child_group, visiting);
+          unique_geoms.insert(child_geoms.begin(), child_geoms.end());
+        }
+      }
+      visiting.erase(group);
+      out.assign(unique_geoms.begin(), unique_geoms.end());
+      return out;
+    };
+
+    for (const InstanceGroup *group : scene->instance_groups) {
+      if (!group) {
+        continue;
+      }
+      for (const InstanceEntry &entry : group->entries) {
+        if (!entry.child) {
+          continue;
+        }
+        vector<const Shader *> overrides;
+        if (entry.group_shader_override != nullptr) {
+          overrides.push_back(entry.group_shader_override);
+        }
+        for (const Shader *sh : entry.instance_shader_overrides) {
+          if (sh != nullptr) {
+            overrides.push_back(sh);
+          }
+        }
+        if (overrides.empty()) {
+          continue;
+        }
+
+        auto apply_to_geom = [&](Geometry *geom) {
+          if (!geom || geom->index < 0 || size_t(geom->index) >= geom_attributes.size()) {
+            return;
+          }
+          for (const Shader *sh : overrides) {
+            geom_attributes[geom->index].add(sh->attributes);
+          }
+        };
+
+        if (entry.child_type == InstanceEntry::CHILD_OBJECT) {
+          apply_to_geom(static_cast<const Object *>(entry.child)->get_geometry());
+        }
+        else {
+          unordered_set<const InstanceGroup *> visiting;
+          visiting.insert(group);
+          const vector<Geometry *> &geoms = collect_group_geoms(
+              static_cast<const InstanceGroup *>(entry.child), visiting);
+          for (Geometry *geom : geoms) {
+            apply_to_geom(geom);
+          }
         }
       }
     }

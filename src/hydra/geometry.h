@@ -8,11 +8,14 @@
 #include "hydra/config.h"
 #include "util/param.h"
 
+#include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/imaging/hd/rprim.h>
+#include <pxr/usd/sdf/path.h>
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -106,6 +109,13 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
   void InitializeInstance(const int index, const uint randomId);
 
   PXR_NS::GfMatrix4d _geomTransform;
+  std::vector<PXR_NS::GfMatrix4d> _geomTransformSamples;
+  uint64_t _lastMotionRevision = 0;
+  bool _hasExplicitMaterialBinding = true;
+  bool _motionRegistered = false;
+  PXR_NS::SdfPath _attachedInstancerId;
+  CCL_NS::InstanceGroup *_attachedGroup = nullptr;
+  std::vector<CCL_NS::Geometry *> _fallbackOverrideGeoms;
   PXR_NS::GfVec3f _displayColor = PXR_NS::GfVec3f(0.8f);
 };
 
