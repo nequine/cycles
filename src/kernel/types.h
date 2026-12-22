@@ -1539,6 +1539,14 @@ struct KernelTables {
   int ggx_gen_schlick_ior_s;
   int ggx_gen_schlick_s;
   int thin_film_table;
+  int ggx_refraction_E;
+  int ggx_refraction_inv_E;
+  int beckmann_E;
+  int beckmann_glass_E;
+  int beckmann_glass_inv_E;
+  int beckmann_refraction_E;
+  int beckmann_refraction_inv_E;
+  int ashikhmin_shirley_E;
   int pad2;
 };
 static_assert_align(KernelTables, 16);

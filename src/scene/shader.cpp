@@ -775,6 +775,15 @@ void ShaderManager::device_update_common(Device * /*device*/,
   ktables->sheen_ltc = ensure_bsdf_table(dscene, scene, table_sheen_ltc);
   ktables->ggx_gen_schlick_ior_s = ensure_bsdf_table(dscene, scene, table_ggx_gen_schlick_ior_s);
   ktables->ggx_gen_schlick_s = ensure_bsdf_table(dscene, scene, table_ggx_gen_schlick_s);
+  ktables->ggx_refraction_E = ensure_bsdf_table(dscene, scene, table_ggx_refraction_E);
+  ktables->ggx_refraction_inv_E = ensure_bsdf_table(dscene, scene, table_ggx_refraction_inv_E);
+  ktables->beckmann_E = ensure_bsdf_table(dscene, scene, table_beckmann_E);
+  ktables->beckmann_glass_E = ensure_bsdf_table(dscene, scene, table_beckmann_glass_E);
+  ktables->beckmann_glass_inv_E = ensure_bsdf_table(dscene, scene, table_beckmann_glass_inv_E);
+  ktables->beckmann_refraction_E = ensure_bsdf_table(dscene, scene, table_beckmann_refraction_E);
+  ktables->beckmann_refraction_inv_E = ensure_bsdf_table(
+      dscene, scene, table_beckmann_refraction_inv_E);
+  ktables->ashikhmin_shirley_E = ensure_bsdf_table(dscene, scene, table_ashikhmin_shirley_E);
 
   if (thin_film_table_offset_ == TABLE_OFFSET_INVALID) {
     thin_film_table_offset_ = scene->lookup_tables->add_table(dscene, thin_film_table);

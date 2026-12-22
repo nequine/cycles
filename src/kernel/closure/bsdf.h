@@ -715,7 +715,7 @@ ccl_device_inline bool bsdf_regularize(KernelGlobals kg,
       return !alpha_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y);
     }
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
-      bsdf_ashikhmin_shirley_blur(sc, sqrtf(reg_alpha_sq));
+      bsdf_ashikhmin_shirley_regularize(kg, sd, sc, reg_alpha_sq);
       return true;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:

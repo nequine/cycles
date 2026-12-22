@@ -28,6 +28,7 @@ ccl_device int bsdf_ashikhmin_shirley_setup(ccl_private MicrofacetBsdf *bsdf)
   bsdf->alpha_y = clamp(bsdf->alpha_y, 1e-4f, 1.0f);
 
   bsdf->fresnel_type = MicrofacetFresnel::NONE;
+  bsdf->energy_scale = 1.0f;
   bsdf->type = CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID;
   return SR_BSDF | SR_BSDF_HAS_EVAL;
 }
@@ -38,6 +39,48 @@ ccl_device void bsdf_ashikhmin_shirley_blur(ccl_private ShaderClosure *sc, const
 
   bsdf->alpha_x = fmaxf(roughness, bsdf->alpha_x);
   bsdf->alpha_y = fmaxf(roughness, bsdf->alpha_y);
+}
+
+ccl_device_inline void bsdf_ashikhmin_shirley_regularize(KernelGlobals kg,
+                                                         const ccl_private ShaderData *sd,
+                                                         ccl_private ShaderClosure *sc,
+                                                         const float reg_alpha_sq)
+{
+  ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)sc;
+
+  const float old_ax = bsdf->alpha_x;
+  const float old_ay = bsdf->alpha_y;
+  const float new_ax = fminf(1.0f, sqrtf(sqr(old_ax) + reg_alpha_sq));
+  const float new_ay = fminf(1.0f, sqrtf(sqr(old_ay) + reg_alpha_sq));
+
+  if (new_ax <= old_ax && new_ay <= old_ay) {
+    return;
+  }
+
+  const float mu = dot(sd->wi, bsdf->N);
+  if (mu > 0.0f) {
+    const float y = mu_to_y_index(mu);
+    const float rough_old = alpha_to_roughness_index(old_ax, old_ay);
+    const float rough_new = alpha_to_roughness_index(new_ax, new_ay);
+    const float E_old = lookup_table_read_2D(kg,
+                                             rough_old,
+                                             y,
+                                             kernel_data.tables.ashikhmin_shirley_E,
+                                             ASHIKHMIN_SHIRLEY_E_RES_ROUGH,
+                                             ASHIKHMIN_SHIRLEY_E_RES_MU);
+    const float E_new = lookup_table_read_2D(kg,
+                                             rough_new,
+                                             y,
+                                             kernel_data.tables.ashikhmin_shirley_E,
+                                             ASHIKHMIN_SHIRLEY_E_RES_ROUGH,
+                                             ASHIKHMIN_SHIRLEY_E_RES_MU);
+    if (E_new > 1e-3f && E_old > 1e-3f) {
+      bsdf->energy_scale *= clamp(E_old / E_new, 0.5f, 4.0f);
+    }
+  }
+
+  bsdf->alpha_x = new_ax;
+  bsdf->alpha_y = new_ay;
 }
 
 ccl_device_inline float bsdf_ashikhmin_shirley_roughness_to_exponent(const float roughness)
@@ -110,7 +153,7 @@ ccl_device_forceinline Spectrum bsdf_ashikhmin_shirley_eval(const ccl_private Sh
     *pdf = norm * lobe / HdotI;
   }
 
-  return make_spectrum(out);
+  return make_spectrum(out * bsdf->energy_scale);
 }
 
 ccl_device_inline void bsdf_ashikhmin_shirley_sample_first_quadrant(float n_x,
@@ -214,7 +257,7 @@ ccl_device int bsdf_ashikhmin_shirley_sample(const ccl_private ShaderClosure *sc
   if (fmaxf(bsdf->alpha_x, bsdf->alpha_y) <= 1e-4f) {
     /* Some high number for MIS. */
     *pdf = 1e6f;
-    *eval = make_spectrum(1e6f);
+    *eval = make_spectrum(1e6f * bsdf->energy_scale);
     label = LABEL_REFLECT | LABEL_SINGULAR;
   }
   else {
