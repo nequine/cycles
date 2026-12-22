@@ -34,6 +34,12 @@ struct EmbreeMultilevelLookup {
   const int *entry_leaf_object = nullptr;
   const uint8_t *entry_is_array = nullptr;
   uint32_t entry_count = 0;
+  /* Indexed by Object::index. Holds the leaf BLAS RTCTraversable (or RTCScene
+   * on Embree < 4.4) for objects with attach_to_root == false so local rays
+   * (SSS/AO/bevel/raycast) can traverse leaf prototypes directly without root
+   * TLAS attachment. */
+  const void *const *object_blas_traversables = nullptr;
+  uint32_t object_blas_scene_count = 0;
 };
 
 /* On the CPU, we pass along the struct KernelGlobals to nearly everywhere in

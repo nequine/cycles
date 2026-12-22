@@ -4,6 +4,10 @@
 
 #include "scene/object.h"
 
+#ifdef WITH_EMBREE
+#  include <embree4/rtcore_config.h>
+#endif
+
 #include "device/device.h"
 #include "kernel/types.h"
 #include "scene/camera.h"
@@ -1647,6 +1651,13 @@ bool ObjectManager::ensure_compiled_instance_plan(Scene *scene)
   }
 
   InstanceCompilePolicy policy;
+#ifdef WITH_EMBREE
+  if (scene->params.bvh_layout == BVH_LAYOUT_EMBREE ||
+      scene->params.bvh_layout == BVH_LAYOUT_AUTO)
+  {
+    policy.max_depth = min(policy.max_depth, int(RTC_MAX_INSTANCE_LEVEL_COUNT));
+  }
+#endif
   const bool ok = compile_instance_groups(authored, policy, *compiled_instance_plan_);
   if (!ok) {
     LOG_ERROR << "Failed to compile InstanceGroup DAG (cycle detected); disabling multi-level "

@@ -1049,6 +1049,308 @@ TEST(BVHEmbreeMultilevel, AllMaskedSubgroupAttachAndRefitSafe)
   rtcReleaseDevice(rtc_device);
 }
 
+TEST(BVHEmbreeMultilevel, NonZeroVisibilityMaskUpdateOnRefit)
+{
+  RTCDevice rtc_device = rtcNewDevice(nullptr);
+  EXPECT_NE(rtc_device, nullptr);
+  if (!rtc_device) {
+    return;
+  }
+
+  unique_ptr<Mesh> mesh = make_quad_mesh(rtc_device, 0.5f);
+
+  Object leaf_ob;
+  leaf_ob.set_geometry(mesh.get());
+  leaf_ob.set_visibility(PATH_RAY_VISIBILITY_ALL);
+  leaf_ob.attach_to_root = false;
+  leaf_ob.index = 0;
+
+  vector<Object *> objects;
+  objects.push_back(&leaf_ob);
+  vector<Geometry *> geoms;
+  geoms.push_back(mesh.get());
+
+  InstanceGroup child;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_OBJECT;
+    e.child = &leaf_ob;
+    e.visibility = PATH_RAY_VISIBILITY_CAMERA;
+    e.transforms.resize(1);
+    e.transforms[0] = transform_translate(make_float3(0.0f, 0.0f, 0.0f));
+    child.entries.push_back(std::move(e));
+  }
+
+  InstanceGroup parent;
+  parent.is_root_attached = true;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_INSTANCE_GROUP;
+    e.child = &child;
+    e.visibility = PATH_RAY_VISIBILITY_ALL;
+    e.transforms.resize(1);
+    e.transforms[0] = transform_translate(make_float3(4.0f, 0.0f, 0.0f));
+    parent.entries.push_back(std::move(e));
+  }
+
+  vector<InstanceGroup *> authored;
+  authored.push_back(&child);
+  authored.push_back(&parent);
+
+  CompiledInstancePlan plan1;
+  InstanceCompilePolicy policy;
+  EXPECT_TRUE(compile_instance_groups(authored, policy, plan1));
+
+  Progress progress;
+  auto child_bvh = make_unique<BVHEmbree>(make_group_bvh_params(), geoms, objects);
+  child_bvh->build_group(progress, nullptr, rtc_device, *find_group(plan1, &child));
+  const uint64_t saved_child_builds = child_bvh->build_count();
+  const uint64_t saved_child_refits = child_bvh->refit_count();
+  child.bvh = std::move(child_bvh);
+
+  BVHEmbree top_bvh(make_group_bvh_params(), geoms, objects);
+  top_bvh.set_instance_plan(&plan1);
+  top_bvh.build(progress, nullptr, rtc_device);
+  const uint64_t saved_top_builds = top_bvh.build_count();
+  const uint64_t saved_top_refits = top_bvh.refit_count();
+
+  {
+    TestKernelEnv env;
+    env.init(objects, plan1, top_bvh);
+    Ray ray = make_ray(make_float3(4.0f, 0.0f, 5.0f), make_float3(0.0f, 0.0f, -1.0f));
+    Intersection isect{};
+    MultilevelInstancePath ml_path = multilevel_instance_path_none();
+    EXPECT_TRUE(
+        kernel_embree_intersect(env.kg.get(), &ray, PATH_RAY_VISIBILITY_CAMERA, &isect, &ml_path));
+    EXPECT_FALSE(kernel_embree_intersect(
+        env.kg.get(), &ray, PATH_RAY_VISIBILITY_SHADOW_OPAQUE, &isect, &ml_path));
+  }
+
+  /* Change child entry non-zero visibility CAMERA -> SHADOW_OPAQUE and refit in place. */
+  child.entries[0].visibility = PATH_RAY_VISIBILITY_SHADOW_OPAQUE;
+  parent.entries[0].visibility = PATH_RAY_VISIBILITY_SHADOW_OPAQUE;
+
+  CompiledInstancePlan plan2;
+  EXPECT_TRUE(compile_instance_groups(authored, policy, plan2));
+
+  BVHEmbree *child_ptr = static_cast<BVHEmbree *>(child.bvh.get());
+  const CompiledInstanceGroup *cg_child2 = find_group(plan2, &child);
+  EXPECT_NE(cg_child2, nullptr);
+  EXPECT_FALSE(child_ptr->group_attach_set_matches(*cg_child2));
+  EXPECT_TRUE(child_ptr->entry_structure_matches(*cg_child2));
+  child_ptr->refit_group(progress, *cg_child2);
+  EXPECT_EQ(child_ptr->build_count(), saved_child_builds);
+  EXPECT_EQ(child_ptr->refit_count(), saved_child_refits + 1);
+  EXPECT_TRUE(child_ptr->group_attach_set_matches(*cg_child2));
+
+  top_bvh.set_instance_plan(&plan2);
+  EXPECT_FALSE(top_bvh.attach_set_matches(objects));
+  EXPECT_TRUE(top_bvh.root_entry_structure_matches(plan2));
+  top_bvh.refit(progress);
+  EXPECT_EQ(top_bvh.build_count(), saved_top_builds);
+  EXPECT_EQ(top_bvh.refit_count(), saved_top_refits + 1);
+  EXPECT_TRUE(top_bvh.attach_set_matches(objects));
+
+  {
+    TestKernelEnv env;
+    env.init(objects, plan2, top_bvh);
+    Ray ray = make_ray(make_float3(4.0f, 0.0f, 5.0f), make_float3(0.0f, 0.0f, -1.0f));
+    Intersection isect{};
+    MultilevelInstancePath ml_path = multilevel_instance_path_none();
+    EXPECT_FALSE(
+        kernel_embree_intersect(env.kg.get(), &ray, PATH_RAY_VISIBILITY_CAMERA, &isect, &ml_path));
+    EXPECT_TRUE(kernel_embree_intersect(
+        env.kg.get(), &ray, PATH_RAY_VISIBILITY_SHADOW_OPAQUE, &isect, &ml_path));
+  }
+
+  child.bvh.reset();
+  mesh->bvh.reset();
+  if (top_bvh.scene) {
+    rtcReleaseScene(top_bvh.scene);
+    top_bvh.scene = nullptr;
+  }
+  rtcReleaseDevice(rtc_device);
+}
+
+TEST(BVHEmbreeMultilevel, LocalIntersectionHitsMultilevelLeafViaComposedItfm)
+{
+  RTCDevice rtc_device = rtcNewDevice(nullptr);
+  EXPECT_NE(rtc_device, nullptr);
+  if (!rtc_device) {
+    return;
+  }
+
+  unique_ptr<Mesh> mesh = make_quad_mesh(rtc_device, 0.5f);
+
+  Object leaf_ob;
+  leaf_ob.set_geometry(mesh.get());
+  leaf_ob.set_visibility(PATH_RAY_VISIBILITY_ALL);
+  leaf_ob.attach_to_root = false;
+  leaf_ob.index = 0;
+
+  vector<Object *> objects;
+  objects.push_back(&leaf_ob);
+  vector<Geometry *> geoms;
+  geoms.push_back(mesh.get());
+
+  InstanceGroup child;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_OBJECT;
+    e.child = &leaf_ob;
+    e.transforms.resize(2);
+    e.transforms[0] = transform_translate(make_float3(0.0f, 0.0f, 0.0f));
+    e.transforms[1] = transform_translate(make_float3(0.0f, 5.0f, 0.0f));
+    child.entries.push_back(std::move(e));
+  }
+
+  InstanceGroup parent;
+  parent.is_root_attached = true;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_INSTANCE_GROUP;
+    e.child = &child;
+    e.transforms.resize(2);
+    e.transforms[0] = transform_translate(make_float3(10.0f, 0.0f, 0.0f));
+    e.transforms[1] = transform_translate(make_float3(25.0f, 3.0f, 2.0f));
+    parent.entries.push_back(std::move(e));
+  }
+
+  vector<InstanceGroup *> authored;
+  authored.push_back(&child);
+  authored.push_back(&parent);
+
+  CompiledInstancePlan plan;
+  InstanceCompilePolicy policy;
+  EXPECT_TRUE(compile_instance_groups(authored, policy, plan));
+
+  Progress progress;
+  auto child_bvh = make_unique<BVHEmbree>(make_group_bvh_params(), geoms, objects);
+  child_bvh->build_group(progress, nullptr, rtc_device, *find_group(plan, &child));
+  child.bvh = std::move(child_bvh);
+
+  BVHEmbree top_bvh(make_group_bvh_params(), geoms, objects);
+  top_bvh.set_instance_plan(&plan);
+  top_bvh.build(progress, nullptr, rtc_device);
+  EXPECT_EQ(rtcGetGeometry(top_bvh.scene, 0), nullptr);
+
+  TestKernelEnv env;
+  env.init(objects, plan, top_bvh);
+
+  const Transform composed = parent.entries[0].transforms[1] * child.entries[0].transforms[1];
+  const Transform local_itfm = transform_inverse(composed);
+  const float3 expected_world = transform_point(&composed, make_float3(0.1f, -0.1f, 0.0f));
+
+  /* Local ray aimed at composed world position must hit via ml_lookup->object_blas_traversables. */
+  {
+    Ray ray = make_ray(expected_world + make_float3(0.0f, 0.0f, 4.0f),
+                       make_float3(0.0f, 0.0f, -1.0f));
+    LocalIntersection local_isect{};
+    const bool hit = kernel_embree_intersect_local(
+        env.kg.get(), &ray, &local_isect, leaf_ob.index, nullptr, 1, &local_itfm);
+    EXPECT_TRUE(hit);
+    EXPECT_EQ(local_isect.num_hits, 1);
+    if (local_isect.num_hits > 0) {
+      EXPECT_EQ(local_isect.hits[0].object, leaf_ob.index);
+      EXPECT_NEAR(local_isect.hits[0].t, 4.0f, 1e-4f);
+    }
+  }
+
+  /* Local ray aimed at the un-transformed origin must miss. */
+  {
+    Ray ray = make_ray(make_float3(0.0f, 0.0f, 4.0f), make_float3(0.0f, 0.0f, -1.0f));
+    LocalIntersection local_isect{};
+    EXPECT_FALSE(kernel_embree_intersect_local(
+        env.kg.get(), &ray, &local_isect, leaf_ob.index, nullptr, 1, &local_itfm));
+  }
+
+  child.bvh.reset();
+  mesh->bvh.reset();
+  if (top_bvh.scene) {
+    rtcReleaseScene(top_bvh.scene);
+    top_bvh.scene = nullptr;
+  }
+  rtcReleaseDevice(rtc_device);
+}
+
+TEST(BVHEmbreeMultilevel, DepthClampedPlanResolvesRootInstanceGroupEntrySafely)
+{
+  RTCDevice rtc_device = rtcNewDevice(nullptr);
+  EXPECT_NE(rtc_device, nullptr);
+  if (!rtc_device) {
+    return;
+  }
+
+  unique_ptr<Mesh> mesh = make_quad_mesh(rtc_device, 0.5f);
+
+  Object leaf_ob;
+  leaf_ob.set_geometry(mesh.get());
+  leaf_ob.set_visibility(PATH_RAY_VISIBILITY_ALL);
+  leaf_ob.attach_to_root = false;
+  leaf_ob.index = 0;
+
+  vector<Object *> objects;
+  objects.push_back(&leaf_ob);
+  vector<Geometry *> geoms;
+  geoms.push_back(mesh.get());
+
+  InstanceGroup child;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_OBJECT;
+    e.child = &leaf_ob;
+    e.transforms.resize(1);
+    e.transforms[0] = transform_translate(make_float3(2.0f, 0.0f, 0.0f));
+    child.entries.push_back(std::move(e));
+  }
+
+  InstanceGroup parent;
+  parent.is_root_attached = true;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_INSTANCE_GROUP;
+    e.child = &child;
+    e.transforms.resize(1);
+    e.transforms[0] = transform_translate(make_float3(10.0f, 0.0f, 0.0f));
+    parent.entries.push_back(std::move(e));
+  }
+
+  vector<InstanceGroup *> authored;
+  authored.push_back(&child);
+  authored.push_back(&parent);
+
+  /* Simulate clamping max_depth to 1 (matching default Embree RTC_MAX_INSTANCE_LEVEL_COUNT == 1). */
+  CompiledInstancePlan plan;
+  InstanceCompilePolicy policy;
+  policy.max_depth = 1;
+  EXPECT_TRUE(compile_instance_groups(authored, policy, plan));
+  EXPECT_EQ(plan.max_depth, 1);
+
+  Progress progress;
+  BVHEmbree top_bvh(make_group_bvh_params(), geoms, objects);
+  top_bvh.set_instance_plan(&plan);
+  top_bvh.build(progress, nullptr, rtc_device);
+  EXPECT_EQ(rtcGetDeviceError(rtc_device), RTC_ERROR_NONE);
+
+  TestKernelEnv env;
+  env.init(objects, plan, top_bvh);
+  Ray ray = make_ray(make_float3(12.0f, 0.0f, 5.0f), make_float3(0.0f, 0.0f, -1.0f));
+  Intersection isect{};
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+  EXPECT_TRUE(
+      kernel_embree_intersect(env.kg.get(), &ray, PATH_RAY_VISIBILITY_ALL, &isect, &ml_path));
+  EXPECT_EQ(isect.object, leaf_ob.index);
+  EXPECT_EQ(ml_path.inst_idx.x, 0u);
+  EXPECT_EQ(ml_path.inst_idx.y, INSTANCE_LEVEL_NONE);
+
+  mesh->bvh.reset();
+  if (top_bvh.scene) {
+    rtcReleaseScene(top_bvh.scene);
+    top_bvh.scene = nullptr;
+  }
+  rtcReleaseDevice(rtc_device);
+}
+
 #endif /* WITH_EMBREE */
 
 CCL_NAMESPACE_END

@@ -138,7 +138,7 @@ ccl_device_inline void kernel_embree_setup_rayhit(const Ray &ray,
 ccl_device_inline const EmbreeMultilevelLookup *kernel_embree_get_multilevel_lookup(
     const KernelGlobals kg)
 {
-#if defined(__KERNEL_ONEAPI__) || !CYCLES_EMBREE_MULTILEVEL_INSTANCING
+#if defined(__KERNEL_ONEAPI__) || RTC_MAX_INSTANCE_LEVEL_COUNT < 1
   (void)kg;
   return nullptr;
 #else
@@ -158,7 +158,7 @@ ccl_device_inline bool kernel_embree_resolve_hit(
   const EmbreeMultilevelLookup *lookup = kernel_embree_get_multilevel_lookup(kg);
   const unsigned int inst0 = hit->instID[0];
 
-#if CYCLES_EMBREE_MULTILEVEL_INSTANCING
+#if RTC_MAX_INSTANCE_LEVEL_COUNT >= 1
   if (lookup != nullptr && lookup->root_slot_count > 0u && inst0 != RTC_INVALID_GEOMETRY_ID &&
       inst0 >= lookup->root_geom_id_base)
   {
@@ -952,8 +952,21 @@ ccl_device_intersect bool kernel_embree_intersect_local(
     rtc_ray.dir_z = dir.z;
     rtc_ray.tnear = ray->tmin;
     rtc_ray.tfar = ray->tmax;
-    RTCTraversable scene = (RTCTraversable)rtcGetGeometryUserDataFromTraversable(
-        kernel_data.device_bvh, local_object * 2);
+    RTCTraversable scene = nullptr;
+#  if !defined(__KERNEL_ONEAPI__)
+    if (local_object >= 0) {
+      const EmbreeMultilevelLookup *ml_lookup = kernel_embree_get_multilevel_lookup(kg);
+      if (ml_lookup != nullptr && uint32_t(local_object) < ml_lookup->object_blas_scene_count &&
+          ml_lookup->object_blas_traversables != nullptr)
+      {
+        scene = (RTCTraversable)ml_lookup->object_blas_traversables[local_object];
+      }
+    }
+#  endif
+    if (!scene) {
+      scene = (RTCTraversable)rtcGetGeometryUserDataFromTraversable(
+          kernel_data.device_bvh, local_object * 2);
+    }
     kernel_assert(scene);
     if (scene) {
       rtcTraversableOccluded1(scene, &rtc_ray, &args);

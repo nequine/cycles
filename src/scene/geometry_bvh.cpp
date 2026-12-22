@@ -126,7 +126,7 @@ void GeometryManager::device_update_bvh(Device *device,
   if (bparams.bvh_layout == BVH_LAYOUT_EMBREE && !scene->instance_groups.empty()) {
     scene->object_manager->ensure_compiled_instance_plan(scene);
     const CompiledInstancePlan &plan = scene->object_manager->compiled_instance_plan();
-    if (plan.total_entry_count > 0) {
+    if (plan.total_entry_count > 0 && plan.max_depth <= RTC_MAX_INSTANCE_LEVEL_COUNT) {
       has_multilevel_plan = true;
       instance_plan = &plan;
 
@@ -219,6 +219,11 @@ void GeometryManager::device_update_bvh(Device *device,
         }
       }
     }
+    else if (plan.total_entry_count > 0) {
+      LOG_ERROR << "GeometryManager::device_update_bvh: CompiledInstancePlan max_depth ("
+                << int(plan.max_depth) << ") exceeds RTC_MAX_INSTANCE_LEVEL_COUNT ("
+                << RTC_MAX_INSTANCE_LEVEL_COUNT << "); skipping multi-level BVH attachment.";
+    }
   }
 #endif
 
@@ -246,6 +251,7 @@ void GeometryManager::device_update_bvh(Device *device,
     if (has_multilevel_plan && instance_plan != nullptr) {
       const bool can_refit_root_ml = scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
                                      !objects_changed &&
+                                     (update_flags & VISIBILITY_MODIFIED) == 0 &&
                                      scene->need_motion() == Scene::MOTION_NONE &&
                                      bvh_embree->scene != nullptr &&
                                      bvh_embree->objects_attach_set_matches(scene->objects) &&

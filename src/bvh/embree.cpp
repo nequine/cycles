@@ -165,11 +165,13 @@ void BVHEmbree::clear_instance_entry_tracking()
   entry_child_scenes_.clear();
   entry_is_group_.clear();
   entry_is_attached_.clear();
+  entry_visibility_.clear();
   ml_slot_entry_ids_.clear();
   ml_entry_child_slot_base_.clear();
   ml_entry_child_slot_count_.clear();
   ml_entry_leaf_object_.clear();
   ml_entry_is_array_.clear();
+  ml_object_blas_traversables_.clear();
   ml_lookup_.reset();
 }
 
@@ -201,7 +203,8 @@ uint16_t BVHEmbree::effective_entry_motion_steps(const CompiledInstanceEntry &en
 
 bool BVHEmbree::entry_matches_recorded(const CompiledInstanceEntry &entry,
                                        const size_t slot_index,
-                                       const bool check_child_scene) const
+                                       const bool check_child_scene,
+                                       const bool check_visibility) const
 {
   if (slot_index >= entry_geom_ids_.size()) {
     return false;
@@ -220,6 +223,9 @@ bool BVHEmbree::entry_matches_recorded(const CompiledInstanceEntry &entry,
   {
     return false;
   }
+  if (check_visibility && entry_visibility_[slot_index] != entry.visibility) {
+    return false;
+  }
   if (check_child_scene && entry_child_scenes_[slot_index] != child_scene) {
     return false;
   }
@@ -232,7 +238,7 @@ bool BVHEmbree::group_attach_set_matches(const CompiledInstanceGroup &group) con
     return false;
   }
   for (size_t i = 0; i < group.entries.size(); ++i) {
-    if (!entry_matches_recorded(group.entries[i], i, true)) {
+    if (!entry_matches_recorded(group.entries[i], i, true, true)) {
       return false;
     }
   }
@@ -245,7 +251,7 @@ bool BVHEmbree::entry_structure_matches(const CompiledInstanceGroup &group) cons
     return false;
   }
   for (size_t i = 0; i < group.entries.size(); ++i) {
-    if (!entry_matches_recorded(group.entries[i], i, false)) {
+    if (!entry_matches_recorded(group.entries[i], i, false, false)) {
       return false;
     }
   }
@@ -263,7 +269,7 @@ bool BVHEmbree::root_entry_structure_matches(const CompiledInstancePlan &plan) c
       continue;
     }
     for (const CompiledInstanceEntry &ce : cg.entries) {
-      if (!entry_matches_recorded(ce, slot, false)) {
+      if (!entry_matches_recorded(ce, slot, false, false)) {
         return false;
       }
       slot++;
@@ -324,6 +330,26 @@ void BVHEmbree::rebuild_multilevel_lookup(const CompiledInstancePlan &plan)
     }
   }
 
+  ml_object_blas_traversables_.assign(objects.size(), nullptr);
+  for (size_t i = 0; i < objects.size(); ++i) {
+    const Object *ob = objects[i];
+    if (!ob || ob->attach_to_root || !ob->get_geometry() || !ob->get_geometry()->bvh) {
+      continue;
+    }
+    const RTCScene blas_scene = static_cast<const BVHEmbree *>(ob->get_geometry()->bvh.get())->scene;
+    if (!blas_scene) {
+      continue;
+    }
+    const size_t ob_idx = (ob->index >= 0 && size_t(ob->index) < ml_object_blas_traversables_.size()) ?
+                              size_t(ob->index) :
+                              i;
+#  if RTC_VERSION >= 40400
+    ml_object_blas_traversables_[ob_idx] = (const void *)rtcGetSceneTraversable(blas_scene);
+#  else
+    ml_object_blas_traversables_[ob_idx] = (const void *)blas_scene;
+#  endif
+  }
+
   ml_lookup_ = make_unique<EmbreeMultilevelLookup>();
   ml_lookup_->root_geom_id_base = root_entry_geom_id_base_;
   ml_lookup_->root_slot_count = root_slot_count;
@@ -339,6 +365,10 @@ void BVHEmbree::rebuild_multilevel_lookup(const CompiledInstancePlan &plan)
                                                                   ml_entry_leaf_object_.data();
   ml_lookup_->entry_is_array = ml_entry_is_array_.empty() ? nullptr : ml_entry_is_array_.data();
   ml_lookup_->entry_count = plan.total_entry_count;
+  ml_lookup_->object_blas_traversables = ml_object_blas_traversables_.empty() ?
+                                             nullptr :
+                                             ml_object_blas_traversables_.data();
+  ml_lookup_->object_blas_scene_count = uint32_t(ml_object_blas_traversables_.size());
 }
 
 bool BVHEmbree::objects_attach_set_matches(const vector<Object *> &objects) const
@@ -390,7 +420,7 @@ bool BVHEmbree::attach_set_matches(const vector<Object *> &objects) const
         continue;
       }
       for (const CompiledInstanceEntry &ce : cg.entries) {
-        if (!entry_matches_recorded(ce, slot, true)) {
+        if (!entry_matches_recorded(ce, slot, true, true)) {
           return false;
         }
         slot++;
@@ -577,22 +607,29 @@ void BVHEmbree::build(Progress &progress,
   }
 
   if (params.top_level && instance_plan_ != nullptr && instance_plan_->total_entry_count > 0) {
-    root_entry_geom_id_base_ = uint32_t(objects.size() * 2);
-    uint32_t local_slot = 0;
-    for (const CompiledInstanceGroup &cg : instance_plan_->groups) {
-      if (!cg.is_root_attached) {
-        continue;
-      }
-      for (const CompiledInstanceEntry &ce : cg.entries) {
-        const uint32_t geom_id = root_entry_geom_id_base_ + local_slot * 2;
-        add_instance_entry(ce, local_slot, geom_id, scene, resolve_entry_child_scene(ce));
-        local_slot++;
-        if (progress.get_cancel()) {
-          return;
+    if (instance_plan_->max_depth > RTC_MAX_INSTANCE_LEVEL_COUNT) {
+      LOG_ERROR << "BVHEmbree::build: CompiledInstancePlan max_depth ("
+                << int(instance_plan_->max_depth) << ") exceeds RTC_MAX_INSTANCE_LEVEL_COUNT ("
+                << RTC_MAX_INSTANCE_LEVEL_COUNT << "); skipping InstanceGroup attachment.";
+    }
+    else {
+      root_entry_geom_id_base_ = uint32_t(objects.size() * 2);
+      uint32_t local_slot = 0;
+      for (const CompiledInstanceGroup &cg : instance_plan_->groups) {
+        if (!cg.is_root_attached) {
+          continue;
+        }
+        for (const CompiledInstanceEntry &ce : cg.entries) {
+          const uint32_t geom_id = root_entry_geom_id_base_ + local_slot * 2;
+          add_instance_entry(ce, local_slot, geom_id, scene, resolve_entry_child_scene(ce));
+          local_slot++;
+          if (progress.get_cancel()) {
+            return;
+          }
         }
       }
+      rebuild_multilevel_lookup(*instance_plan_);
     }
-    rebuild_multilevel_lookup(*instance_plan_);
   }
 
   if (progress.get_cancel()) {
@@ -922,6 +959,7 @@ void BVHEmbree::add_instance_entry(const CompiledInstanceEntry &entry,
   entry_motion_steps_.push_back(steps);
   entry_child_scenes_.push_back(child_scene);
   entry_is_group_.push_back(is_group);
+  entry_visibility_.push_back(entry.visibility);
 
   if (!should_attach) {
     entry_geom_ids_.push_back(RTC_INVALID_GEOMETRY_ID);
@@ -1039,6 +1077,11 @@ void BVHEmbree::update_instance_entry(const CompiledInstanceEntry &entry,
     entry_child_scenes_[slot_index] = child_scene;
   }
 
+  if (entry_visibility_[slot_index] != entry.visibility) {
+    rtcSetGeometryMask(geom, entry.visibility);
+    entry_visibility_[slot_index] = entry.visibility;
+  }
+
 #if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
   if (num_instances > 1) {
     const Transform *const src = entry.transforms.data();
@@ -1136,6 +1179,15 @@ void BVHEmbree::build_group(Progress &progress,
   entry_child_scenes_.reserve(group.entries.size());
   entry_is_group_.reserve(group.entries.size());
   entry_is_attached_.reserve(group.entries.size());
+  entry_visibility_.reserve(group.entries.size());
+
+  if (group.level_depth > RTC_MAX_INSTANCE_LEVEL_COUNT) {
+    LOG_ERROR << "BVHEmbree::build_group: CompiledInstanceGroup level_depth ("
+              << int(group.level_depth) << ") exceeds RTC_MAX_INSTANCE_LEVEL_COUNT ("
+              << RTC_MAX_INSTANCE_LEVEL_COUNT << "); committing empty scene.";
+    rtcCommitScene(scene);
+    return;
+  }
 
   for (size_t i = 0; i < group.entries.size(); ++i) {
     const CompiledInstanceEntry &ce = group.entries[i];

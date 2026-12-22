@@ -163,6 +163,7 @@ class BVHEmbree : public BVH {
   vector<RTCScene> entry_child_scenes_;
   vector<uint8_t> entry_is_group_;
   vector<uint8_t> entry_is_attached_;
+  vector<uint32_t> entry_visibility_;
 
   /* Backing storage for the CPU O(1) slot->entry lookup table exposed to cpu/bvh.h. */
   vector<uint32_t> ml_slot_entry_ids_;
@@ -170,6 +171,7 @@ class BVHEmbree : public BVH {
   vector<uint32_t> ml_entry_child_slot_count_;
   vector<int> ml_entry_leaf_object_;
   vector<uint8_t> ml_entry_is_array_;
+  vector<const void *> ml_object_blas_traversables_;
   unique_ptr<EmbreeMultilevelLookup> ml_lookup_;
 
   uint64_t build_count_ = 0;
@@ -179,7 +181,8 @@ class BVHEmbree : public BVH {
   void rebuild_multilevel_lookup(const CompiledInstancePlan &plan);
   bool entry_matches_recorded(const CompiledInstanceEntry &entry,
                               size_t slot_index,
-                              bool check_child_scene) const;
+                              bool check_child_scene,
+                              bool check_visibility) const;
   static RTCScene resolve_entry_child_scene(const CompiledInstanceEntry &entry);
   static uint16_t effective_entry_motion_steps(const CompiledInstanceEntry &entry);
 };
