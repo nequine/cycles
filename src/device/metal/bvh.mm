@@ -1829,6 +1829,10 @@ bool BVHMetal::build_group(Progress &progress,
                            const CompiledInstanceGroup &group,
                            bool refit)
 {
+  /* Wait for all async leaf BLAS builds/compactions to finish before resolving
+   * child_bvh->accel_struct handles for this sub-IAS (mirrors build_TLAS()). */
+  g_bvh_build_throttler.wait_for_all();
+
   @autoreleasepool {
     instance_group_ = &group;
     is_instance_group_ = true;

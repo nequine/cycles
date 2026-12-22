@@ -217,4 +217,27 @@ if(NOT WITH_GTESTS)
     BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
   )
   add_test(NAME cycles_multilevel_kernel_eval_test COMMAND cycles_multilevel_kernel_eval_test)
+
+  if(APPLE)
+    add_executable(cycles_bvh_metal_multilevel_test bvh_metal_multilevel_test.mm)
+    target_compile_definitions(cycles_bvh_metal_multilevel_test PRIVATE
+      CYCLES_BVH_METAL_MULTILEVEL_STANDALONE_MAIN
+      CYCLES_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}/src"
+      GLOG_NO_ABBREVIATED_SEVERITIES=1
+      TBB_USE_DEBUG=$<CONFIG:DEBUG>
+    )
+    target_link_libraries(cycles_bvh_metal_multilevel_test PRIVATE ${LIB})
+    if(TARGET cycles_hydra)
+      target_compile_definitions(cycles_bvh_metal_multilevel_test PRIVATE CYCLES_HAS_HYDRA_SESSION)
+      target_link_libraries(cycles_bvh_metal_multilevel_test PRIVATE cycles_hydra)
+    endif()
+    set_target_properties(cycles_bvh_metal_multilevel_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+      BUILD_RPATH "${CMAKE_BINARY_DIR}/../embree4-ml/lib;${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    )
+    add_test(NAME cycles_bvh_metal_multilevel_test COMMAND cycles_bvh_metal_multilevel_test)
+    set_tests_properties(cycles_bvh_metal_multilevel_test PROPERTIES
+      ENVIRONMENT "CYCLES_METAL_ADAPTIVE_COMPILE=1;CYCLES_METAL_SPECIALIZATION_LEVEL=0"
+    )
+  endif()
 endif()
