@@ -2,17 +2,17 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
-#ifdef CYCLES_BVH_METAL_MULTILEVEL_STANDALONE_MAIN
-#  include <cmath>
-#  include <cstdio>
-#  include <cstdlib>
-#  include <cstring>
-#  include <iostream>
-#  include <memory>
-#  include <sstream>
-#  include <string>
-#  include <vector>
-#else
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifndef CYCLES_BVH_METAL_MULTILEVEL_STANDALONE_MAIN
 #  include <gtest/gtest.h>
 #endif
 
@@ -889,15 +889,106 @@ InstanceGroup *find_group_by_name(Scene *scene, const char *name)
   return nullptr;
 }
 
-bool delayed_free_list_contains(MetalDevice *mdev, id<MTLResource> resource)
+bool delayed_free_list_contains(MetalDevice *mdev, const void *resource)
 {
   std::lock_guard<std::recursive_mutex> lock(mdev->metal_mem_map_mutex);
   for (id<MTLResource> r : mdev->delayed_free_list) {
-    if (r == resource) {
+    if ((__bridge const void *)r == resource) {
       return true;
     }
   }
   return false;
+}
+
+id<MTLComputePipelineState> compile_ias_probe_pso(id<MTLDevice> dev)
+{
+  static const char *kProbeMSL = R"(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+kernel void trace_ias_probe(
+    acceleration_structure<instancing> accel [[buffer(0)]],
+    device const float4 *ray_od [[buffer(1)]],
+    device float *out_hit_t [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+  if (tid != 0) {
+    return;
+  }
+  ray r;
+  r.origin = ray_od[0].xyz;
+  r.direction = ray_od[1].xyz;
+  r.min_distance = 0.0f;
+  r.max_distance = 100.0f;
+  intersector<triangle_data, instancing, max_levels<5>> isect;
+  isect.force_opacity(forced_opacity::opaque);
+  auto res = isect.intersect(r, accel);
+  out_hit_t[0] = (res.type == intersection_type::triangle) ? res.distance : -1.0f;
+}
+)";
+  NSError *err = nil;
+  NSString *src = [NSString stringWithUTF8String:kProbeMSL];
+  id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+  if (!lib || err) {
+    std::cerr << "Failed to compile IAS probe MSL: "
+              << (err ? err.localizedDescription.UTF8String : "unknown") << "\n";
+    if (lib) {
+      [lib release];
+    }
+    return nil;
+  }
+  id<MTLFunction> fn = [lib newFunctionWithName:@"trace_ias_probe"];
+  if (!fn) {
+    [lib release];
+    return nil;
+  }
+  id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+  [fn release];
+  [lib release];
+  if (!pso || err) {
+    std::cerr << "Failed to create IAS probe PSO: "
+              << (err ? err.localizedDescription.UTF8String : "unknown") << "\n";
+    if (pso) {
+      [pso release];
+    }
+    return nil;
+  }
+  return pso;
+}
+
+id<MTLCommandBuffer> enqueue_delayed_ias_probe(id<MTLCommandQueue> queue,
+                                               id<MTLComputePipelineState> pso,
+                                               id<MTLSharedEvent> event,
+                                               const uint64_t wait_value,
+                                               id<MTLAccelerationStructure> root_ias,
+                                               id<MTLAccelerationStructure> child_ias,
+                                               id<MTLAccelerationStructure> leaf_blas,
+                                               const float3 origin,
+                                               const float3 dir,
+                                               id<MTLBuffer> out_hit_buf)
+{
+  id<MTLCommandBuffer> cmd = [[queue commandBuffer] retain];
+  [cmd encodeWaitForEvent:event value:wait_value];
+  id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+  [enc setComputePipelineState:pso];
+  [enc setAccelerationStructure:root_ias atBufferIndex:0];
+  const float ray_od[8] = {
+      origin.x, origin.y, origin.z, 0.0f, dir.x, dir.y, dir.z, 0.0f};
+  [enc setBytes:ray_od length:sizeof(ray_od) atIndex:1];
+  [enc setBuffer:out_hit_buf offset:0 atIndex:2];
+  [enc useResource:root_ias usage:MTLResourceUsageRead];
+  if (child_ias) {
+    [enc useResource:child_ias usage:MTLResourceUsageRead];
+  }
+  if (leaf_blas) {
+    [enc useResource:leaf_blas usage:MTLResourceUsageRead];
+  }
+  [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  [enc endEncoding];
+  [cmd commit];
+  return cmd;
 }
 
 #ifdef CYCLES_HAS_HYDRA_SESSION
@@ -1224,6 +1315,10 @@ struct HydraRenderOut {
   size_t points_leaf = 0;
   size_t instance_groups = 0;
   uint64_t kernel_features = 0;
+  double sync_ms = 0.0;
+  double first_render_ms = 0.0;
+  double steady_render_ms = 0.0;
+  double live_rss_delta_mb = 0.0;
   bool used_metalrt = false;
   bool has_error = false;
 };
@@ -1232,8 +1327,11 @@ HydraRenderOut render_hydra_mixed_scene(const char *device_name,
                                         const bool enable_multilevel = true,
                                         const int grid_side = 0)
 {
+  using Clock = std::chrono::steady_clock;
   ScopedEnvVar env("HD_CYCLES_MULTILEVEL_INSTANCES", enable_multilevel ? "1" : "0");
   HydraRenderOut out;
+  const size_t rss_before = get_process_rss_bytes();
+  const auto t_sync0 = Clock::now();
 
   HdRenderSettingsMap settings;
   settings[HdCycles::HdCyclesRenderSettingsTokens->device] = VtValue(std::string(device_name));
@@ -1382,9 +1480,26 @@ HydraRenderOut render_hydra_mixed_scene(const char *device_name,
   bp.full_width = width;
   bp.full_height = height;
 
+  out.sync_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_sync0).count();
+  const auto t_r0 = Clock::now();
   session->reset(session->params, bp);
   session->start();
   session->wait();
+  out.first_render_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
+  /* Sample live RSS before delegate/render_index/session teardown. */
+  const size_t rss_live = get_process_rss_bytes();
+  out.live_rss_delta_mb = double(int64_t(rss_live) - int64_t(rss_before)) / (1024.0 * 1024.0);
+
+  if (grid_side > 0) {
+    /* Measure a steady-state re-render without rebuilding the Hydra scene or BVH. */
+    std::vector<float> steady_pixels;
+    session->set_output_driver(make_unique<MemoryOutputDriver>(width, height, steady_pixels));
+    const auto t_s0 = Clock::now();
+    session->reset(session->params, bp);
+    session->start();
+    session->wait();
+    out.steady_render_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_s0).count();
+  }
 
   out.kernel_features = scene->dscene.data.kernel_features;
   if (std::string(device_name) == "METAL") {
@@ -1577,41 +1692,107 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
     return;
   }
 
+  Object *leaf_ob = nullptr;
+  for (Object *ob : scene->objects) {
+    if (ob && ob->name == ustring("/Obj/RefitQuad")) {
+      leaf_ob = ob;
+      break;
+    }
+  }
+  EXPECT_NE(leaf_ob, nullptr);
+  if (!leaf_ob || !leaf_ob->get_geometry() || !leaf_ob->get_geometry()->bvh) {
+    return;
+  }
+  id<MTLAccelerationStructure> leaf_blas =
+      static_cast<BVHMetal *>(leaf_ob->get_geometry()->bvh.get())->accel_struct;
+  EXPECT_NE(leaf_blas, nil);
+
   BVH *child_bvh_ptr_f1 = child->bvh.get();
   id<MTLAccelerationStructure> child_ias_f1 = static_cast<BVHMetal *>(child_bvh_ptr_f1)->accel_struct;
   id<MTLAccelerationStructure> root_ias_f1 = static_cast<BVHMetal *>(scene->bvh.get())->accel_struct;
+  const void *root_ias_f1_raw = (__bridge const void *)root_ias_f1;
   EXPECT_NE(child_ias_f1, nil);
   EXPECT_NE(root_ias_f1, nil);
 
-  /* Hold an explicit retention probe via MetalDevice::delayed_free_list and mutate parent
-   * transforms only while triggering partial refit + frame 2 submission. */
-  [root_ias_f1 retain];
-  const NSUInteger root_rc_before = [root_ias_f1 retainCount];
+  /* Create an independent command queue, shared event, and real MetalRT raytracing probe PSO so
+   * an actual in-flight GPU raytracing command buffer traverses the replaced IAS while partial
+   * refit runs on the CPU / general queue. */
+  id<MTLCommandQueue> overlap_queue = [mdev->mtlDevice newCommandQueue];
+  id<MTLSharedEvent> gate_event = [mdev->mtlDevice newSharedEvent];
+  id<MTLComputePipelineState> probe_pso = compile_ias_probe_pso(mdev->mtlDevice);
+  id<MTLBuffer> hit_buf_f2 = [mdev->mtlDevice newBufferWithLength:sizeof(float)
+                                                          options:MTLResourceStorageModeShared];
+  id<MTLBuffer> hit_buf_f3 = [mdev->mtlDevice newBufferWithLength:sizeof(float)
+                                                          options:MTLResourceStorageModeShared];
+  EXPECT_NE(overlap_queue, nil);
+  EXPECT_NE(gate_event, nil);
+  EXPECT_NE(probe_pso, nil);
+  EXPECT_NE(hit_buf_f2, nil);
+  EXPECT_NE(hit_buf_f3, nil);
+  if (!overlap_queue || !gate_event || !probe_pso || !hit_buf_f2 || !hit_buf_f3) {
+    [hit_buf_f3 release];
+    [hit_buf_f2 release];
+    [probe_pso release];
+    [gate_event release];
+    [overlap_queue release];
+    return;
+  }
 
-  /* Frame 2: parent-only transform mutation; child sub-IAS must NOT be rebuilt or refitted. */
+#if defined(MAC_OS_VERSION_15_0)
+  if (@available(macos 15.0, *)) {
+    if (mdev->mtlResidencySet) {
+      [overlap_queue addResidencySet:mdev->mtlResidencySet];
+    }
+  }
+#endif
+
+  /* Frame 2: parent-only transform mutation; child sub-IAS must NOT be rebuilt or refitted.
+   * Ray (-0.9, -1.35, 2.0) -> (0, 0, -1) hits Frame 1 (parent[0], child[0]) at t=2.0 and misses
+   * after parent_shift_f2 = (1.1, 0.3, 0.0) moves it to (0.2, -1.05, 0.0). */
+  *static_cast<float *>([hit_buf_f2 contents]) = -999.0f;
+  id<MTLCommandBuffer> cmd2 = enqueue_delayed_ias_probe(overlap_queue,
+                                                        probe_pso,
+                                                        gate_event,
+                                                        1,
+                                                        root_ias_f1,
+                                                        child_ias_f1,
+                                                        leaf_blas,
+                                                        make_float3(-0.9f, -1.35f, 2.0f),
+                                                        make_float3(0.0f, 0.0f, -1.0f),
+                                                        hit_buf_f2);
+  EXPECT_NE(cmd2.status, MTLCommandBufferStatusCompleted);
+  EXPECT_NE(cmd2.status, MTLCommandBufferStatusError);
+
   parent->entries[0].transforms[0] = transform_translate(
       make_float3(0.0f, -1.35f, 0.0f) + parent_shift_f2);
   parent->update_flags = TRANSFORMS_MODIFIED;
   child->update_flags = INSTANCE_GROUP_UPDATE_NONE;
   scene->object_manager->tag_update(scene, ObjectManager::TRANSFORM_MODIFIED);
 
-  /* Submit an in-flight GPU wait command buffer while invoking device_update so the old root
-   * IAS stays alive in delayed_free_list until command buffer completion flushes it. */
-  id<MTLCommandBuffer> guard_cmd = [mdev->mtlGeneralCommandQueue commandBuffer];
-  [guard_cmd commit];
   Progress progress;
   scene->device_update(mdev, progress);
 
   BVH *child_bvh_ptr_f2 = child->bvh.get();
   id<MTLAccelerationStructure> child_ias_f2 = static_cast<BVHMetal *>(child_bvh_ptr_f2)->accel_struct;
   id<MTLAccelerationStructure> root_ias_f2 = static_cast<BVHMetal *>(scene->bvh.get())->accel_struct;
+  const void *child_ias_f2_raw = (__bridge const void *)child_ias_f2;
+  const void *root_ias_f2_raw = (__bridge const void *)root_ias_f2;
   EXPECT_EQ(child_bvh_ptr_f2, child_bvh_ptr_f1);
   EXPECT_EQ(child_ias_f2, child_ias_f1);
-  EXPECT_NE(root_ias_f2, root_ias_f1);
-  EXPECT_TRUE(delayed_free_list_contains(mdev, root_ias_f1));
-  EXPECT_GE([root_ias_f1 retainCount], root_rc_before);
-  [guard_cmd waitUntilCompleted];
-  EXPECT_EQ(guard_cmd.status, MTLCommandBufferStatusCompleted);
+  EXPECT_NE(root_ias_f2_raw, root_ias_f1_raw);
+  EXPECT_TRUE(delayed_free_list_contains(mdev, root_ias_f1_raw));
+  EXPECT_NE(cmd2.status, MTLCommandBufferStatusCompleted);
+  EXPECT_NE(cmd2.status, MTLCommandBufferStatusError);
+
+  /* Release the GPU gate so cmd2 genuinely traverses root_ias_f1 after partial refit. */
+  gate_event.signaledValue = 1;
+  [cmd2 waitUntilCompleted];
+  EXPECT_EQ(cmd2.status, MTLCommandBufferStatusCompleted);
+  EXPECT_EQ(cmd2.error, nil);
+  const float hit_t_f2 = *static_cast<const float *>([hit_buf_f2 contents]);
+  EXPECT_NEAR(hit_t_f2, 2.0f, 0.05f);
+  EXPECT_TRUE(delayed_free_list_contains(mdev, root_ias_f1_raw));
+  [cmd2 release];
 
   /* Render frame 2 (flushes delayed_free_list after frame 2 command buffer completes). */
   std::vector<float> frame2_pixels;
@@ -1620,8 +1801,7 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
   session->start();
   session->wait();
   EXPECT_FALSE(mdev->has_error);
-  EXPECT_FALSE(delayed_free_list_contains(mdev, root_ias_f1));
-  [root_ias_f1 release];
+  EXPECT_FALSE(delayed_free_list_contains(mdev, root_ias_f1_raw));
 
   /* Compare frame 2 against CPU Embree reference. */
   const RenderResult cpu_f2 = render_with_device(
@@ -1631,12 +1811,29 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
   const ImageMetrics m_f2 = compare_images(frame2_pixels, cpu_f2.combined, 3);
   std::cout << "PartialSubIASRefitRetainsOldIASUntilCommandBufferCompletes (frame2): RMSE="
             << m_f2.rmse << " maxDiff=" << m_f2.max_diff
-            << " nonZeroPixels=" << m_f2.non_zero_pixels << "\n";
+            << " nonZeroPixels=" << m_f2.non_zero_pixels
+            << " overlapHitT=" << hit_t_f2 << "\n";
   EXPECT_GT(m_f2.non_zero_pixels, 150u);
   EXPECT_LT(m_f2.rmse, 1e-3);
 
-  /* Frame 3: partial sub-IAS refit (mutate child transforms) retains old child IAS until flush. */
-  [child_ias_f2 retain];
+  /* Frame 3: partial sub-IAS refit (mutate child transforms) retains old child IAS while an
+   * actual raytracing command buffer traverses root_ias_f2 -> child_ias_f2.
+   * Ray (0.2, -0.60, 2.0) -> (0, 0, -1) hits Frame 2 (Y in [-1.60, -0.50]) at t=2.0 and misses
+   * after child_shift_f3 = (0.0, -0.45, 0.0) moves Y to [-2.05, -0.95]. */
+  *static_cast<float *>([hit_buf_f3 contents]) = -999.0f;
+  id<MTLCommandBuffer> cmd3 = enqueue_delayed_ias_probe(overlap_queue,
+                                                        probe_pso,
+                                                        gate_event,
+                                                        2,
+                                                        root_ias_f2,
+                                                        child_ias_f2,
+                                                        leaf_blas,
+                                                        make_float3(0.2f, -0.60f, 2.0f),
+                                                        make_float3(0.0f, 0.0f, -1.0f),
+                                                        hit_buf_f3);
+  EXPECT_NE(cmd3.status, MTLCommandBufferStatusCompleted);
+  EXPECT_NE(cmd3.status, MTLCommandBufferStatusError);
+
   child->entries[0].transforms[0] = transform_translate(
       make_float3(-0.9f, 0.0f, 0.0f) + child_shift_f3);
   child->entries[0].transforms[1] = transform_translate(
@@ -1645,9 +1842,21 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
   scene->object_manager->tag_update(scene, ObjectManager::TRANSFORM_MODIFIED);
   scene->device_update(mdev, progress);
 
-  id<MTLAccelerationStructure> child_ias_f3 = static_cast<BVHMetal *>(child->bvh.get())->accel_struct;
-  EXPECT_NE(child_ias_f3, child_ias_f2);
-  EXPECT_TRUE(delayed_free_list_contains(mdev, child_ias_f2));
+  const void *child_ias_f3_raw =
+      (__bridge const void *)static_cast<BVHMetal *>(child->bvh.get())->accel_struct;
+  EXPECT_NE(child_ias_f3_raw, child_ias_f2_raw);
+  EXPECT_TRUE(delayed_free_list_contains(mdev, child_ias_f2_raw));
+  EXPECT_NE(cmd3.status, MTLCommandBufferStatusCompleted);
+  EXPECT_NE(cmd3.status, MTLCommandBufferStatusError);
+
+  gate_event.signaledValue = 2;
+  [cmd3 waitUntilCompleted];
+  EXPECT_EQ(cmd3.status, MTLCommandBufferStatusCompleted);
+  EXPECT_EQ(cmd3.error, nil);
+  const float hit_t_f3 = *static_cast<const float *>([hit_buf_f3 contents]);
+  EXPECT_NEAR(hit_t_f3, 2.0f, 0.05f);
+  EXPECT_TRUE(delayed_free_list_contains(mdev, child_ias_f2_raw));
+  [cmd3 release];
 
   std::vector<float> frame3_pixels;
   session->set_output_driver(make_unique<MemoryOutputDriver>(width, height, frame3_pixels));
@@ -1655,8 +1864,21 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
   session->start();
   session->wait();
   EXPECT_FALSE(mdev->has_error);
-  EXPECT_FALSE(delayed_free_list_contains(mdev, child_ias_f2));
-  [child_ias_f2 release];
+  EXPECT_FALSE(delayed_free_list_contains(mdev, child_ias_f2_raw));
+  EXPECT_FALSE(delayed_free_list_contains(mdev, root_ias_f2_raw));
+
+#if defined(MAC_OS_VERSION_15_0)
+  if (@available(macos 15.0, *)) {
+    if (mdev->mtlResidencySet) {
+      [overlap_queue removeResidencySet:mdev->mtlResidencySet];
+    }
+  }
+#endif
+  [hit_buf_f3 release];
+  [hit_buf_f2 release];
+  [probe_pso release];
+  [gate_event release];
+  [overlap_queue release];
 
   const RenderResult cpu_f3 = render_with_device(
       DEVICE_CPU, width, height, samples, false, [&](Scene *s, int /*w*/, int /*h*/) {
@@ -1665,7 +1887,8 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
   const ImageMetrics m_f3 = compare_images(frame3_pixels, cpu_f3.combined, 3);
   std::cout << "PartialSubIASRefitRetainsOldIASUntilCommandBufferCompletes (frame3): RMSE="
             << m_f3.rmse << " maxDiff=" << m_f3.max_diff
-            << " nonZeroPixels=" << m_f3.non_zero_pixels << "\n";
+            << " nonZeroPixels=" << m_f3.non_zero_pixels
+            << " overlapHitT=" << hit_t_f3 << "\n";
   EXPECT_GT(m_f3.non_zero_pixels, 150u);
   EXPECT_LT(m_f3.rmse, 1e-3);
 }
@@ -1810,14 +2033,17 @@ TEST(BVHMetalMultilevel, MegaSceneNestedStaysUnderStandardLimitsAndPartialRefits
   EXPECT_FALSE(child_bvh->extended_limits);
   EXPECT_FALSE(root_bvh->extended_limits);
   EXPECT_EQ(child_bvh->last_ias_instance_count, uint32_t(kChildCount));
+  EXPECT_LE(child_bvh->last_ias_instance_count, (1u << 24));
   EXPECT_GE(root_bvh->last_ias_instance_count, uint32_t(kParentCount));
+  EXPECT_LE(root_bvh->last_ias_instance_count, (1u << 24));
   id<MTLAccelerationStructure> saved_child_ias = child_bvh->accel_struct;
 
   const ImageMetrics probe_m = compare_images(probe_pixels, probe_pixels, 3);
   EXPECT_GT(probe_m.non_zero_pixels, 100u);
 
-  /* Parent-assembly transform mutation triggers partial refit only. */
-  parent->entries[0].transforms[0] = transform_translate(make_float3(0.5f, 0.5f, 0.0f));
+  /* Parent-assembly transform mutation triggers partial refit only. Shift by half a grid pitch
+   * so a post-refit probe render visibly moves the hit. */
+  parent->entries[0].transforms[0] = transform_translate(make_float3(0.75f, 0.35f, 0.0f));
   parent->update_flags = TRANSFORMS_MODIFIED;
   child->update_flags = INSTANCE_GROUP_UPDATE_NONE;
   scene->object_manager->tag_update(scene, ObjectManager::TRANSFORM_MODIFIED);
@@ -1833,36 +2059,63 @@ TEST(BVHMetalMultilevel, MegaSceneNestedStaysUnderStandardLimitsAndPartialRefits
   EXPECT_FALSE(mdev->use_metalrt_extended_limits);
   EXPECT_EQ(static_cast<BVHMetal *>(child->bvh.get()), child_bvh);
   EXPECT_EQ(child_bvh->accel_struct, saved_child_ias);
+  EXPECT_FALSE(child_bvh->extended_limits);
+  EXPECT_FALSE(root_bvh->extended_limits);
+  EXPECT_LE(child_bvh->last_ias_instance_count, (1u << 24));
+  EXPECT_LE(root_bvh->last_ias_instance_count, (1u << 24));
+
+  /* Post-refit probe render confirms the updated parent transform actually moved the rendered hit. */
+  std::vector<float> probe_pixels_after;
+  session->set_output_driver(make_unique<MemoryOutputDriver>(32, 32, probe_pixels_after));
+  session->reset(sp, bp);
+  session->start();
+  session->wait();
+  EXPECT_FALSE(mdev->has_error);
+  const ImageMetrics probe_after_m = compare_images(probe_pixels_after, probe_pixels_after, 3);
+  const ImageMetrics probe_diff_m = compare_images(probe_pixels_after, probe_pixels, 3);
+  EXPECT_GT(probe_after_m.non_zero_pixels, 100u);
+  EXPECT_GT(probe_diff_m.rmse, 1e-2);
 
   std::cout << "MegaSceneNested50M: effectiveInstances=" << kEffectiveInstances
             << " extendedLimits=" << (mdev->use_metalrt_extended_limits ? "true" : "false")
+            << " childIAS=" << child_bvh->last_ias_instance_count
+            << " rootIAS=" << root_bvh->last_ias_instance_count
             << " buildAndProbeMs=" << build_ms << " partialRefitMs=" << refit_ms
             << " rssBeforeMB=" << (double(rss_before) / (1024.0 * 1024.0))
             << " rssAfterBuildMB=" << (double(rss_after_build) / (1024.0 * 1024.0))
             << " rssAfterRefitMB=" << (double(rss_after_refit) / (1024.0 * 1024.0))
-            << " probeNonZero=" << probe_m.non_zero_pixels << "\n";
+            << " probeNonZero=" << probe_m.non_zero_pixels
+            << " probeAfterNonZero=" << probe_after_m.non_zero_pixels
+            << " refitDiffRMSE=" << probe_diff_m.rmse << "\n";
 
 #ifdef CYCLES_HAS_HYDRA_SESSION
-  /* Small A/B comparison: HD_CYCLES_MULTILEVEL_INSTANCES=1 vs 0 on 100x100 = 10,000 instances. */
-  const size_t rss_ml0 = get_process_rss_bytes();
-  const auto t_ml0 = Clock::now();
+  /* Small A/B comparison: HD_CYCLES_MULTILEVEL_INSTANCES=1 vs 0 on 100x100 = 10,000 instances.
+   * Measure sync time, first-frame render time, steady-state re-render time, and live RSS delta
+   * before delegate teardown (note sequential in-process runs share process allocator arenas). */
   const HydraRenderOut ml_ab = render_hydra_mixed_scene("METAL", true, 100);
-  const double ml_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ml0).count();
-  const size_t rss_ml1 = get_process_rss_bytes();
-
-  const auto t_flat0 = Clock::now();
   const HydraRenderOut flat_ab = render_hydra_mixed_scene("METAL", false, 100);
-  const double flat_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_flat0).count();
-  const size_t rss_flat1 = get_process_rss_bytes();
 
   EXPECT_FALSE(ml_ab.has_error);
   EXPECT_FALSE(flat_ab.has_error);
-  std::cout << "AB_10k_MetalRT: multilevel_ms=" << ml_ms
-            << " multilevel_rssDeltaMB="
-            << (double(int64_t(rss_ml1) - int64_t(rss_ml0)) / (1024.0 * 1024.0))
-            << " flattened_ms=" << flat_ms
-            << " flattened_rssDeltaMB="
-            << (double(int64_t(rss_flat1) - int64_t(rss_ml1)) / (1024.0 * 1024.0)) << "\n";
+  EXPECT_TRUE(ml_ab.used_metalrt);
+  EXPECT_TRUE(flat_ab.used_metalrt);
+  EXPECT_GT(ml_ab.instance_groups, 0u);
+  EXPECT_EQ(flat_ab.instance_groups, 0u);
+
+  const ImageMetrics ab_m = compare_images(ml_ab.pixels, flat_ab.pixels, 3);
+  EXPECT_GT(ab_m.non_zero_pixels, 100u);
+  EXPECT_LT(ab_m.rmse, 1e-3);
+
+  std::cout << "AB_10k_MetalRT: ml_syncMs=" << ml_ab.sync_ms
+            << " ml_firstRenderMs=" << ml_ab.first_render_ms
+            << " ml_steadyRenderMs=" << ml_ab.steady_render_ms
+            << " ml_liveRssDeltaMB=" << ml_ab.live_rss_delta_mb
+            << " flat_syncMs=" << flat_ab.sync_ms
+            << " flat_firstRenderMs=" << flat_ab.first_render_ms
+            << " flat_steadyRenderMs=" << flat_ab.steady_render_ms
+            << " flat_liveRssDeltaMB=" << flat_ab.live_rss_delta_mb
+            << " parityRMSE=" << ab_m.rmse
+            << " nonZeroPixels=" << ab_m.non_zero_pixels << "\n";
 #endif
 }
 

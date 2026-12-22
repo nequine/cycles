@@ -79,6 +79,12 @@ if(NOT APPLE)
   endif()
 endif()
 
+if(APPLE AND WITH_CYCLES_DEVICE_METAL)
+  list(APPEND SRC
+    bvh_metal_multilevel_test.mm
+  )
+endif()
+
 if(WITH_GTESTS)
   set(INC_SYS "")
   blender_add_test_suite_executable(cycles "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
@@ -237,7 +243,7 @@ if(NOT WITH_GTESTS)
     )
     add_test(NAME cycles_bvh_metal_multilevel_test COMMAND cycles_bvh_metal_multilevel_test)
     set_tests_properties(cycles_bvh_metal_multilevel_test PROPERTIES
-      ENVIRONMENT "CYCLES_METAL_ADAPTIVE_COMPILE=1;CYCLES_METAL_SPECIALIZATION_LEVEL=0"
+      ENVIRONMENT "CYCLES_METAL_ADAPTIVE_COMPILE=1;CYCLES_METAL_SPECIALIZATION_LEVEL=1;MTL_DEBUG_LAYER=1"
     )
   endif()
 endif()
