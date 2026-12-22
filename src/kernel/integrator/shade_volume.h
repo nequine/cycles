@@ -2247,10 +2247,8 @@ ccl_device void volume_integrate_step_scattering(
     if (branch_a_eval_mis && reduce_add(control_sigma_s) > 0.0f) {
       const Spectrum actual_majorant_a =
           is_progressive ?
-              (is_scalar ? make_spectrum(fmaxf(sigma_max_s, reduce_max(coeff.sigma_t) * 0.5f)) :
-                           select(sigma_max > 0.0f,
-                                  max(sigma_max, coeff.sigma_t * 0.5f),
-                                  max(coeff.sigma_t, sigma_max))) :
+              (is_scalar ? make_spectrum(sigma_max_s) :
+                           select(sigma_max > 0.0f, sigma_max, max(coeff.sigma_t, sigma_max))) :
               (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
                            max(coeff.sigma_t, sigma_max));
       prob_s_b = volume_control_residual_prob_s(is_scalar,
@@ -2422,20 +2420,31 @@ ccl_device void volume_integrate_step_scattering(
   }
 
   /* Single shared free-flight weight computation for empty-point null, Branch B, and Standard.
-   * Non-bounding weight-window floor (0.5 * sigma_t) is strictly gated on per-octree
-   * VOLUME_DECOMP_PROGRESSIVE so OpenVDB octrees use exact bounding actual_majorant. */
+   * On progressive octrees (VOLUME_DECOMP_PROGRESSIVE), the candidate step dt and segment exit
+   * were sampled at rate sigma_max, so keeping actual_majorant == sigma_max (yielding signed
+   * null ratio (sigma_max - sigma_t) / sigma_max when sigma_t > sigma_max) is the unique
+   * unbiased null-scattering estimator. Only channels with sigma_max == 0 (never sampled) fall
+   * back to coeff.sigma_t. Subsequent steps immediately see the refined octree.sigma.max. */
   const Spectrum actual_majorant =
       is_progressive ?
-          (is_scalar ? make_spectrum(fmaxf(sigma_max_s, reduce_max(coeff.sigma_t) * 0.5f)) :
-                       select(sigma_max > 0.0f,
-                              max(sigma_max, coeff.sigma_t * 0.5f),
-                              max(coeff.sigma_t, sigma_max))) :
+          (is_scalar ? make_spectrum(sigma_max_s) :
+                       select(sigma_max > 0.0f, sigma_max, max(coeff.sigma_t, sigma_max))) :
           (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
                        max(coeff.sigma_t, sigma_max));
   float sigma_mis = is_scalar ? sigma_max_s : 1.0f;
   if (is_scalar) {
     const float am = reduce_max(actual_majorant);
     if (am != sigma_max_s) {
+      /* Standard null scattering uses the majorant as the rate parameter for distance sampling,
+       * thus the MC estimator is
+       *   <L> = T(t) / p(t) * (L_e + sigma_s * L_s + sigma_n * L)
+       *       = 1 / majorant * (L_e + sigma_s * L_s + sigma_n * L).
+       * If we use another rate parameter sigma for distance sampling, there is a scaling of
+       * majorant / sigma * exp(-(majorant - sigma) * t).
+       * NOTE: this is not really unbiased, because the scaling is only applied when we sample an
+       * event inside the segment, but in practice, if the majorant is reasonable (bounding
+       * non-progressive octrees), this doesn't happen too often and shouldn't affect the result
+       * much. */
       const float am_w = am * expf((sigma_max_s - am) * vstate.dt) / sigma_max_s;
       result.indirect_throughput *= am_w;
       if (track_direct) {
@@ -2634,10 +2643,9 @@ ccl_device_inline void volume_equiangular_direct_scatter(
       const bool is_progressive = (vstate.decomp_flags & VOLUME_DECOMP_PROGRESSIVE) != 0u;
       const Spectrum actual_majorant =
           is_progressive ?
-              (is_scalar ? make_spectrum(
-                               fmaxf(reduce_max(v_sigma_max), reduce_max(coeff.sigma_t) * 0.5f)) :
+              (is_scalar ? make_spectrum(reduce_max(v_sigma_max)) :
                            select(v_sigma_max > 0.0f,
-                                  max(v_sigma_max, coeff.sigma_t * 0.5f),
+                                  v_sigma_max,
                                   max(coeff.sigma_t, v_sigma_max))) :
               (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), reduce_max(v_sigma_max))) :
                            max(coeff.sigma_t, v_sigma_max));
