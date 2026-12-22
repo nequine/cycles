@@ -36,6 +36,7 @@ set(SRC
   integrator_tile_test.cpp
   kernel_camera_projection_test.cpp
   multilevel_instance_group_test.cpp
+  multilevel_kernel_eval_test.cpp
   render_graph_finalize_test.cpp
   scene_determinism_test.cpp
   util_aligned_malloc_test.cpp
@@ -171,4 +172,17 @@ if(NOT WITH_GTESTS)
     BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
   )
   add_test(NAME cycles_multilevel_instance_group_test COMMAND cycles_multilevel_instance_group_test)
+
+  add_executable(cycles_multilevel_kernel_eval_test multilevel_kernel_eval_test.cpp)
+  target_compile_definitions(cycles_multilevel_kernel_eval_test PRIVATE
+    CYCLES_MULTILEVEL_KERNEL_EVAL_STANDALONE_MAIN
+    GLOG_NO_ABBREVIATED_SEVERITIES=1
+    TBB_USE_DEBUG=$<CONFIG:DEBUG>
+  )
+  target_link_libraries(cycles_multilevel_kernel_eval_test PRIVATE cycles_kernel_cpu cycles_util ${TBB_LIBRARIES})
+  set_target_properties(cycles_multilevel_kernel_eval_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+  )
+  add_test(NAME cycles_multilevel_kernel_eval_test COMMAND cycles_multilevel_kernel_eval_test)
 endif()

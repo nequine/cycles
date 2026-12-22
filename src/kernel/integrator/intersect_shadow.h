@@ -66,8 +66,10 @@ ccl_device_forceinline int integrate_shadow_max_transparent_hits(KernelGlobals k
 #  ifndef __KERNEL_GPU__
 ccl_device int shadow_intersections_compare(const void *a, const void *b)
 {
-  const Intersection *isect_a = (const Intersection *)a;
-  const Intersection *isect_b = (const Intersection *)b;
+  const auto *isect_a = static_cast<const std::remove_extent_t<
+      decltype(IntegratorShadowStateCPU::shadow_isect)> *>(a);
+  const auto *isect_b = static_cast<const std::remove_extent_t<
+      decltype(IntegratorShadowStateCPU::shadow_isect)> *>(b);
 
   if (isect_a->t < isect_b->t) {
     return -1;
@@ -79,13 +81,17 @@ ccl_device int shadow_intersections_compare(const void *a, const void *b)
 }
 #  endif
 
-ccl_device_inline void sort_shadow_intersections(IntegratorShadowState state, uint num_hits)
+ccl_device_inline void sort_shadow_intersections(KernelGlobals kg,
+                                                 IntegratorShadowState state,
+                                                 uint num_hits)
 {
   kernel_assert(num_hits > 0);
 
 #  ifdef __KERNEL_GPU__
   /* Use bubble sort which has more friendly memory pattern on GPU. */
   bool swapped;
+  const bool sort_multilevel = (kernel_data.kernel_features &
+                                KERNEL_FEATURE_MULTILEVEL_INSTANCING) != 0;
   do {
     swapped = false;
     for (int j = 0; j < num_hits - 1; ++j) {
@@ -98,14 +104,25 @@ ccl_device_inline void sort_shadow_intersections(IntegratorShadowState state, ui
         integrator_state_read_shadow_isect(state, &tmp_j_1, j + 1);
         integrator_state_write_shadow_isect(state, &tmp_j_1, j);
         integrator_state_write_shadow_isect(state, &tmp_j, j + 1);
+        if (sort_multilevel) {
+          MultilevelInstancePath ml_j ccl_optional_struct_init;
+          MultilevelInstancePath ml_j_1 ccl_optional_struct_init;
+          integrator_state_read_shadow_isect_multilevel(kg, state, &ml_j, j);
+          integrator_state_read_shadow_isect_multilevel(kg, state, &ml_j_1, j + 1);
+          integrator_state_write_shadow_isect_multilevel(kg, state, &ml_j_1, j);
+          integrator_state_write_shadow_isect_multilevel(kg, state, &ml_j, j + 1);
+        }
         swapped = true;
       }
     }
     --num_hits;
   } while (swapped);
 #  else
-  Intersection *isect_array = (Intersection *)state->shadow_isect;
-  qsort(isect_array, num_hits, sizeof(Intersection), shadow_intersections_compare);
+  (void)kg;
+  qsort(state->shadow_isect,
+        num_hits,
+        sizeof(state->shadow_isect[0]),
+        shadow_intersections_compare);
 #  endif
 }
 
@@ -136,7 +153,7 @@ ccl_device bool integrate_intersect_shadow_transparent(KernelGlobals kg,
     const uint num_recorded_hits = min(num_hits, (uint)INTEGRATOR_SHADOW_ISECT_SIZE);
 
     if (num_recorded_hits > 0) {
-      sort_shadow_intersections(state, num_recorded_hits);
+      sort_shadow_intersections(kg, state, num_recorded_hits);
     }
 
     INTEGRATOR_STATE_WRITE(state, shadow_path, packed_num_hits) = num_hits;
@@ -156,7 +173,7 @@ ccl_device void integrator_intersect_shadow(KernelGlobals kg, IntegratorShadowSt
   /* Read ray from integrator state into local memory. */
   Ray ray ccl_optional_struct_init;
   integrator_state_read_shadow_ray(state, &ray);
-  integrator_state_read_shadow_ray_self(state, &ray);
+  integrator_state_read_shadow_ray_self(kg, state, &ray);
   /* Compute visibility. */
   const uint visibility = integrate_intersect_shadow_visibility(state);
 

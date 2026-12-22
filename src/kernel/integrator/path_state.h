@@ -106,6 +106,12 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, isect, object) = OBJECT_NONE;
   INTEGRATOR_STATE_WRITE(state, isect, prim) = PRIM_NONE;
   INTEGRATOR_STATE_WRITE(state, isect, type) = PRIMITIVE_NONE;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+    INTEGRATOR_STATE_WRITE(state, isect, inst_idx) = ml_none.inst_idx;
+    INTEGRATOR_STATE_WRITE(state, isect, inst_entries) = ml_none.inst_entries;
+    INTEGRATOR_STATE_WRITE(state, ray, self_instance_hash) = 0ull;
+  }
 
   if (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) {
     INTEGRATOR_STATE_ARRAY_WRITE(
@@ -125,7 +131,9 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
 
 #ifdef __LIGHT_LINKING__
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
-    INTEGRATOR_STATE_WRITE(state, path, mis_ray_object) = kernel_data.background.object_index;
+    const int bg_obj = kernel_data.background.object_index;
+    INTEGRATOR_STATE_WRITE(state, path, mis_ray_receiver_light_set) =
+        (bg_obj != OBJECT_NONE) ? kernel_data_fetch(objects, bg_obj).receiver_light_set : 0u;
   }
 #endif
 }

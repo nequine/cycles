@@ -10,6 +10,7 @@
 
 #include "kernel/globals.h"
 
+#include "kernel/bvh/util.h"
 #include "kernel/geom/curve_intersect.h"
 #include "kernel/geom/motion_triangle_shader.h"
 #include "kernel/geom/object.h"
@@ -61,6 +62,11 @@ ccl_device_inline
   sd->type = isect->type;
   sd->object = isect->object;
   sd->instance = isect->instance;
+  const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+  sd->inst_idx = ml_none.inst_idx;
+  sd->inst_entries = ml_none.inst_entries;
+  sd->receiver_light_set = multilevel_resolve_receiver_light_set(
+      kg, sd->object, sd->inst_entries, sd->inst_idx);
   sd->object_flag = kernel_data_fetch(object_flag, sd->object);
   sd->prim = isect->prim;
   sd->runtime_flag = 0;
@@ -172,6 +178,12 @@ ccl_device_inline void shader_setup_from_sample(KernelGlobals kg,
   /* primitive */
   sd->object = object;
   sd->instance = OBJECT_NONE;
+  const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+  sd->inst_idx = ml_none.inst_idx;
+  sd->inst_entries = ml_none.inst_entries;
+  sd->receiver_light_set = (sd->object != OBJECT_NONE) ?
+                               kernel_data_fetch(objects, sd->object).receiver_light_set :
+                               0u;
   /* Currently no access to bvh prim index for strand sd->prim. */
   sd->prim = prim;
   sd->u = u;
@@ -331,6 +343,10 @@ ccl_device void shader_setup_from_curve(KernelGlobals kg,
   /* Object */
   sd->object = object;
   sd->instance = OBJECT_NONE;
+  const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+  sd->inst_idx = ml_none.inst_idx;
+  sd->inst_entries = ml_none.inst_entries;
+  sd->receiver_light_set = kernel_data_fetch(objects, sd->object).receiver_light_set;
   sd->object_flag = kernel_data_fetch(object_flag, sd->object);
 #  ifdef __OBJECT_MOTION__
   shader_setup_object_transforms(kg, sd, sd->time);
@@ -414,6 +430,10 @@ ccl_device_inline void shader_setup_from_background(KernelGlobals kg,
 
   sd->object = OBJECT_NONE;
   sd->instance = OBJECT_NONE;
+  const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+  sd->inst_idx = ml_none.inst_idx;
+  sd->inst_entries = ml_none.inst_entries;
+  sd->receiver_light_set = 0u;
   sd->prim = PRIM_NONE;
   sd->type = PRIMITIVE_NONE;
   sd->u = 0.0f;
@@ -458,6 +478,10 @@ ccl_device_inline void shader_setup_from_volume(ccl_private ShaderData *ccl_rest
   /* TODO: fill relevant fields for texture coordinates. */
   sd->object = object;
   sd->instance = OBJECT_NONE;
+  const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+  sd->inst_idx = ml_none.inst_idx;
+  sd->inst_entries = ml_none.inst_entries;
+  sd->receiver_light_set = 0u;
   sd->prim = PRIM_NONE;
   sd->type = PRIMITIVE_VOLUME;
 

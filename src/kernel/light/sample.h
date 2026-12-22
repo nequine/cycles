@@ -298,6 +298,8 @@ ccl_device_inline void shadow_ray_setup(const ccl_private ShaderData *ccl_restri
   ray->self.prim = (skip_self) ? sd->prim : PRIM_NONE;
   ray->self.light_object = ls->object;
   ray->self.light_prim = ls->prim;
+  ray->self.instance_hash = (skip_self) ? multilevel_instance_hash(sd->inst_entries, sd->inst_idx) :
+                                          0ull;
 }
 
 /* Create shadow ray towards light sample. */

@@ -90,7 +90,7 @@ struct IntegratorSplitBranchCPU {
   uint8_t mnee;
   float optical_depth;
   float mis_ray_pdf;
-  int mis_ray_object;
+  uint mis_ray_receiver_light_set;
   packed_float3 mis_origin_n;
   float min_ray_pdf;
   float continuation_probability;
@@ -116,6 +116,8 @@ struct IntegratorSplitBranchCPU {
   int isect_object;
   int isect_instance;
   int isect_type;
+  uint4 isect_inst_idx;
+  uint2 isect_inst_entries;
 
   /* Spatial-hash guiding & ADRRS state */
   uint32_t guiding_current_cell_idx;

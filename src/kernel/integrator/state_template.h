@@ -50,8 +50,8 @@ KERNEL_STRUCT_MEMBER(path, float, optical_depth, KERNEL_FEATURE_PATH_TRACING)
  * zero and distance. Note that transparency and volume attenuation increase
  * the ray tmin but keep P unmodified so that this works. */
 KERNEL_STRUCT_MEMBER(path, float, mis_ray_pdf, KERNEL_FEATURE_PATH_TRACING)
-/* Object at last scatter point for light linking. */
-KERNEL_STRUCT_MEMBER(path, int, mis_ray_object, KERNEL_FEATURE_LIGHT_LINKING)
+/* Resolved receiver light set at last scatter point for light linking. */
+KERNEL_STRUCT_MEMBER(path, uint, mis_ray_receiver_light_set, KERNEL_FEATURE_LIGHT_LINKING)
 /* Normal at last scatter point for light tree. */
 KERNEL_STRUCT_MEMBER(path, packed_float3, mis_origin_n, KERNEL_FEATURE_PATH_TRACING)
 /* Filter glossy. */
@@ -98,6 +98,7 @@ KERNEL_STRUCT_MEMBER_PACKED(ray, float, dP, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(ray, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(ray, FloatCompressedOnGPU, time, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER(ray, float, previous_dt, KERNEL_FEATURE_LIGHT_TREE)
+KERNEL_STRUCT_MEMBER(ray, uint64_t, self_instance_hash, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
 KERNEL_STRUCT_END(ray)
 
 /*************************** Intersection result ******************************/
@@ -113,6 +114,8 @@ KERNEL_STRUCT_MEMBER_PACKED(isect, int, object, KERNEL_FEATURE_PATH_TRACING)
  * same position as Intersection::instance (state_util.h asserts the cast). */
 KERNEL_STRUCT_MEMBER_PACKED(isect, int, instance, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(isect, int, type, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_MEMBER(isect, uint4, inst_idx, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
+KERNEL_STRUCT_MEMBER(isect, uint2, inst_entries, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
 KERNEL_STRUCT_END(isect)
 
 /*************** Subsurface closure state for subsurface kernel ***************/

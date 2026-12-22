@@ -92,6 +92,7 @@ KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, int, self_light_object, KERNEL_FEATURE_P
 KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, int, self_light_prim, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, FloatCompressedOnGPU, time, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_MEMBER(shadow_ray, uint64_t, self_instance_hash, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
 KERNEL_STRUCT_END(shadow_ray)
 
 /*********************** Shadow Intersection result **************************/
@@ -107,6 +108,8 @@ KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, int, object, KERNEL_FEATURE_PATH_TRACIN
 /* Atelier packed instances (docs/cycles-instancing.md). */
 KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, int, instance, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, int, type, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, uint4, inst_idx, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
+KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, uint2, inst_entries, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
 KERNEL_STRUCT_END_ARRAY(shadow_isect,
                         INTEGRATOR_SHADOW_ISECT_SIZE_CPU,
                         INTEGRATOR_SHADOW_ISECT_SIZE_GPU)

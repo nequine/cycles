@@ -63,6 +63,9 @@ ccl_device bool svm_raycast(KernelGlobals kg,
   ray.self.prim = avoid_self_intersection ? sd->prim : PRIM_NONE;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
+  ray.self.instance_hash = avoid_self_intersection ?
+                               multilevel_instance_hash(sd->inst_entries, sd->inst_idx) :
+                               0ull;
   ray.dP = differential_zero_compact();
   ray.dD = differential_zero_compact();
 

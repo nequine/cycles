@@ -96,7 +96,7 @@ ccl_device_forceinline void integrator_state_read_shadow_ray(ConstIntegratorShad
 }
 
 ccl_device_forceinline void integrator_state_write_shadow_ray_self(
-    IntegratorShadowState state, const ccl_private Ray *ccl_restrict ray)
+    KernelGlobals kg, IntegratorShadowState state, const ccl_private Ray *ccl_restrict ray)
 {
   /* There is a bit of implicit knowledge about the way how the kernels are invoked and what the
    * state is actually storing. Special logic here is needed because the intersect_shadow kernel
@@ -131,10 +131,13 @@ ccl_device_forceinline void integrator_state_write_shadow_ray_self(
 
   INTEGRATOR_STATE_WRITE(state, shadow_ray, self_light_object) = ray->self.light_object;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, self_light_prim) = ray->self.light_prim;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    INTEGRATOR_STATE_WRITE(state, shadow_ray, self_instance_hash) = ray->self.instance_hash;
+  }
 }
 
 ccl_device_forceinline void integrator_state_read_shadow_ray_self(
-    ConstIntegratorShadowState state, ccl_private Ray *ccl_restrict ray)
+    KernelGlobals kg, ConstIntegratorShadowState state, ccl_private Ray *ccl_restrict ray)
 {
   ray->self.object = INTEGRATOR_STATE_ARRAY(
       state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, object);
@@ -142,6 +145,9 @@ ccl_device_forceinline void integrator_state_read_shadow_ray_self(
       state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, prim);
   ray->self.light_object = INTEGRATOR_STATE(state, shadow_ray, self_light_object);
   ray->self.light_prim = INTEGRATOR_STATE(state, shadow_ray, self_light_prim);
+  ray->self.instance_hash = (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) ?
+                                INTEGRATOR_STATE(state, shadow_ray, self_instance_hash) :
+                                0ull;
 }
 
 /* Intersection */
@@ -193,6 +199,31 @@ ccl_device_forceinline void integrator_state_read_isect(
   isect->v = INTEGRATOR_STATE(state, isect, v);
   isect->t = INTEGRATOR_STATE(state, isect, t);
 #endif
+}
+
+ccl_device_forceinline void integrator_state_write_isect_multilevel(
+    KernelGlobals kg,
+    IntegratorState state,
+    const ccl_private MultilevelInstancePath *ccl_restrict path)
+{
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    INTEGRATOR_STATE_WRITE(state, isect, inst_idx) = path->inst_idx;
+    INTEGRATOR_STATE_WRITE(state, isect, inst_entries) = path->inst_entries;
+  }
+}
+
+ccl_device_forceinline void integrator_state_read_isect_multilevel(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    ccl_private MultilevelInstancePath *ccl_restrict path)
+{
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    path->inst_idx = INTEGRATOR_STATE(state, isect, inst_idx);
+    path->inst_entries = INTEGRATOR_STATE(state, isect, inst_entries);
+  }
+  else {
+    *path = multilevel_instance_path_none();
+  }
 }
 
 #ifdef __VOLUME__
@@ -311,6 +342,33 @@ ccl_device_forceinline void integrator_state_read_shadow_isect(
   isect->u = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, u);
   isect->v = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, v);
   isect->t = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, t);
+}
+
+ccl_device_forceinline void integrator_state_write_shadow_isect_multilevel(
+    KernelGlobals kg,
+    IntegratorShadowState state,
+    const ccl_private MultilevelInstancePath *ccl_restrict path,
+    const int index)
+{
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, inst_idx) = path->inst_idx;
+    INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, inst_entries) = path->inst_entries;
+  }
+}
+
+ccl_device_forceinline void integrator_state_read_shadow_isect_multilevel(
+    KernelGlobals kg,
+    ConstIntegratorShadowState state,
+    ccl_private MultilevelInstancePath *ccl_restrict path,
+    const int index)
+{
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    path->inst_idx = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, inst_idx);
+    path->inst_entries = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, inst_entries);
+  }
+  else {
+    *path = multilevel_instance_path_none();
+  }
 }
 
 #ifdef __SHADOW_LINKING__
@@ -470,6 +528,7 @@ ccl_device_forceinline void integrator_state_read_mnee_ray(ConstIntegratorState 
   ray->self.prim = INTEGRATOR_STATE_ARRAY(shadow_state, shadow_isect, 1, type);
   ray->self.light_object = ls->object;
   ray->self.light_prim = ls->prim;
+  ray->self.instance_hash = 0ull;
 }
 
 ccl_device_forceinline Spectrum integrator_state_read_mnee_throughput(ConstIntegratorState state)

@@ -35,12 +35,12 @@ ccl_device_inline int light_link_receiver_nee(KernelGlobals kg, const ccl_privat
 {
 #ifdef __LIGHT_LINKING__
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING)) {
-    return OBJECT_NONE;
+    return 0;
   }
 
-  return sd->object;
+  return int(sd->receiver_light_set);
 #else
-  return OBJECT_NONE;
+  return 0;
 #endif
 }
 
@@ -48,17 +48,17 @@ ccl_device_inline int light_link_receiver_forward(KernelGlobals kg, IntegratorSt
 {
 #ifdef __LIGHT_LINKING__
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING)) {
-    return OBJECT_NONE;
+    return 0;
   }
 
-  return INTEGRATOR_STATE(state, path, mis_ray_object);
+  return int(INTEGRATOR_STATE(state, path, mis_ray_receiver_light_set));
 #else
-  return OBJECT_NONE;
+  return 0;
 #endif
 }
 
 ccl_device_inline bool light_link_object_match(KernelGlobals kg,
-                                               const int receiver,
+                                               const int receiver_light_set,
                                                const int emitter)
 {
 #ifdef __LIGHT_LINKING__
@@ -67,11 +67,10 @@ ccl_device_inline bool light_link_object_match(KernelGlobals kg,
   }
 
   kernel_assert(emitter != OBJECT_NONE);
-  kernel_assert(receiver != OBJECT_NONE);
 
+  const uint set = (receiver_light_set >= 0) ? uint(receiver_light_set) : 0u;
   const uint64_t set_membership = kernel_data_fetch(objects, emitter).light_set_membership;
-  const uint receiver_set = kernel_data_fetch(objects, receiver).receiver_light_set;
-  return ((uint64_t(1) << uint64_t(receiver_set)) & set_membership) != 0;
+  return ((uint64_t(1) << uint64_t(set)) & set_membership) != 0;
 #else
   return true;
 #endif

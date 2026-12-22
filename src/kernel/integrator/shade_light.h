@@ -118,7 +118,7 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
   /* Read intersection and ray. */
   Ray ray ccl_optional_struct_init;
   integrator_state_read_shadow_ray(state, &ray);
-  integrator_state_read_shadow_ray_self(state, &ray);
+  integrator_state_read_shadow_ray_self(kg, state, &ray);
 
   Intersection isect = {};
 #ifdef __SHADOW_LINKING__

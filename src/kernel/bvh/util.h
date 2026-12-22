@@ -150,11 +150,11 @@ ccl_device_forceinline int intersection_get_shader_flags(KernelGlobals kg,
   return kernel_data_fetch(shaders, (shader & SHADER_MASK)).flags;
 }
 
-ccl_device_forceinline int intersection_get_shader_from_isect_prim(KernelGlobals kg,
-                                                                   const int prim,
-                                                                   const int isect_type)
+ccl_device_forceinline uint intersection_get_raw_shader_from_isect_prim(KernelGlobals kg,
+                                                                        const int prim,
+                                                                        const int isect_type)
 {
-  int shader = 0;
+  uint shader = 0u;
 
   if (isect_type & PRIMITIVE_TRIANGLE) {
     shader = kernel_data_fetch(tri_shader, prim);
@@ -166,11 +166,119 @@ ccl_device_forceinline int intersection_get_shader_from_isect_prim(KernelGlobals
 #endif
 #ifdef __HAIR__
   else if (isect_type & PRIMITIVE_CURVE) {
-    shader = kernel_data_fetch(curves, prim).shader_id;
+    shader = uint(kernel_data_fetch(curves, prim).shader_id);
   }
 #endif
 
-  return shader & SHADER_MASK;
+  return shader;
+}
+
+ccl_device_forceinline int intersection_get_shader_from_isect_prim(KernelGlobals kg,
+                                                                   const int prim,
+                                                                   const int isect_type)
+{
+  return int(intersection_get_raw_shader_from_isect_prim(kg, prim, isect_type) &
+             uint(SHADER_MASK));
+}
+
+ccl_device_inline uint multilevel_resolve_shader(KernelGlobals kg,
+                                                 const uint prim_shader,
+                                                 const int object,
+                                                 const uint2 inst_entries,
+                                                 const uint4 inst_idx)
+{
+  if (inst_idx.x == INSTANCE_LEVEL_NONE) {
+    return prim_shader;
+  }
+
+  int weak_override = -1;
+  for (uint level = 0u; level < 4u; ++level) {
+    const uint local_idx = multilevel_get_inst_idx(inst_idx, level);
+    if (local_idx == INSTANCE_LEVEL_NONE) {
+      break;
+    }
+    const uint entry_id = multilevel_unpack_entry_id(inst_entries, level);
+    const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+
+    int level_shader = -1;
+    if (entry.shader_override_index >= 0) {
+      level_shader = entry.shader_override_index;
+    }
+    else if (entry.shader_override_index == -2) {
+      level_shader = kernel_data_fetch(instance_shader_overrides,
+                                       entry.shader_override_offset + local_idx);
+    }
+
+    if (level_shader >= 0) {
+      if (entry.flags & INSTANCE_ENTRY_STRONGER_SHADER) {
+        /* Outermost strong override wins immediately. */
+        return (prim_shader & ~uint(SHADER_MASK)) | (uint(level_shader) & uint(SHADER_MASK));
+      }
+      /* Track innermost weak override. */
+      weak_override = level_shader;
+    }
+  }
+
+  if (weak_override >= 0 && (kernel_data_fetch(object_flag, object) & SD_OBJECT_DEFAULT_SURFACE)) {
+    return (prim_shader & ~uint(SHADER_MASK)) | (uint(weak_override) & uint(SHADER_MASK));
+  }
+
+  return prim_shader;
+}
+
+ccl_device_inline uint multilevel_resolve_blocker_shadow_set(KernelGlobals kg,
+                                                             const int object,
+                                                             const uint2 inst_entries,
+                                                             const uint4 inst_idx)
+{
+  uint blocker_set = kernel_data_fetch(objects, object).blocker_shadow_set;
+  if (!kernel_data.bvh.have_multilevel_shadow_linking || inst_idx.x == INSTANCE_LEVEL_NONE) {
+    return blocker_set;
+  }
+
+  for (uint level = 0u; level < 4u; ++level) {
+    const uint local_idx = multilevel_get_inst_idx(inst_idx, level);
+    if (local_idx == INSTANCE_LEVEL_NONE) {
+      break;
+    }
+    const uint entry_id = multilevel_unpack_entry_id(inst_entries, level);
+    const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+    if (entry.flags & INSTANCE_ENTRY_OVERRIDE_SHADOW_SET) {
+      /* Innermost overriding level wins. */
+      blocker_set = entry.blocker_shadow_set;
+    }
+  }
+  return blocker_set;
+}
+
+ccl_device_inline uint multilevel_resolve_receiver_light_set(KernelGlobals kg,
+                                                             const int object,
+                                                             const uint2 inst_entries,
+                                                             const uint4 inst_idx)
+{
+  if (object == OBJECT_NONE) {
+    return 0u;
+  }
+  uint receiver_set = kernel_data_fetch(objects, object).receiver_light_set;
+  if (!(kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) ||
+      inst_idx.x == INSTANCE_LEVEL_NONE)
+  {
+    return receiver_set;
+  }
+
+  for (uint level = 0u; level < 4u; ++level) {
+    const uint local_idx = multilevel_get_inst_idx(inst_idx, level);
+    if (local_idx == INSTANCE_LEVEL_NONE) {
+      break;
+    }
+    const uint entry_id = multilevel_unpack_entry_id(inst_entries, level);
+    const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+    if (entry.flags & INSTANCE_ENTRY_OVERRIDE_LIGHT_SET) {
+      /* Innermost overriding level wins. */
+      receiver_set = entry.receiver_light_set;
+    }
+  }
+  return receiver_set;
 }
 
 ccl_device_forceinline int intersection_get_shader(
@@ -243,16 +351,20 @@ ccl_device_inline float3 intersection_curve_shadow_transparency(
 
 ccl_device_inline bool intersection_skip_self(const ccl_ray_data RaySelfPrimitives &self,
                                               const int object,
-                                              const int prim)
+                                              const int prim,
+                                              const uint64_t hit_instance_hash = 0ull)
 {
-  return (self.prim == prim) && (self.object == object);
+  return (self.prim == prim) && (self.object == object) &&
+         (self.instance_hash == hit_instance_hash);
 }
 
 ccl_device_inline bool intersection_skip_self_shadow(const ccl_ray_data RaySelfPrimitives &self,
                                                      const int object,
-                                                     const int prim)
+                                                     const int prim,
+                                                     const uint64_t hit_instance_hash = 0ull)
 {
-  return ((self.prim == prim) && (self.object == object)) ||
+  return ((self.prim == prim) && (self.object == object) &&
+          (self.instance_hash == hit_instance_hash)) ||
          ((self.light_prim == prim) && (self.light_object == object));
 }
 
@@ -274,9 +386,15 @@ ray_get_shadow_set_membership(KernelGlobals kg, const ccl_ray_data RaySelfPrimit
 }
 #endif
 
-ccl_device_inline bool intersection_skip_shadow_link(KernelGlobals kg,
-                                                     const ccl_ray_data RaySelfPrimitives &self,
-                                                     const int isect_object)
+ccl_device_inline bool intersection_skip_shadow_link(
+    KernelGlobals kg,
+    const ccl_ray_data RaySelfPrimitives &self,
+    const int isect_object,
+    const uint2 inst_entries = make_uint2(0u, 0u),
+    const uint4 inst_idx = make_uint4(INSTANCE_LEVEL_NONE,
+                                      INSTANCE_LEVEL_NONE,
+                                      INSTANCE_LEVEL_NONE,
+                                      INSTANCE_LEVEL_NONE))
 {
 #ifdef __SHADOW_LINKING__
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING)) {
@@ -288,27 +406,40 @@ ccl_device_inline bool intersection_skip_shadow_link(KernelGlobals kg,
     return false;
   }
 
-  const uint blocker_set = kernel_data_fetch(objects, isect_object).blocker_shadow_set;
+  const uint blocker_set = multilevel_resolve_blocker_shadow_set(
+      kg, isect_object, inst_entries, inst_idx);
   return ((uint64_t(1) << uint64_t(blocker_set)) & set_membership) == 0;
 #else
   return false;
 #endif
 }
 
-/* Check whether an intersection denoted by its object and primitive is to be skipped due to it
- * being already recoded.
+/* Check whether an intersection denoted by its object, primitive, and instance path hash is to be
+ * skipped due to it being already recoded.
  * The situation when primitive is already recoded happens when BVH spatial splits are used. */
-ccl_device_forceinline bool intersection_skip_shadow_already_recoded(IntegratorShadowState state,
-                                                                     const int object,
-                                                                     const int prim,
-                                                                     const uint num_hits)
+ccl_device_forceinline bool intersection_skip_shadow_already_recoded(
+    KernelGlobals kg,
+    IntegratorShadowState state,
+    const int object,
+    const int prim,
+    const uint num_hits,
+    const uint64_t hit_instance_hash = 0ull)
 {
   const uint num_recorded_hits = min(num_hits, INTEGRATOR_SHADOW_ISECT_SIZE);
+  const bool use_multilevel = (kernel_data.kernel_features &
+                               KERNEL_FEATURE_MULTILEVEL_INSTANCING) != 0;
   for (uint i = 0; i < num_recorded_hits; ++i) {
     const int isect_object = INTEGRATOR_STATE_ARRAY(state, shadow_isect, i, object);
     const int isect_prim = INTEGRATOR_STATE_ARRAY(state, shadow_isect, i, prim);
     if (object == isect_object && prim == isect_prim) {
-      return true;
+      if (!use_multilevel) {
+        return true;
+      }
+      const uint4 rec_inst_idx = INTEGRATOR_STATE_ARRAY(state, shadow_isect, i, inst_idx);
+      const uint2 rec_inst_entries = INTEGRATOR_STATE_ARRAY(state, shadow_isect, i, inst_entries);
+      if (multilevel_instance_hash(rec_inst_entries, rec_inst_idx) == hit_instance_hash) {
+        return true;
+      }
     }
   }
   return false;

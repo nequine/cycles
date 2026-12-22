@@ -3698,7 +3698,7 @@ ccl_device_forceinline void integrate_volume_direct_light(
 
   /* Write shadow ray and associated state to global memory. */
   integrator_state_write_shadow_ray(shadow_state, &ray);
-  integrator_state_write_shadow_ray_self(shadow_state, &ray);
+  integrator_state_write_shadow_ray_self(kg, shadow_state, &ray);
 
   /* Copy state from main path to shadow path. */
   const uint16_t bounce = INTEGRATOR_STATE(state, path, bounce);
@@ -3920,7 +3920,7 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
 
 #  ifdef __LIGHT_LINKING__
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
-    INTEGRATOR_STATE_WRITE(state, path, mis_ray_object) = sd->object;
+    INTEGRATOR_STATE_WRITE(state, path, mis_ray_receiver_light_set) = sd->receiver_light_set;
   }
 #  endif
 
@@ -4058,6 +4058,11 @@ ccl_device VolumeIntegrateEvent volume_integrate(KernelGlobals kg,
   /* FIXME: `object` is used for light linking. We read the bottom of the stack for simplicity, but
    * this does not work for overlapping volumes. */
   shader_setup_from_volume(&sd, ray, INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, object));
+#  ifdef __LIGHT_LINKING__
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) && sd.object != OBJECT_NONE) {
+    sd.receiver_light_set = kernel_data_fetch(objects, sd.object).receiver_light_set;
+  }
+#  endif
 
   /* Load random number state. */
   RNGState rng_state;
@@ -4096,6 +4101,11 @@ volume_integrate_ray_marching(KernelGlobals kg,
   /* FIXME: `object` is used for light linking. We read the bottom of the stack for simplicity, but
    * this does not work for overlapping volumes. */
   shader_setup_from_volume(&sd, ray, INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, object));
+#  ifdef __LIGHT_LINKING__
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) && sd.object != OBJECT_NONE) {
+    sd.receiver_light_set = kernel_data_fetch(objects, sd.object).receiver_light_set;
+  }
+#  endif
 
   /* Load random number state. */
   RNGState rng_state;

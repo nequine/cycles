@@ -631,10 +631,11 @@ struct differential {
 /* Ray */
 
 struct RaySelfPrimitives {
-  int prim;         /* Primitive the ray is starting from */
-  int object;       /* Instance prim is a part of */
-  int light_prim;   /* Light primitive */
-  int light_object; /* Light object */
+  int prim;               /* Primitive the ray is starting from */
+  int object;             /* Instance prim is a part of */
+  int light_prim;         /* Light primitive */
+  int light_object;       /* Light object */
+  uint64_t instance_hash; /* Multi-level instance path hash (0 for non-instanced) */
 };
 
 struct Ray {
@@ -664,6 +665,101 @@ struct Intersection {
   int instance;
   int type;
 };
+
+/* Multi-level instancing sentinel and companion hit path (stored separately from Intersection /
+ * packed_isect so Apple Silicon packed-state casts remain unchanged). */
+#define INSTANCE_LEVEL_NONE 0xFFFFFFFFu
+
+struct MultilevelInstancePath {
+  uint4 inst_idx;
+  uint2 inst_entries;
+};
+
+ccl_device_inline MultilevelInstancePath multilevel_instance_path_none()
+{
+  MultilevelInstancePath path;
+  path.inst_idx = make_uint4(
+      INSTANCE_LEVEL_NONE, INSTANCE_LEVEL_NONE, INSTANCE_LEVEL_NONE, INSTANCE_LEVEL_NONE);
+  path.inst_entries = make_uint2(0u, 0u);
+  return path;
+}
+
+ccl_device_inline uint multilevel_unpack_entry_id(const uint2 inst_entries, const uint level)
+{
+  const uint packed = (level < 2u) ? inst_entries.x : inst_entries.y;
+  return ((level & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
+}
+
+ccl_device_inline uint2 multilevel_pack_entry_id(uint2 inst_entries,
+                                                 const uint level,
+                                                 const uint entry_id)
+{
+  const uint masked = entry_id & 0xFFFFu;
+  if (level == 0u) {
+    inst_entries.x = (inst_entries.x & 0xFFFF0000u) | masked;
+  }
+  else if (level == 1u) {
+    inst_entries.x = (inst_entries.x & 0x0000FFFFu) | (masked << 16u);
+  }
+  else if (level == 2u) {
+    inst_entries.y = (inst_entries.y & 0xFFFF0000u) | masked;
+  }
+  else {
+    inst_entries.y = (inst_entries.y & 0x0000FFFFu) | (masked << 16u);
+  }
+  return inst_entries;
+}
+
+ccl_device_inline uint multilevel_get_inst_idx(const uint4 inst_idx, const uint level)
+{
+  if (level == 0u) {
+    return inst_idx.x;
+  }
+  if (level == 1u) {
+    return inst_idx.y;
+  }
+  if (level == 2u) {
+    return inst_idx.z;
+  }
+  return inst_idx.w;
+}
+
+ccl_device_inline uint4 multilevel_set_inst_idx(uint4 inst_idx,
+                                                const uint level,
+                                                const uint local_idx)
+{
+  if (level == 0u) {
+    inst_idx.x = local_idx;
+  }
+  else if (level == 1u) {
+    inst_idx.y = local_idx;
+  }
+  else if (level == 2u) {
+    inst_idx.z = local_idx;
+  }
+  else {
+    inst_idx.w = local_idx;
+  }
+  return inst_idx;
+}
+
+ccl_device_inline uint64_t multilevel_instance_hash(const uint2 inst_entries, const uint4 inst_idx)
+{
+  if (inst_idx.x == INSTANCE_LEVEL_NONE) {
+    return 0ull;
+  }
+  /* SplitMix64 finalizer over packed entry IDs and per-level instance indices. */
+  uint64_t h = uint64_t(inst_entries.x) | (uint64_t(inst_entries.y) << 32u);
+  const uint64_t a = uint64_t(inst_idx.x) | (uint64_t(inst_idx.y) << 32u);
+  const uint64_t b = uint64_t(inst_idx.z) | (uint64_t(inst_idx.w) << 32u);
+  h ^= a + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+  h ^= b + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+  h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ull;
+  h = (h ^ (h >> 27u)) * 0x94d049bb133111ebull;
+  h = h ^ (h >> 31u);
+  /* Reserve 0 for non-instanced hits. */
+  return (h == 0ull) ? 1ull : h;
+}
 
 /* On certain GPUs (Apple Silicon), splitting every integrator state field into its own separate
  * array can be detrimental for cache utilization. By enabling __INTEGRATOR_GPU_PACKED_STATE__, we
@@ -1135,6 +1231,11 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
   /* Atelier packed instances: index of the hit instance within a packed
    * prototype object (docs/cycles-instancing.md); OBJECT_NONE otherwise. */
   int instance;
+  /* Multi-level instance hit path (inst_idx[k] == INSTANCE_LEVEL_NONE terminates active path). */
+  uint4 inst_idx;
+  uint2 inst_entries;
+  /* Resolved receiver light set (innermost overriding level or object's receiver_light_set). */
+  uint receiver_light_set;
 
   /* motion blur sample time */
   float time;
@@ -1625,9 +1726,7 @@ struct KernelObject {
 };
 static_assert_align(KernelObject, 16);
 
-/* Multi-level instancing constants, entry flags, and device table row. */
-#define INSTANCE_LEVEL_NONE 0xFFFFFFFFu
-
+/* Multi-level instancing entry flags and device table row. */
 enum KernelInstanceEntryFlag : uint16_t {
   INSTANCE_ENTRY_NONE = 0u,
   INSTANCE_ENTRY_STRONGER_SHADER = (1u << 0),

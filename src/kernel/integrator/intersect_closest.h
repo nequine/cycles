@@ -384,6 +384,16 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
   ray.self.prim = last_isect_prim;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    MultilevelInstancePath last_ml_path ccl_optional_struct_init;
+    integrator_state_read_isect_multilevel(kg, state, &last_ml_path);
+    ray.self.instance_hash = multilevel_instance_hash(last_ml_path.inst_entries,
+                                                      last_ml_path.inst_idx);
+    INTEGRATOR_STATE_WRITE(state, ray, self_instance_hash) = ray.self.instance_hash;
+  }
+  else {
+    ray.self.instance_hash = 0ull;
+  }
   bool hit = scene_intersect(kg, &ray, visibility, &isect);
 
   /* TODO: remove this and do it in the various intersection functions instead. */

@@ -243,7 +243,7 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
 
   /* Write shadow ray and associated state to global memory. */
   integrator_state_write_shadow_ray(shadow_state, ray);
-  integrator_state_write_shadow_ray_self(shadow_state, ray);
+  integrator_state_write_shadow_ray_self(kg, shadow_state, ray);
 
   /* Copy state from main path to shadow path. */
   const Spectrum unlit_throughput = INTEGRATOR_STATE(state, path, throughput);
@@ -929,7 +929,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 
 #ifdef __LIGHT_LINKING__
     if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
-      INTEGRATOR_STATE_WRITE(state, path, mis_ray_object) = sd->object;
+      INTEGRATOR_STATE_WRITE(state, path, mis_ray_receiver_light_set) = sd->receiver_light_set;
     }
 #endif
   }
@@ -1032,6 +1032,8 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
   ray.self.prim = (skip_self) ? sd->prim : PRIM_NONE;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
+  ray.self.instance_hash = (skip_self) ? multilevel_instance_hash(sd->inst_entries, sd->inst_idx) :
+                                         0ull;
   ray.dP = differential_zero_compact();
   ray.dD = differential_zero_compact();
 
@@ -1046,7 +1048,7 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
 
   /* Write shadow ray and associated state to global memory. */
   integrator_state_write_shadow_ray(shadow_state, &ray);
-  integrator_state_write_shadow_ray_self(shadow_state, &ray);
+  integrator_state_write_shadow_ray_self(kg, shadow_state, &ray);
 
   /* Copy state from main path to shadow path. */
   const uint16_t bounce = INTEGRATOR_STATE(state, path, bounce);

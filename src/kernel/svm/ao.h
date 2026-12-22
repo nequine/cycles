@@ -77,6 +77,7 @@ ccl_device float svm_ao(
     ray.self.prim = sd->prim;
     ray.self.light_object = OBJECT_NONE;
     ray.self.light_prim = PRIM_NONE;
+    ray.self.instance_hash = multilevel_instance_hash(sd->inst_entries, sd->inst_idx);
     ray.dP = differential_zero_compact();
     ray.dD = differential_zero_compact();
 

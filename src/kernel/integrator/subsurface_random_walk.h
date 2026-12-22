@@ -555,6 +555,7 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   ray.dD = differential_zero_compact();
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
+  ray.self.instance_hash = 0ull;
 
   Spectrum sigma_t_org;
   Spectrum alpha;

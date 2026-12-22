@@ -553,12 +553,14 @@ bool OSLRenderServices::trace(TraceOpt &options,
   ray.self.prim = PRIM_NONE;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
+  ray.self.instance_hash = 0ull;
 
   if (ray.tmin == 0.0f) {
     /* avoid self-intersections */
     if (ray.P == sd->P) {
       ray.self.object = sd->object;
       ray.self.prim = sd->prim;
+      ray.self.instance_hash = multilevel_instance_hash(sd->inst_entries, sd->inst_idx);
     }
   }
 

@@ -80,7 +80,9 @@ ccl_device int shadow_linking_pick_mesh_intersection(KernelGlobals kg,
     /* Contribution from the lights past the default opaque blocker is accumulated
      * using the main path. */
     if (!(shader_flags & (SD_HAS_ONLY_VOLUME | SD_HAS_TRANSPARENT_SHADOW))) {
-      const uint blocker_set = kernel_data_fetch(objects, current_isect.object).blocker_shadow_set;
+      const MultilevelInstancePath current_ml_path = multilevel_instance_path_none();
+      const uint blocker_set = multilevel_resolve_blocker_shadow_set(
+          kg, current_isect.object, current_ml_path.inst_entries, current_ml_path.inst_idx);
       if (blocker_set == 0) {
         ray->tmax = current_isect.t;
         break;
@@ -192,6 +194,15 @@ ccl_device bool shadow_linking_intersect(KernelGlobals kg, IntegratorState state
   ray.self.object = INTEGRATOR_STATE(state, isect, object);
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    MultilevelInstancePath last_ml_path ccl_optional_struct_init;
+    integrator_state_read_isect_multilevel(kg, state, &last_ml_path);
+    ray.self.instance_hash = multilevel_instance_hash(last_ml_path.inst_entries,
+                                                      last_ml_path.inst_idx);
+  }
+  else {
+    ray.self.instance_hash = 0ull;
+  }
 
   Intersection isect ccl_optional_struct_init;
   if (!shadow_linking_pick_light_intersection(kg, state, &ray, &isect)) {

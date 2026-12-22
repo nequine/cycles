@@ -765,7 +765,7 @@ ccl_device_inline void adrrs_snapshot_cpu_state(KernelGlobals kg,
   dst->mnee = state->path.mnee;
   dst->optical_depth = state->path.optical_depth;
   dst->mis_ray_pdf = state->path.mis_ray_pdf;
-  dst->mis_ray_object = state->path.mis_ray_object;
+  dst->mis_ray_receiver_light_set = state->path.mis_ray_receiver_light_set;
   dst->mis_origin_n = state->path.mis_origin_n;
   dst->min_ray_pdf = state->path.min_ray_pdf;
   dst->continuation_probability = state->path.continuation_probability;
@@ -789,6 +789,8 @@ ccl_device_inline void adrrs_snapshot_cpu_state(KernelGlobals kg,
   dst->isect_object = state->isect.object;
   dst->isect_instance = state->isect.instance;
   dst->isect_type = state->isect.type;
+  dst->isect_inst_idx = state->isect.inst_idx;
+  dst->isect_inst_entries = state->isect.inst_entries;
 
   dst->guiding_current_cell_idx = state->guiding.current_cell_idx;
   dst->guiding_prev_cell_idx = state->guiding.prev_cell_idx;
@@ -843,7 +845,7 @@ ccl_device_inline void adrrs_restore_cpu_state(KernelGlobals kg,
   state->path.mnee = src->mnee;
   state->path.optical_depth = src->optical_depth;
   state->path.mis_ray_pdf = src->mis_ray_pdf;
-  state->path.mis_ray_object = src->mis_ray_object;
+  state->path.mis_ray_receiver_light_set = src->mis_ray_receiver_light_set;
   state->path.mis_origin_n = src->mis_origin_n;
   state->path.min_ray_pdf = src->min_ray_pdf;
   state->path.continuation_probability = src->continuation_probability;
@@ -867,6 +869,8 @@ ccl_device_inline void adrrs_restore_cpu_state(KernelGlobals kg,
   state->isect.object = src->isect_object;
   state->isect.instance = src->isect_instance;
   state->isect.type = src->isect_type;
+  state->isect.inst_idx = src->isect_inst_idx;
+  state->isect.inst_entries = src->isect_inst_entries;
 
   state->guiding.current_cell_idx = src->guiding_current_cell_idx;
   state->guiding.prev_cell_idx = src->guiding_prev_cell_idx;

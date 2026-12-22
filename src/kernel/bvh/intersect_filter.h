@@ -134,9 +134,19 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
     ccl_ray_data BVHShadowAllPayload &ccl_restrict payload,
     const ccl_ray_data RaySelfPrimitives &ccl_restrict ray_self,
     const uint ray_visibility,
-    const Intersection isect)
+    const Intersection isect,
+    const uint2 inst_entries = make_uint2(0u, 0u),
+    const uint4 inst_idx = make_uint4(INSTANCE_LEVEL_NONE,
+                                      INSTANCE_LEVEL_NONE,
+                                      INSTANCE_LEVEL_NONE,
+                                      INSTANCE_LEVEL_NONE))
 
 {
+  const uint64_t hit_instance_hash = (kernel_data.kernel_features &
+                                      KERNEL_FEATURE_MULTILEVEL_INSTANCING) ?
+                                         multilevel_instance_hash(inst_entries, inst_idx) :
+                                         0ull;
+
 #if defined(__VISIBILITY_FLAG__)
   if constexpr ((perform_intersection_tests & ISECT_TEST_VISIBILITY_FLAG) != 0) {
     if ((kernel_data_fetch(objects, isect.object).visibility & ray_visibility) == 0) {
@@ -147,14 +157,14 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
 
 #if defined(__SHADOW_LINKING__)
   if constexpr ((perform_intersection_tests & ISECT_TEST_SHADOW_LINKING) != 0) {
-    if (intersection_skip_shadow_link(kg, ray_self, isect.object)) {
+    if (intersection_skip_shadow_link(kg, ray_self, isect.object, inst_entries, inst_idx)) {
       return true;
     }
   }
 #endif
 
   if constexpr ((perform_intersection_tests & ISECT_TEST_SELF_SHADOW) != 0) {
-    if (intersection_skip_self_shadow(ray_self, isect.object, isect.prim)) {
+    if (intersection_skip_self_shadow(ray_self, isect.object, isect.prim, hit_instance_hash)) {
       return true;
     }
   }
@@ -167,7 +177,14 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
   /* Detect if this surface has a shader with transparent shadows. */
   /* TODO: optimize so primitive visibility flag indicates if the primitive has a transparent
    * shadow shader? */
-  const int shader_flags = intersection_get_shader_flags(kg, isect.prim, isect.type);
+  const uint prim_shader = intersection_get_raw_shader_from_isect_prim(
+      kg, isect.prim, isect.type);
+  const uint resolved_shader = (kernel_data.kernel_features &
+                                KERNEL_FEATURE_MULTILEVEL_INSTANCING) ?
+                                   multilevel_resolve_shader(
+                                       kg, prim_shader, isect.object, inst_entries, inst_idx) :
+                                   prim_shader;
+  const int shader_flags = kernel_data_fetch(shaders, (resolved_shader & uint(SHADER_MASK))).flags;
   if ((shader_flags & SD_HAS_TRANSPARENT_SHADOW) == 0) {
     /* No transparent shadows for the shader, all light is blocked, and we can stop immediately. */
     payload.throughput = zero_float3();
@@ -193,7 +210,7 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
   if constexpr ((enabled_primitive_types & (PRIMITIVE_ALL & ~PRIMITIVE_CURVE)) != 0) {
     if ((isect.type & PRIMITIVE_CURVE) == 0) {
       if (intersection_skip_shadow_already_recoded(
-              state, isect.object, isect.prim, num_recorded_hits))
+              kg, state, isect.object, isect.prim, num_recorded_hits, hit_instance_hash))
       {
         return true;
       }
@@ -242,6 +259,13 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
     constexpr uint max_record_hits = INTEGRATOR_SHADOW_ISECT_SIZE;
     if (num_recorded_hits <= max_record_hits || isect.t < payload.max_record_isect_t) {
       integrator_state_write_shadow_isect(state, &isect, payload.record_isect_index);
+      if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+        MultilevelInstancePath ml_path;
+        ml_path.inst_idx = inst_idx;
+        ml_path.inst_entries = inst_entries;
+        integrator_state_write_shadow_isect_multilevel(
+            kg, state, &ml_path, payload.record_isect_index);
+      }
 
       if (num_recorded_hits >= max_record_hits) {
         /* If the maximum number of hits is reached, find the furthest intersection to replace it
