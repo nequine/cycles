@@ -125,6 +125,7 @@ class BVHMetal : public BVH {
 
  private:
   bool is_instance_group_ = false;
+  bool null_BLAS_extended_limits_ = false;
   const CompiledInstancePlan *instance_plan_ = nullptr;
   const CompiledInstanceGroup *instance_group_ = nullptr;
 
@@ -140,6 +141,9 @@ class BVHMetal : public BVH {
   void clear_instance_entry_tracking();
   API_AVAILABLE(macos(11.0))
   id<MTLAccelerationStructure> make_null_BLAS(id<MTLDevice> mtl_device, id<MTLCommandQueue> queue);
+  API_AVAILABLE(macos(11.0))
+  id<MTLAccelerationStructure> ensure_null_BLAS(id<MTLDevice> mtl_device,
+                                                id<MTLCommandQueue> queue);
   API_AVAILABLE(macos(11.0))
   static const BVHMetal *resolve_entry_bvh(const CompiledInstanceEntry &entry);
   bool entry_matches_recorded(const CompiledInstanceEntry &entry,

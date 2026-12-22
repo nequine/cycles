@@ -392,6 +392,7 @@ TEST(BVHMetalPolicy, MultiEntryIASUserIDAndInstanceOffsetRoundTrip)
   for (const EntrySpec &e : entries) {
     const uint32_t encoded = encode_metal_multilevel_user_id(e.entry_id);
     EXPECT_TRUE(is_metal_multilevel_user_id(encoded));
+    EXPECT_FALSE(is_metal_multilevel_wrapper_user_id(encoded));
     EXPECT_EQ(encoded, (kMetalRTMultilevelUserIDFlag | (e.entry_id & 0xFFFFu)));
     EXPECT_EQ(decode_metal_multilevel_entry_id(encoded), e.entry_id);
 
@@ -402,6 +403,11 @@ TEST(BVHMetalPolicy, MultiEntryIASUserIDAndInstanceOffsetRoundTrip)
                 local);
     }
   }
+
+  const uint32_t wrapper_id = encode_metal_multilevel_wrapper_user_id();
+  EXPECT_TRUE(is_metal_multilevel_user_id(wrapper_id));
+  EXPECT_TRUE(is_metal_multilevel_wrapper_user_id(wrapper_id));
+  EXPECT_FALSE(is_metal_multilevel_wrapper_user_id(0u));
 }
 
 CCL_NAMESPACE_END

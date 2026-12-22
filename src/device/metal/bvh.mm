@@ -5,6 +5,7 @@
 #ifdef WITH_METAL
 
 #  include <algorithm>
+#  include <atomic>
 #  include <chrono>
 #  include <cstring>
 #  include <thread>
@@ -262,6 +263,19 @@ const BVHMetal *BVHMetal::resolve_entry_bvh(const CompiledInstanceEntry &entry)
   if (!geom || !geom->bvh) {
     return nullptr;
   }
+  if (geom->geometry_type != Geometry::MESH) {
+    /* MetalRT InstanceGroup v1 supports Geometry::MESH leaves only; mask out
+     * non-mesh leaves (hair, pointcloud, volume) and substitute null_BLAS. */
+    static std::atomic<uint32_t> s_warned_geom_types{0u};
+    const uint32_t type_bit = 1u << uint32_t(geom->geometry_type & 31);
+    if ((s_warned_geom_types.fetch_or(type_bit, std::memory_order_relaxed) & type_bit) == 0u) {
+      LOG_WARNING << "MetalRT InstanceGroup v1 supports Geometry::MESH leaves only; masking out "
+                     "non-mesh leaf geometry '"
+                  << geom->name << "' (entry_id=" << entry.entry_id
+                  << ", geometry_type=" << int(geom->geometry_type) << ").";
+    }
+    return nullptr;
+  }
   return static_cast<const BVHMetal *>(geom->bvh.get());
 }
 
@@ -339,7 +353,9 @@ bool BVHMetal::entry_structure_matches(const CompiledInstanceGroup &group) const
     return false;
   }
   for (size_t i = 0; i < group.entries.size(); ++i) {
-    if (!entry_matches_recorded(group.entries[i], i, false, false)) {
+    /* Check child AS handles because out-of-place refit/rebuild produces new
+     * id<MTLAccelerationStructure> pointers that must trigger a parent rebuild. */
+    if (!entry_matches_recorded(group.entries[i], i, true, false)) {
       return false;
     }
   }
@@ -373,8 +389,18 @@ bool BVHMetal::root_entry_structure_matches(const CompiledInstancePlan &plan) co
       continue;
     }
     if (is_referenced_as_child[gi]) {
+      const InstanceGroup *src_group = cg.source;
+      const BVHMetal *group_bvh = (src_group && src_group->bvh) ?
+                                      static_cast<const BVHMetal *>(src_group->bvh.get()) :
+                                      nullptr;
+      const void *child_as = (group_bvh != nullptr && group_bvh->accel_struct != nil) ?
+                                 (const void *)group_bvh->accel_struct :
+                                 nullptr;
+      const uint8_t should_attach = (child_as != nullptr) ? 1u : 0u;
       if (slot_index >= entry_ids_.size() || entry_is_wrapper_[slot_index] == 0 ||
-          entry_ids_[slot_index] != uint32_t(gi) || entry_counts_[slot_index] != 1u)
+          entry_ids_[slot_index] != uint32_t(gi) || entry_counts_[slot_index] != 1u ||
+          entry_is_attached_[slot_index] != should_attach ||
+          entry_child_as_[slot_index] != child_as)
       {
         return false;
       }
@@ -382,7 +408,7 @@ bool BVHMetal::root_entry_structure_matches(const CompiledInstancePlan &plan) co
     }
     else {
       for (const CompiledInstanceEntry &ce : cg.entries) {
-        if (!entry_matches_recorded(ce, slot_index, false, false)) {
+        if (!entry_matches_recorded(ce, slot_index, true, false)) {
           return false;
         }
         slot_index++;
@@ -444,6 +470,26 @@ id<MTLAccelerationStructure> BVHMetal::make_null_BLAS(id<MTLDevice> mtl_device,
   [sizeBuf release];
 
   return null_as;
+}
+
+API_AVAILABLE(macos(11.0))
+id<MTLAccelerationStructure> BVHMetal::ensure_null_BLAS(id<MTLDevice> mtl_device,
+                                                        id<MTLCommandQueue> queue)
+{
+  if (null_BLAS != nil && null_BLAS_extended_limits_ != extended_limits) {
+    if (device != nullptr) {
+      static_cast<MetalDevice *>(device)->defer_release(null_BLAS);
+    }
+    else {
+      [null_BLAS release];
+    }
+    null_BLAS = nil;
+  }
+  if (null_BLAS == nil) {
+    null_BLAS = make_null_BLAS(mtl_device, queue);
+    null_BLAS_extended_limits_ = extended_limits;
+  }
+  return null_BLAS;
 }
 
 bool BVHMetal::build_BLAS_mesh(Progress &progress,
@@ -1655,6 +1701,22 @@ static uint32_t compute_metal_instance_mask(const uint32_t visibility, const boo
   return (mask == 0u) ? 0xFFu : mask;
 }
 
+static Transform evaluate_static_entry_transform(const Transform *src_tfms,
+                                                 const uint32_t src_steps)
+{
+  if (src_steps <= 1u) {
+    return src_tfms[0];
+  }
+  /* When motion blur is disabled, Cycles sets ray->time = 0.5f and shading
+   * evaluates transform_motion_array_interpolate() at 0.5f for motion-authored
+   * InstanceGroup entries. Match that exact midpoint transform in static IASes. */
+  array<DecomposedTransform> decomp(src_steps);
+  transform_motion_decompose(decomp.data(), src_tfms, src_steps);
+  Transform tfm;
+  transform_motion_array_interpolate(&tfm, decomp.data(), int(src_steps), 0.5f);
+  return tfm;
+}
+
 static void write_entry_instance_descriptors(
     const CompiledInstanceEntry &ce,
     const uint32_t user_id,
@@ -1745,7 +1807,9 @@ static void write_entry_instance_descriptors(
         desc.mask = mask;
         desc.intersectionFunctionTableOffset = 0;
         desc.options = MTLAccelerationStructureInstanceOptionOpaque;
-        write_transposed_transform((float *)&desc.transformationMatrix, ce.transforms[inst]);
+        const Transform *src_tfms = ce.transforms.data() + inst * src_steps;
+        write_transposed_transform((float *)&desc.transformationMatrix,
+                                   evaluate_static_entry_transform(src_tfms, src_steps));
       }
     }
   };
@@ -1855,7 +1919,8 @@ bool BVHMetal::build_group(Progress &progress,
                                  (num_motion_transforms == last_ias_motion_count) &&
                                  (use_instance_motion == last_ias_use_motion) &&
                                  (effective_pcmi == last_ias_use_pcmi) &&
-                                 (extended_limits == last_ias_extended_limits);
+                                 (extended_limits == last_ias_extended_limits) &&
+                                 entry_structure_matches(group);
     const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
         num_ias_instances,
         static_cast<BVHType>(params.bvh_type),
@@ -1988,11 +2053,8 @@ bool BVHMetal::build_group(Progress &progress,
         }
       }
       else {
-        if (!null_BLAS) {
-          null_BLAS = make_null_BLAS(mtl_device, queue);
-        }
-        target_as = null_BLAS;
-        add_unique_blas(null_BLAS);
+        target_as = ensure_null_BLAS(mtl_device, queue);
+        add_unique_blas(target_as);
       }
 
       const uint32_t accel_struct_index = get_child_index(target_as);
@@ -2184,13 +2246,14 @@ bool BVHMetal::build_TLAS(Progress &progress,
   g_bvh_build_throttler.wait_for_all();
 
   root_entry_ias_bases.clear();
-  clear_instance_entry_tracking();
 
   const CompiledInstancePlan *active_plan = (instance_plan_ != nullptr &&
                                              instance_plan_->total_entry_count > 0 &&
                                              instance_plan_->max_depth <= MAX_INSTANCE_LEVELS) ?
                                                 instance_plan_ :
                                                 nullptr;
+  const bool root_ml_structure_matches = (active_plan == nullptr) ||
+                                         root_entry_structure_matches(*active_plan);
   vector<uint8_t> is_referenced_as_child;
   if (active_plan != nullptr) {
     is_referenced_as_child = compute_referenced_as_child_groups(*active_plan);
@@ -2304,7 +2367,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
                                (num_motion_transforms == last_ias_motion_count) &&
                                (use_instance_motion == last_ias_use_motion) &&
                                (effective_pcmi == last_ias_use_pcmi) &&
-                               (extended_limits == last_ias_extended_limits);
+                               (extended_limits == last_ias_extended_limits) &&
+                               root_ml_structure_matches;
   const MetalTLASBuildPolicy policy = compute_metal_tlas_build_policy(
       num_tlas_instances,
       static_cast<BVHType>(params.bvh_type),
@@ -2446,6 +2510,7 @@ bool BVHMetal::build_TLAS(Progress &progress,
   uint32_t instance_index = 0;
   uint32_t motion_transform_index = 0;
 
+  clear_instance_entry_tracking();
   blas_array.clear();
   blas_array.reserve(num_instances);
 
@@ -2458,17 +2523,15 @@ bool BVHMetal::build_TLAS(Progress &progress,
       /* Preserve blas_array[ob->index] for local intersection on leaf prototypes,
        * while emitting a masked-out null_BLAS placeholder in the root TLAS so the
        * prototype is never double-attached and regular root instance_ids remain aligned. */
-      if (!null_BLAS) {
-        null_BLAS = make_null_BLAS(mtl_device, queue);
-      }
+      id<MTLAccelerationStructure> null_as = ensure_null_BLAS(mtl_device, queue);
       if (blas && blas->accel_struct) {
         blas_array.push_back(blas->accel_struct);
         add_unique_blas(blas->accel_struct);
       }
       else {
-        blas_array.push_back(null_BLAS);
+        blas_array.push_back(null_as);
       }
-      add_unique_blas(null_BLAS);
+      add_unique_blas(null_as);
       const uint32_t accel_struct_index = (uint32_t)get_blas_index(nullptr);
       const int currIndex = instance_index++;
       if (use_instance_motion) {
@@ -2509,11 +2572,9 @@ bool BVHMetal::build_TLAS(Progress &progress,
 
       /* Workaround for issue in macOS <= 14.1: Insert degenerate BLAS instead of zero-filling
        * the descriptor. */
-      if (!null_BLAS) {
-        null_BLAS = make_null_BLAS(mtl_device, queue);
-      }
-      blas_array.push_back(null_BLAS);
-      add_unique_blas(null_BLAS);
+      id<MTLAccelerationStructure> null_as = ensure_null_BLAS(mtl_device, queue);
+      blas_array.push_back(null_as);
+      add_unique_blas(null_as);
     }
     else {
       blas_array.push_back(blas->accel_struct);
@@ -2634,10 +2695,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
       if (have_packed && ob->is_packed()) {
         /* Prototype slot in [0..objects.size()-1] is a masked-out placeholder;
          * actual instances live at [packed_tlas_offset + ob->instance_offset ..]. */
-        if (!null_BLAS) {
-          null_BLAS = make_null_BLAS(mtl_device, queue);
-        }
-        add_unique_blas(null_BLAS);
+        id<MTLAccelerationStructure> null_as = ensure_null_BLAS(mtl_device, queue);
+        add_unique_blas(null_as);
         desc.accelerationStructureIndex = get_blas_index(nullptr);
         desc.userID = 0;
         desc.mask = 0;
@@ -2679,10 +2738,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
                                  static_cast<const BVHMetal *>(geom->bvh.get()) :
                                  nullptr;
       const bool traceable = ob->attach_to_root && blas && blas->accel_struct && ob->is_traceable();
-      if (!traceable && !null_BLAS) {
-        null_BLAS = make_null_BLAS(mtl_device, queue);
-      }
-      add_unique_blas(traceable ? blas->accel_struct : null_BLAS);
+      id<MTLAccelerationStructure> null_as = traceable ? nil : ensure_null_BLAS(mtl_device, queue);
+      add_unique_blas(traceable ? blas->accel_struct : null_as);
       const uint32_t accel_struct_index = get_blas_index(traceable ? blas : nullptr);
 
       const uint32_t vis = ob->visibility_for_tracing();
@@ -2741,11 +2798,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
           }
         }
         else {
-          if (!null_BLAS) {
-            null_BLAS = make_null_BLAS(mtl_device, queue);
-          }
-          target_as = null_BLAS;
-          add_unique_blas(null_BLAS);
+          target_as = ensure_null_BLAS(mtl_device, queue);
+          add_unique_blas(target_as);
         }
 
         const uint32_t accel_struct_index = (uint32_t)get_child_index(target_as);
@@ -2822,11 +2876,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
           }
         }
         else {
-          if (!null_BLAS) {
-            null_BLAS = make_null_BLAS(mtl_device, queue);
-          }
-          target_as = null_BLAS;
-          add_unique_blas(null_BLAS);
+          target_as = ensure_null_BLAS(mtl_device, queue);
+          add_unique_blas(target_as);
         }
 
         const uint32_t accel_struct_index = (uint32_t)get_child_index(target_as);
