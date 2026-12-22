@@ -34,6 +34,11 @@ KERNEL_DATA_ARRAY(int, sss_group_geom_object)
 /* Atelier packed instances (docs/cycles-instancing.md). */
 KERNEL_DATA_ARRAY(Transform, instance_tfm)
 KERNEL_DATA_ARRAY(Transform, instance_itfm)
+/* Multi-level instancing tables (0 B when KERNEL_FEATURE_MULTILEVEL_INSTANCING is off). */
+KERNEL_DATA_ARRAY(KernelInstanceEntry, instance_entries)
+KERNEL_DATA_ARRAY(DecomposedTransform, instance_motion)
+KERNEL_DATA_ARRAY(Transform, instance_motion_pass)
+KERNEL_DATA_ARRAY(int, instance_shader_overrides)
 
 /* cameras */
 KERNEL_DATA_ARRAY(DecomposedTransform, camera_motion)

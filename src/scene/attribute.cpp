@@ -371,6 +371,11 @@ size_t Attribute::element_size(Geometry *geom,
     case ATTR_ELEMENT_VOXEL:
       size = 1;
       break;
+    case ATTR_ELEMENT_INSTANCE_ARRAY:
+      /* Length is authored per InstanceEntry via Attribute::resize(N) / add_shared(),
+       * not derived from Geometry. */
+      size = 0;
+      break;
     case ATTR_ELEMENT_VERTEX:
     case ATTR_ELEMENT_VERTEX_NORMAL:
       if (geom->is_mesh() || geom->is_volume()) {

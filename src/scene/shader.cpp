@@ -6,6 +6,7 @@
 
 #include "scene/background.h"
 #include "scene/camera.h"
+#include "scene/instance_group.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
@@ -521,6 +522,25 @@ int ShaderManager::get_shader_id(const Shader *shader, bool smooth)
   return id;
 }
 
+static void collect_instance_override_shaders(const Scene *scene, unordered_set<Shader *> &out)
+{
+  for (const InstanceGroup *group : scene->instance_groups) {
+    if (!group) {
+      continue;
+    }
+    for (const InstanceEntry &entry : group->entries) {
+      if (entry.group_shader_override != nullptr) {
+        out.insert(entry.group_shader_override);
+      }
+      for (Shader *sh : entry.instance_shader_overrides) {
+        if (sh != nullptr) {
+          out.insert(sh);
+        }
+      }
+    }
+  }
+}
+
 void ShaderManager::device_update_pre(Device * /*device*/,
                                       DeviceScene *dscene,
                                       Scene *scene,
@@ -530,6 +550,30 @@ void ShaderManager::device_update_pre(Device * /*device*/,
    * After this we'll know the kernel features actually used, to load the kernels. */
   if (!need_update()) {
     return;
+  }
+
+  /* Mark shaders referenced by InstanceGroup overrides as used so they are compiled
+   * and contribute to kernel feature flags, without leaking references across updates. */
+  {
+    unordered_set<Shader *> active_overrides;
+    collect_instance_override_shaders(scene, active_overrides);
+    for (Shader *shader : active_overrides) {
+      if (tracked_override_shaders_.insert(shader).second) {
+        shader->reference();
+      }
+    }
+    for (auto it = tracked_override_shaders_.begin(); it != tracked_override_shaders_.end();) {
+      Shader *shader = *it;
+      if (!active_overrides.contains(shader)) {
+        if (shader->reference_count() > 0) {
+          shader->dereference();
+        }
+        it = tracked_override_shaders_.erase(it);
+      }
+      else {
+        ++it;
+      }
+    }
   }
 
   uint id = 0;
@@ -760,6 +804,13 @@ void ShaderManager::device_update_common(Device * /*device*/,
 
 void ShaderManager::device_free_common(Device * /*device*/, DeviceScene *dscene, Scene *scene)
 {
+  if (scene->shaders.empty()) {
+    /* Scene::free_memory() cleared scene->shaders before calling device_free(); drop pointers
+     * without dereferencing. During SVMShaderManager::device_update_specific(), scene->shaders
+     * is non-empty and active override references must remain alive for compilation. */
+    tracked_override_shaders_.clear();
+  }
+
   for (auto &entry : bsdf_tables) {
     scene->lookup_tables->remove_table(&entry.second);
   }
@@ -893,9 +944,11 @@ uint64_t ShaderManager::get_graph_kernel_features(ShaderGraph *graph)
 uint64_t ShaderManager::get_kernel_features(Scene *scene)
 {
   uint64_t kernel_features = KERNEL_FEATURE_NODE_BSDF | KERNEL_FEATURE_NODE_EMISSION;
+  unordered_set<Shader *> override_shaders;
+  collect_instance_override_shaders(scene, override_shaders);
   for (int i = 0; i < scene->shaders.size(); i++) {
     Shader *shader = scene->shaders[i];
-    if (!shader->reference_count()) {
+    if (!shader->reference_count() && !override_shaders.contains(shader)) {
       continue;
     }
 

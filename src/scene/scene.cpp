@@ -641,6 +641,28 @@ void Scene::update_kernel_features()
     }
   }
 
+  if (!instance_groups.empty()) {
+    object_manager->ensure_compiled_instance_plan(this);
+    const CompiledInstancePlan &plan = object_manager->compiled_instance_plan();
+    if (plan.total_entry_count > 0) {
+      kernel_features |= KERNEL_FEATURE_MULTILEVEL_INSTANCING;
+      if (use_motion && plan.has_multilevel_motion) {
+        kernel_features |= KERNEL_FEATURE_OBJECT_MOTION;
+      }
+      if (plan.has_shadow_linking_overrides) {
+        kernel_features |= KERNEL_FEATURE_SHADOW_LINKING;
+      }
+      for (const CompiledInstanceGroup &cg : plan.groups) {
+        for (const CompiledInstanceEntry &ce : cg.entries) {
+          if (ce.has_receiver_light_set_override) {
+            kernel_features |= KERNEL_FEATURE_LIGHT_LINKING;
+            break;
+          }
+        }
+      }
+    }
+  }
+
   dscene.data.integrator.use_caustics = false;
   if (device->info.has_mnee() && has_caustics_caster && has_caustics_receiver &&
       has_caustics_light)

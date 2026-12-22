@@ -809,6 +809,9 @@ enum AttributeElement {
   ATTR_ELEMENT_IS_NORMAL = (1 << 9),
   ATTR_ELEMENT_IS_BYTE = (1 << 10),
 
+  /* Per-instance primvar array stored on an InstanceEntry (length N). */
+  ATTR_ELEMENT_INSTANCE_ARRAY = (1 << 11),
+
   /* Only these combinations are supported by the kernel and can be
    * created on geometry. */
   ATTR_ELEMENT_VERTEX_NORMAL = ATTR_ELEMENT_VERTEX | ATTR_ELEMENT_IS_NORMAL,
@@ -1076,6 +1079,12 @@ enum ShaderDataObjectFlag : uint {
    * Only hits against such objects honor the Embree instance-array
    * instPrimID as a per-instance identity. */
   SD_OBJECT_PACKED_INSTANCES = (1u << 13),
+  /* Object fell back to Scene::default_surface (no explicit material binding),
+   * so weakerThanDescendants instancer overrides may replace its shader. */
+  SD_OBJECT_DEFAULT_SURFACE = (1u << 14),
+  /* ShaderData::ob_tfm_motion / ob_itfm_motion hold the composed multi-level
+   * instance transform even when motion blur is disabled. */
+  SD_OBJECT_MULTILEVEL_TRANSFORM = (1u << 15),
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1084,7 +1093,8 @@ enum ShaderDataObjectFlag : uint {
                      SD_OBJECT_NEGATIVE_SCALE | SD_OBJECT_HAS_VOLUME |
                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
-                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS)
+                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS |
+                     SD_OBJECT_DEFAULT_SURFACE)
 };
 
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
@@ -1614,6 +1624,45 @@ struct KernelObject {
   uint blocker_shadow_set;
 };
 static_assert_align(KernelObject, 16);
+
+/* Multi-level instancing constants, entry flags, and device table row. */
+#define INSTANCE_LEVEL_NONE 0xFFFFFFFFu
+
+enum KernelInstanceEntryFlag : uint16_t {
+  INSTANCE_ENTRY_NONE = 0u,
+  INSTANCE_ENTRY_STRONGER_SHADER = (1u << 0),
+  INSTANCE_ENTRY_OVERRIDE_LIGHT_SET = (1u << 1),
+  INSTANCE_ENTRY_OVERRIDE_SHADOW_SET = (1u << 2),
+  INSTANCE_ENTRY_OVERRIDE_PASS_ID = (1u << 3),
+};
+
+struct ccl_align(16) KernelInstanceEntry {
+  uint tfm_offset;             /* Base index into instance_tfm / instance_itfm (static)
+                                * OR into instance_motion (when num_motion_steps > 1). */
+  uint motion_pass_offset;     /* Base index into instance_motion_pass (2 * count: pre, post), or
+                                * 0xFFFFFFFFu when unavailable. */
+  uint attribute_map_offset;   /* Offset into attributes_map for this entry's primvars, or
+                                * uint(ATTR_STD_NOT_FOUND). */
+  int shader_override_index;   /* >= 0: group-level shader index; -1: none;
+                                * -2: check per-instance table. */
+  uint shader_override_offset; /* Offset into instance_shader_overrides[] when
+                                * shader_override_index == -2. */
+  uint16_t num_motion_steps;   /* 1 = static; >1 = decomposed motion steps per instance. */
+  uint16_t flags;              /* INSTANCE_ENTRY_STRONGER_SHADER |
+                                * INSTANCE_ENTRY_OVERRIDE_LIGHT_SET |
+                                * INSTANCE_ENTRY_OVERRIDE_SHADOW_SET |
+                                * INSTANCE_ENTRY_OVERRIDE_PASS_ID */
+  uint instance_count;         /* N instances in this entry. */
+  uint ias_instance_base;      /* Starting instance descriptor index inside the parent IAS (for
+                                * GPU local_inst_idx). */
+  int leaf_object_index;       /* >= 0 for CHILD_OBJECT leaves; OBJECT_NONE (-1) for
+                                * CHILD_INSTANCE_GROUP. */
+  int pass_id;                 /* Non-zero when INSTANCE_ENTRY_OVERRIDE_PASS_ID is set. */
+  uint receiver_light_set;     /* Valid when INSTANCE_ENTRY_OVERRIDE_LIGHT_SET is set. */
+  uint blocker_shadow_set;     /* Valid when INSTANCE_ENTRY_OVERRIDE_SHADOW_SET is set. */
+};
+static_assert(sizeof(KernelInstanceEntry) == 48, "KernelInstanceEntry must be 48 bytes");
+static_assert_align(KernelInstanceEntry, 16);
 
 struct KernelCurve {
   int shader_id;

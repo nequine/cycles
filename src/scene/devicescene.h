@@ -53,6 +53,11 @@ class DeviceScene {
    * plus the hit's instance id. */
   device_vector<Transform> instance_tfm;
   device_vector<Transform> instance_itfm;
+  /* Multi-level instancing tables (0 B when inactive). */
+  device_vector<KernelInstanceEntry> instance_entries;
+  device_vector<DecomposedTransform> instance_motion;
+  device_vector<Transform> instance_motion_pass;
+  device_vector<int> instance_shader_overrides;
 
   /* cameras */
   device_vector<DecomposedTransform> camera_motion;

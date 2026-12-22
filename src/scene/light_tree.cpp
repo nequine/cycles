@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include "scene/instance_group.h"
 #include "scene/light_tree.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
@@ -326,6 +327,19 @@ LightTree::LightTree(Scene *scene,
       if (map_it == offset_map_.end()) {
         offset_map_[mesh] = num_triangles;
         num_triangles += mesh->num_triangles();
+      }
+    }
+  }
+
+  for (const InstanceGroup *group : scene->instance_groups) {
+    if (!group) {
+      continue;
+    }
+    for (const InstanceEntry &entry : group->entries) {
+      if (entry.has_receiver_light_set_override &&
+          entry.receiver_light_set < LIGHT_LINK_SET_MAX)
+      {
+        light_link_receiver_used |= (uint64_t(1) << entry.receiver_light_set);
       }
     }
   }

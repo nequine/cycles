@@ -10,6 +10,7 @@
 #include "scene/camera.h"
 #include "scene/geometry.h"
 #include "scene/hair.h"
+#include "scene/instance_group.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
@@ -150,11 +151,80 @@ static void emit_attribute_mapping(AttributeMap *attr_map,
   emit_attribute_map_entry(attr_map, index, id, req.type, req.desc);
 }
 
+struct InstanceEntryAttributePack {
+  uint32_t entry_id = 0;
+  const CompiledInstanceEntry *entry = nullptr;
+  vector<const Attribute *> attrs;
+  vector<TypeDesc> types;
+  vector<AttributeDescriptor> descs;
+  size_t attr_map_offset = size_t(ATTR_STD_NOT_FOUND);
+};
+
+static size_t instance_attr_per_step(const Attribute &attr, const CompiledInstanceEntry &entry)
+{
+  if (attr.element == ATTR_ELEMENT_OBJECT) {
+    return 1;
+  }
+  if (attr.element == ATTR_ELEMENT_INSTANCE_ARRAY) {
+    return size_t(entry.instance_count);
+  }
+  return 0;
+}
+
+static bool instance_attr_is_packable(const Attribute &attr, const CompiledInstanceEntry &entry)
+{
+  return (attr.element == ATTR_ELEMENT_OBJECT || attr.element == ATTR_ELEMENT_INSTANCE_ARRAY) &&
+         attr.center.data != nullptr && attr.size > 0 && instance_attr_per_step(attr, entry) > 0;
+}
+
+static void update_instance_entry_attr_map_offsets(
+    DeviceScene *dscene, const vector<InstanceEntryAttributePack> &instance_packs)
+{
+  if (dscene->instance_entries.size() == 0) {
+    return;
+  }
+  KernelInstanceEntry *kentries = dscene->instance_entries.data();
+  const size_t count = dscene->instance_entries.size();
+  vector<uint> expected_offsets(count, uint(ATTR_STD_NOT_FOUND));
+  for (const InstanceEntryAttributePack &pack : instance_packs) {
+    if (pack.entry_id < count && pack.attr_map_offset != size_t(ATTR_STD_NOT_FOUND)) {
+      expected_offsets[pack.entry_id] = uint(pack.attr_map_offset);
+    }
+  }
+  bool changed = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (kentries[i].attribute_map_offset != expected_offsets[i]) {
+      kentries[i].attribute_map_offset = expected_offsets[i];
+      changed = true;
+    }
+  }
+  if (changed) {
+    dscene->instance_entries.copy_to_device();
+    dscene->instance_entries.clear_modified();
+  }
+}
+
 void GeometryManager::update_svm_attributes(Device * /*unused*/,
                                             DeviceScene *dscene,
                                             Scene *scene,
                                             vector<AttributeRequestSet> &geom_attributes,
                                             vector<AttributeRequestSet> &object_attributes)
+{
+  /* Wrapper kept for existing header signature; instance-entry packs are handled by the
+   * internal overload below. */
+  (void)dscene;
+  (void)scene;
+  (void)geom_attributes;
+  (void)object_attributes;
+}
+
+static void update_svm_attributes_with_instances(
+    DeviceScene *dscene,
+    Scene *scene,
+    vector<AttributeRequestSet> &geom_attributes,
+    vector<AttributeRequestSet> &object_attributes,
+    vector<size_t> &object_attr_map_offsets,
+    vector<InstanceEntryAttributePack> &instance_packs)
 {
   /* for SVM, the attributes_map table is used to lookup the offset of an
    * attribute, based on a unique shader attribute id. */
@@ -187,24 +257,60 @@ void GeometryManager::update_svm_attributes(Device * /*unused*/,
     attr_map_size += (attr_count + 1) * ATTR_PRIM_TYPES;
   }
 
+  object_attr_map_offsets.assign(scene->objects.size(), 0);
   for (size_t i = 0; i < scene->objects.size(); i++) {
-    Object *object = scene->objects[i];
-
     /* only allocate a table for the object if it actually has attributes */
     if (object_attributes[i].size() == 0) {
-      object->attr_map_offset = 0;
+      object_attr_map_offsets[i] = 0;
     }
     else {
-      object->attr_map_offset = attr_map_size;
+      object_attr_map_offsets[i] = attr_map_size;
       attr_map_size += (object_attributes[i].size() + 1) * ATTR_PRIM_TYPES;
     }
   }
 
+  for (InstanceEntryAttributePack &pack : instance_packs) {
+    if (pack.attrs.empty()) {
+      pack.attr_map_offset = size_t(ATTR_STD_NOT_FOUND);
+      continue;
+    }
+    pack.attr_map_offset = attr_map_size;
+    size_t attr_count = 0;
+    for (const Attribute *attr : pack.attrs) {
+      if (use_osl && attr->std != ATTR_STD_NONE &&
+          scene->shader_manager->get_attribute_id(attr->std) != uint64_t(attr->std))
+      {
+        attr_count += 2;
+      }
+      else {
+        attr_count += 1;
+      }
+    }
+    attr_map_size += (attr_count + 1) * ATTR_PRIM_TYPES;
+  }
+
   if (attr_map_size == 0) {
+    update_instance_entry_attr_map_offsets(dscene, instance_packs);
     return;
   }
 
-  if ((attr_map_size == dscene->attributes_map.size()) && !dscene->attributes_map.need_realloc()) {
+  bool instance_offsets_changed = false;
+  if (dscene->instance_entries.size() > 0 && !instance_packs.empty()) {
+    const KernelInstanceEntry *kentries = dscene->instance_entries.data();
+    const size_t count = dscene->instance_entries.size();
+    for (const InstanceEntryAttributePack &pack : instance_packs) {
+      if (pack.entry_id < count &&
+          kentries[pack.entry_id].attribute_map_offset != uint(pack.attr_map_offset))
+      {
+        instance_offsets_changed = true;
+        break;
+      }
+    }
+  }
+
+  if ((attr_map_size == dscene->attributes_map.size()) && !dscene->attributes_map.need_realloc() &&
+      !instance_offsets_changed)
+  {
     return;
   }
 
@@ -250,7 +356,7 @@ void GeometryManager::update_svm_attributes(Device * /*unused*/,
 
     /* set object attributes */
     if (attributes.size() > 0) {
-      size_t index = object->attr_map_offset;
+      size_t index = object_attr_map_offsets[i];
 
       for (AttributeRequest &req : attributes.requests) {
         uint64_t id;
@@ -265,12 +371,34 @@ void GeometryManager::update_svm_attributes(Device * /*unused*/,
         index += ATTR_PRIM_TYPES;
       }
 
-      emit_attribute_map_terminator(attr_map, index, true, object->geometry->attr_map_offset);
+      emit_attribute_map_terminator(attr_map, index, true, object->get_geometry()->attr_map_offset);
     }
+  }
+
+  for (const InstanceEntryAttributePack &pack : instance_packs) {
+    if (pack.attrs.empty()) {
+      continue;
+    }
+    size_t index = pack.attr_map_offset;
+    for (size_t a = 0; a < pack.attrs.size(); ++a) {
+      const Attribute *attr = pack.attrs[a];
+      const uint64_t id = (attr->std == ATTR_STD_NONE) ?
+                              scene->shader_manager->get_attribute_id(attr->name) :
+                              scene->shader_manager->get_attribute_id(attr->std);
+      emit_attribute_map_entry(attr_map, index, id, pack.types[a], pack.descs[a]);
+      index += ATTR_PRIM_TYPES;
+      if (use_osl && attr->std != ATTR_STD_NONE && id != uint64_t(attr->std)) {
+        emit_attribute_map_entry(attr_map, index, uint64_t(attr->std), pack.types[a], pack.descs[a]);
+        index += ATTR_PRIM_TYPES;
+      }
+    }
+    /* Instance entry maps do not chain directly so lookup can walk ancestor levels first. */
+    emit_attribute_map_terminator(attr_map, index, false, 0);
   }
 
   /* copy to device */
   dscene->attributes_map.copy_to_device();
+  update_instance_entry_attr_map_offsets(dscene, instance_packs);
 }
 
 template<typename T> struct AttributeTableEntry {
@@ -364,7 +492,9 @@ class AttributeTableBuilder {
     type = mattr->type;
 
     /* Store attribute data in arrays, including possible motion steps. */
-    const size_t per_step = Attribute::element_size(geom, mattr->element, prim);
+    const size_t per_step = (mattr->element == ATTR_ELEMENT_INSTANCE_ARRAY) ?
+                                size_t(mattr->size) :
+                                Attribute::element_size(geom, mattr->element, prim);
     const int num_motion = mattr->motion.size();
 
     const AttributeElement &element = desc.element;
@@ -438,7 +568,10 @@ class AttributeTableBuilder {
 
     /* Primitive index is global, not per object, so we sneak a correction
      * for that in here. Vertex index is per object. */
-    if (geom->is_mesh() || geom->is_volume()) {
+    if (geom == nullptr) {
+      /* Instance entry attributes have no backing Geometry primitive offset. */
+    }
+    else if (geom->is_mesh() || geom->is_volume()) {
       Mesh *mesh = static_cast<Mesh *>(geom);
       if (element & ATTR_ELEMENT_FACE) {
         offset -= mesh->prim_offset;
@@ -469,7 +602,10 @@ class AttributeTableBuilder {
     /* Must match the number of steps written by add(), which is derived from
      * the attribute's own stored motion steps rather than geom->get_motion_steps(). */
     const int steps = mattr->num_motion_steps();
-    const size_t size = Attribute::element_size(geom, mattr->element, prim) * steps;
+    const size_t per_step = (mattr->element == ATTR_ELEMENT_INSTANCE_ARRAY) ?
+                                size_t(mattr->size) :
+                                Attribute::element_size(geom, mattr->element, prim);
+    const size_t size = per_step * steps;
 
     if (mattr->element & ATTR_ELEMENT_VOXEL) {
       /* pass */
@@ -502,6 +638,144 @@ class AttributeTableBuilder {
       AttributeTableEntry<packed_float3> &table = (mattr->std == ATTR_STD_POSITION) ? tri_verts :
                                                                                       attr_float3;
       table.reserve(size);
+    }
+  }
+
+  void reserve_instance_attr(const Attribute &attr, const size_t per_step)
+  {
+    const size_t size = per_step * size_t(attr.num_motion_steps());
+    if (attr.element & ATTR_ELEMENT_IS_BYTE) {
+      attr_uchar4.reserve(size);
+    }
+    else if (attr.element & ATTR_ELEMENT_IS_NORMAL) {
+      attr_normal.reserve(size);
+    }
+    else if (attr.type == TypeFloat) {
+      attr_float.reserve(size);
+    }
+    else if (attr.type == TypeFloat2) {
+      attr_float2.reserve(size);
+    }
+    else if (attr.type == TypeMatrix) {
+      attr_float4.reserve(size * 3);
+    }
+    else if (attr.type == TypeFloat4 || attr.type == TypeRGBA) {
+      attr_float4.reserve(size);
+    }
+    else if (attr.type == TypeQuaternion) {
+      attr_quaternion.reserve(size);
+    }
+    else if (attr.type == TypePackedSphericalHarmonicsRest) {
+      attr_spherical_harmonics_rest.reserve(size);
+    }
+    else {
+      attr_float3.reserve(size);
+    }
+  }
+
+  void add_instance_attr(const Attribute &src_attr,
+                         const CompiledInstanceEntry &entry,
+                         TypeDesc &type,
+                         AttributeDescriptor &desc)
+  {
+    const size_t per_step = instance_attr_per_step(src_attr, entry);
+    if (per_step == 0 || src_attr.center.data == nullptr || src_attr.size <= 0) {
+      desc.element = ATTR_ELEMENT_NONE;
+      desc.offset = int(ATTR_STD_NOT_FOUND);
+      return;
+    }
+
+    desc.element = src_attr.element;
+    type = src_attr.type;
+
+    const int num_motion = int(src_attr.motion.size());
+    const size_t elem_bytes = src_attr.data_sizeof();
+    const bool needs_remap = (src_attr.element == ATTR_ELEMENT_INSTANCE_ARRAY) &&
+                             (!entry.source_instance_indices.empty() ||
+                              size_t(src_attr.size) < per_step);
+    vector<char> scratch;
+    if (needs_remap) {
+      scratch.resize(per_step * elem_bytes);
+    }
+
+    auto step_ptr = [&](const int step) -> const void * {
+      const void *src = src_attr.data(step);
+      if (!needs_remap || src == nullptr) {
+        return src;
+      }
+      const char *src_bytes = static_cast<const char *>(src);
+      char *dst_bytes = scratch.data();
+      for (size_t i = 0; i < per_step; ++i) {
+        const uint32_t src_idx = entry.source_instance_index(uint32_t(i));
+        if (size_t(src_idx) < size_t(src_attr.size)) {
+          memcpy(dst_bytes + i * elem_bytes, src_bytes + size_t(src_idx) * elem_bytes, elem_bytes);
+        }
+        else {
+          memset(dst_bytes + i * elem_bytes, 0, elem_bytes);
+        }
+      }
+      return dst_bytes;
+    };
+
+    int &offset = desc.offset;
+    if (src_attr.element & ATTR_ELEMENT_IS_BYTE) {
+      offset = int(attr_uchar4.add(static_cast<const uchar4 *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_uchar4.add(static_cast<const uchar4 *>(step_ptr(step)), per_step, true);
+      }
+    }
+    else if (src_attr.element & ATTR_ELEMENT_IS_NORMAL) {
+      offset = int(
+          attr_normal.add(static_cast<const packed_normal *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_normal.add(static_cast<const packed_normal *>(step_ptr(step)), per_step, true);
+      }
+    }
+    else if (src_attr.type == TypeFloat) {
+      offset = int(attr_float.add(static_cast<const float *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_float.add(static_cast<const float *>(step_ptr(step)), per_step, true);
+      }
+    }
+    else if (src_attr.type == TypeFloat2) {
+      offset = int(attr_float2.add(static_cast<const float2 *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_float2.add(static_cast<const float2 *>(step_ptr(step)), per_step, true);
+      }
+    }
+    else if (src_attr.type == TypeMatrix) {
+      offset = int(attr_float4.add(static_cast<const float4 *>(step_ptr(0)), per_step * 3, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_float4.add(static_cast<const float4 *>(step_ptr(step)), per_step * 3, true);
+      }
+    }
+    else if (src_attr.type == TypeQuaternion) {
+      offset = int(
+          attr_quaternion.add(static_cast<const Quaternion *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_quaternion.add(static_cast<const Quaternion *>(step_ptr(step)), per_step, true);
+      }
+    }
+    else if (src_attr.type == TypePackedSphericalHarmonicsRest) {
+      offset = int(attr_spherical_harmonics_rest.add(
+          static_cast<const PackedSphericalHarmonicsRest *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_spherical_harmonics_rest.add(
+            static_cast<const PackedSphericalHarmonicsRest *>(step_ptr(step)), per_step, true);
+      }
+    }
+    else if (src_attr.type == TypeFloat4 || src_attr.type == TypeRGBA) {
+      offset = int(attr_float4.add(static_cast<const float4 *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_float4.add(static_cast<const float4 *>(step_ptr(step)), per_step, true);
+      }
+    }
+    else {
+      offset = int(
+          attr_float3.add(static_cast<const packed_float3 *>(step_ptr(0)), per_step, true));
+      for (int step = 1; step <= num_motion; ++step) {
+        attr_float3.add(static_cast<const packed_float3 *>(step_ptr(step)), per_step, true);
+      }
     }
   }
 
@@ -706,6 +980,39 @@ void GeometryManager::device_update_attributes(Device *device,
     }
   }
 
+  /* Collect and reserve multi-level InstanceEntry primvars (repacked through
+   * source_instance_index() for compacted/flattened entries). */
+  vector<InstanceEntryAttributePack> instance_packs;
+  const CompiledInstancePlan &instance_plan = scene->object_manager->compiled_instance_plan();
+  for (const CompiledInstanceGroup &cg : instance_plan.groups) {
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      if (ce.source_group == nullptr || ce.source_entry_index < 0 ||
+          size_t(ce.source_entry_index) >= ce.source_group->entries.size())
+      {
+        continue;
+      }
+      const InstanceEntry &src_entry = ce.source_group->entries[ce.source_entry_index];
+      if (src_entry.attributes.attributes.empty()) {
+        continue;
+      }
+      InstanceEntryAttributePack pack;
+      pack.entry_id = ce.entry_id;
+      pack.entry = &ce;
+      for (const Attribute &attr : src_entry.attributes.attributes) {
+        if (!instance_attr_is_packable(attr, ce)) {
+          continue;
+        }
+        pack.attrs.push_back(&attr);
+        builder.reserve_instance_attr(attr, instance_attr_per_step(attr, ce));
+      }
+      if (!pack.attrs.empty()) {
+        pack.types.resize(pack.attrs.size());
+        pack.descs.resize(pack.attrs.size());
+        instance_packs.push_back(std::move(pack));
+      }
+    }
+  }
+
   builder.alloc();
 
   /* The order of those flags needs to match that of AttrKernelDataType. */
@@ -783,12 +1090,26 @@ void GeometryManager::device_update_attributes(Device *device,
     }
   }
 
+  for (InstanceEntryAttributePack &pack : instance_packs) {
+    for (size_t a = 0; a < pack.attrs.size(); ++a) {
+      builder.add_instance_attr(*pack.attrs[a], *pack.entry, pack.types[a], pack.descs[a]);
+    }
+    if (progress.get_cancel()) {
+      return;
+    }
+  }
+
   /* create attribute lookup maps */
   if (scene->shader_manager->use_osl()) {
     update_osl_globals(device, scene);
   }
 
-  update_svm_attributes(device, dscene, scene, geom_attributes, object_attributes);
+  vector<size_t> object_attr_map_offsets;
+  update_svm_attributes_with_instances(
+      dscene, scene, geom_attributes, object_attributes, object_attr_map_offsets, instance_packs);
+  for (size_t i = 0; i < scene->objects.size() && i < object_attr_map_offsets.size(); i++) {
+    scene->objects[i]->attr_map_offset = object_attr_map_offsets[i];
+  }
 
   if (progress.get_cancel()) {
     return;

@@ -22,6 +22,7 @@
 
 #include "util/map.h"
 #include "util/param.h"
+#include "util/set.h"
 #include "util/string.h"
 #include "util/thread.h"
 #include "util/types.h"
@@ -257,6 +258,7 @@ class ShaderManager {
 
   unordered_map<const float *, size_t> bsdf_tables;
   size_t thin_film_table_offset_;
+  unordered_set<Shader *> tracked_override_shaders_;
 
   thread_spin_lock attribute_lock_;
   std::atomic<uint64_t> attributes_revision_{0};

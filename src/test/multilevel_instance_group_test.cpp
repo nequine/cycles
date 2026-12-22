@@ -12,9 +12,25 @@
 #  include <gtest/gtest.h>
 #endif
 
+#include "device/device.h"
+#include "kernel/features.h"
+#include "kernel/geom/attribute.h"
+#include "kernel/types.h"
+#include "scene/camera.h"
 #include "scene/instance_group.h"
+#include "scene/integrator.h"
+#include "scene/light_tree.h"
+#include "scene/mesh.h"
 #include "scene/object.h"
+#include "scene/pass.h"
+#include "scene/scene.h"
+#include "scene/shader.h"
+#include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
 #include "util/boundbox.h"
+#include "util/profiling.h"
+#include "util/progress.h"
+#include "util/stats.h"
 #include "util/transform.h"
 #include "util/unique_ptr.h"
 
@@ -592,6 +608,223 @@ TEST(InstanceGroupCompiler, HybridPolicyFlattensTinySparseGroupKeepsDenseSharedG
   EXPECT_EQ(flat_plan.groups[find_compiled_index(flat_plan, &parent_a)].active_leaf_instances,
             size_t(18));
   verify_sequential_entry_ids(flat_plan);
+}
+
+namespace {
+
+unique_ptr<Device> make_test_cpu_device(Stats &stats, Profiler &profiler)
+{
+  const vector<DeviceInfo> cpu_devices = Device::available_devices(DEVICE_MASK_CPU);
+  if (cpu_devices.empty()) {
+    return nullptr;
+  }
+  DeviceInfo info = cpu_devices.front();
+  info.cpu_threads = 1;
+  return Device::create(info, stats, profiler, /*headless=*/true);
+}
+
+Mesh *make_unit_triangle_mesh(Scene *scene, Shader *shader)
+{
+  Mesh *mesh = scene->create_node<Mesh>();
+  mesh->name = ustring("unit_tri");
+  array<Node *> used_shaders;
+  used_shaders.push_back_slow(shader);
+  mesh->set_used_shaders(used_shaders);
+  mesh->resize_mesh(3, 1);
+  packed_float3 *verts = mesh->get_position_for_write();
+  verts[0] = packed_float3(make_float3(0.0f, 0.0f, 0.0f));
+  verts[1] = packed_float3(make_float3(1.0f, 0.0f, 0.0f));
+  verts[2] = packed_float3(make_float3(0.0f, 1.0f, 0.0f));
+  array<int> tris(3);
+  tris[0] = 0;
+  tris[1] = 1;
+  tris[2] = 2;
+  array<int> tri_shader(1);
+  tri_shader[0] = 0;
+  array<bool> tri_smooth(1);
+  tri_smooth[0] = false;
+  mesh->set_triangles(tris);
+  mesh->set_shader(tri_shader);
+  mesh->set_smooth(tri_smooth);
+  mesh->tag_update(scene, true);
+  return mesh;
+}
+
+}  // namespace
+
+TEST(InstanceGroupDeviceUpload, PacksStaticMotionAttributesAndOverrides)
+{
+  Stats stats;
+  Profiler profiler;
+  unique_ptr<Device> device = make_test_cpu_device(stats, profiler);
+  EXPECT_TRUE(device != nullptr);
+  if (!device) {
+    return;
+  }
+
+  SceneParams params;
+  params.background = true;
+  params.bvh_type = BVH_TYPE_DYNAMIC;
+  Scene scene(params, device.get());
+  scene.integrator->set_motion_blur(true);
+
+  /* Override shader uses PrincipledHairBsdfNode so KERNEL_FEATURE_NODE_PRINCIPLED_HAIR
+   * proves shader feature propagation from InstanceEntry::group_shader_override
+   * (default_surface does not request it). */
+  Shader *override_shader = scene.create_node<Shader>();
+  override_shader->name = ustring("override_hair");
+  {
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    PrincipledHairBsdfNode *hair = graph->create_node<PrincipledHairBsdfNode>();
+    graph->connect(hair->output("BSDF"), graph->output()->input("Surface"));
+    override_shader->set_graph(std::move(graph));
+    override_shader->tag_update(&scene);
+  }
+  EXPECT_EQ(override_shader->reference_count(), 0);
+
+  Mesh *mesh = make_unit_triangle_mesh(&scene, scene.default_surface);
+  Object *leaf_ob = scene.create_node<Object>();
+  leaf_ob->set_geometry(mesh);
+  leaf_ob->attach_to_root = false;
+  leaf_ob->has_explicit_material_binding = false;
+  leaf_ob->set_tfm(transform_identity());
+  leaf_ob->tag_update(&scene);
+
+  constexpr uint32_t count0 = 2;
+  constexpr uint16_t steps0 = 3;
+
+  InstanceGroup *level0 = scene.create_node<InstanceGroup>();
+  {
+    InstanceEntry e0;
+    e0.child_type = InstanceEntry::CHILD_OBJECT;
+    e0.child = leaf_ob;
+    e0.num_motion_steps = steps0;
+    e0.transforms.resize(size_t(count0) * steps0);
+    for (uint32_t i = 0; i < count0; ++i) {
+      for (uint16_t s = 0; s < steps0; ++s) {
+        e0.transforms[size_t(i) * steps0 + s] = transform_translate(
+            float(i) * 10.0f + float(s), 0.0f, 0.0f);
+      }
+    }
+    e0.group_shader_override = override_shader;
+    e0.shader_override_strength = 1;
+    Attribute *color_attr = e0.attributes.add(
+        ustring("displayColor"), TypeColor, ATTR_ELEMENT_INSTANCE_ARRAY);
+    color_attr->resize(count0);
+    packed_float3 *colors = color_attr->data_for_write<packed_float3>();
+    colors[0] = packed_float3(make_float3(1.0f, 0.25f, 0.0f));
+    colors[1] = packed_float3(make_float3(0.0f, 0.5f, 1.0f));
+    level0->entries.push_back(std::move(e0));
+  }
+
+  InstanceGroup *level1 = scene.create_node<InstanceGroup>();
+  level1->is_root_attached = true;
+  {
+    InstanceEntry e1 = make_group_entry(
+        level0, {transform_translate(0.0f, 2.0f, 0.0f), transform_translate(0.0f, 5.0f, 0.0f)});
+    e1.receiver_light_set = 3;
+    e1.has_receiver_light_set_override = true;
+    e1.blocker_shadow_set = 2;
+    e1.has_blocker_shadow_set_override = true;
+    level1->entries.push_back(std::move(e1));
+  }
+
+  Progress progress;
+  scene.device_update(device.get(), progress);
+
+  EXPECT_NE(scene.dscene.data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING, uint64_t(0));
+  EXPECT_NE(scene.dscene.data.kernel_features & KERNEL_FEATURE_NODE_PRINCIPLED_HAIR, uint64_t(0));
+  EXPECT_EQ(scene.dscene.instance_entries.size(), size_t(2));
+  EXPECT_EQ(scene.dscene.instance_motion.size(), size_t(count0 * steps0));
+  EXPECT_EQ(scene.dscene.instance_tfm.size(), size_t(2));
+  EXPECT_EQ(scene.dscene.instance_itfm.size(), size_t(2));
+  EXPECT_EQ(scene.dscene.data.bvh.have_multilevel_shadow_linking, 1);
+  EXPECT_EQ(scene.dscene.data.bvh.max_instance_depth, 2);
+  EXPECT_TRUE(override_shader->reference_count() > 0);
+  EXPECT_NE(scene.dscene.object_flag[leaf_ob->index] & SD_OBJECT_DEFAULT_SURFACE, uint(0));
+
+  const KernelInstanceEntry &k0 = scene.dscene.instance_entries[0];
+  const KernelInstanceEntry &k1 = scene.dscene.instance_entries[1];
+  EXPECT_EQ(k0.num_motion_steps, steps0);
+  EXPECT_EQ(k0.instance_count, count0);
+  EXPECT_EQ(k0.ias_instance_base, uint(0));
+  EXPECT_EQ(k0.leaf_object_index, leaf_ob->index);
+  EXPECT_EQ(k0.shader_override_index, int(override_shader->id));
+  EXPECT_NE(k0.flags & INSTANCE_ENTRY_STRONGER_SHADER, uint16_t(0));
+  EXPECT_NE(k0.attribute_map_offset, uint(ATTR_STD_NOT_FOUND));
+
+  const uint64_t display_color_id = scene.shader_manager->get_attribute_id(
+      ustring("displayColor"));
+  const AttributeDescriptor color_desc = find_attribute(
+      scene.dscene.attributes_map.data(), k0.attribute_map_offset, 0, display_color_id);
+  EXPECT_EQ(color_desc.element, ATTR_ELEMENT_INSTANCE_ARRAY);
+  EXPECT_NE(color_desc.offset, int(ATTR_STD_NOT_FOUND));
+  if (color_desc.offset != int(ATTR_STD_NOT_FOUND)) {
+    const packed_float3 c0 = scene.dscene.attributes_float3[color_desc.offset + 0];
+    const packed_float3 c1 = scene.dscene.attributes_float3[color_desc.offset + 1];
+    EXPECT_NEAR(c0.x, 1.0f, 1e-5f);
+    EXPECT_NEAR(c0.y, 0.25f, 1e-5f);
+    EXPECT_NEAR(c1.z, 1.0f, 1e-5f);
+  }
+
+  EXPECT_EQ(k1.num_motion_steps, uint16_t(1));
+  EXPECT_EQ(k1.instance_count, uint(2));
+  EXPECT_EQ(k1.ias_instance_base, uint(0));
+  EXPECT_EQ(k1.leaf_object_index, OBJECT_NONE);
+  EXPECT_NE(k1.flags & INSTANCE_ENTRY_OVERRIDE_LIGHT_SET, uint16_t(0));
+  EXPECT_EQ(k1.receiver_light_set, uint(3));
+  EXPECT_NE(k1.flags & INSTANCE_ENTRY_OVERRIDE_SHADOW_SET, uint16_t(0));
+  EXPECT_EQ(k1.blocker_shadow_set, uint(2));
+
+  LightTree light_tree(&scene, &scene.dscene, progress, 1);
+  EXPECT_NE(light_tree.light_link_receiver_used & (uint64_t(1) << 3), uint64_t(0));
+
+  /* Also verify instance_motion_pass population when PASS_MOTION is active. */
+  scene.integrator->set_motion_blur(false);
+  Pass *motion_pass = scene.create_node<Pass>();
+  motion_pass->set_type(PASS_MOTION);
+  scene.object_manager->tag_update(&scene, ObjectManager::MOTION_BLUR_MODIFIED);
+  scene.device_update(device.get(), progress);
+  EXPECT_EQ(scene.dscene.instance_motion_pass.size(), size_t(count0 * 2));
+  EXPECT_EQ(scene.dscene.instance_entries[0].motion_pass_offset, uint(0));
+  EXPECT_NEAR(scene.dscene.instance_motion_pass[0].x.w, 0.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_motion_pass[1].x.w, 2.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_motion_pass[2].x.w, 10.0f, 1e-5f);
+  EXPECT_NEAR(scene.dscene.instance_motion_pass[3].x.w, 12.0f, 1e-5f);
+}
+
+TEST(InstanceGroupDeviceUpload, ZeroOverheadWhenNoInstanceGroups)
+{
+  Stats stats;
+  Profiler profiler;
+  unique_ptr<Device> device = make_test_cpu_device(stats, profiler);
+  EXPECT_TRUE(device != nullptr);
+  if (!device) {
+    return;
+  }
+
+  SceneParams params;
+  params.background = true;
+  params.bvh_type = BVH_TYPE_DYNAMIC;
+  Scene scene(params, device.get());
+
+  Mesh *mesh = make_unit_triangle_mesh(&scene, scene.default_surface);
+  Object *ob = scene.create_node<Object>();
+  ob->set_geometry(mesh);
+  ob->set_tfm(transform_identity());
+  ob->tag_update(&scene);
+
+  Progress progress;
+  scene.device_update(device.get(), progress);
+
+  EXPECT_EQ(scene.dscene.data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING, uint64_t(0));
+  EXPECT_EQ(scene.dscene.instance_entries.size(), size_t(0));
+  EXPECT_EQ(scene.dscene.instance_motion.size(), size_t(0));
+  EXPECT_EQ(scene.dscene.instance_motion_pass.size(), size_t(0));
+  EXPECT_EQ(scene.dscene.instance_shader_overrides.size(), size_t(0));
+  EXPECT_EQ(scene.dscene.data.bvh.have_multilevel_shadow_linking, 0);
+  EXPECT_EQ(scene.dscene.data.bvh.max_instance_depth, 0);
+  EXPECT_EQ(scene.dscene.object_flag[ob->index] & SD_OBJECT_DEFAULT_SURFACE, uint(0));
 }
 
 CCL_NAMESPACE_END

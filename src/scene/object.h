@@ -25,6 +25,7 @@ CCL_NAMESPACE_BEGIN
 class Device;
 class DeviceScene;
 class Geometry;
+struct CompiledInstancePlan;
 class ParticleSystem;
 class Progress;
 class Scene;
@@ -206,6 +207,12 @@ class ObjectManager {
   void device_update(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
   void device_update_transforms(DeviceScene *dscene, Scene *scene, Progress &progress);
   void device_update_subsurface_proxies(DeviceScene *dscene, Scene *scene);
+  bool ensure_compiled_instance_plan(Scene *scene);
+  const CompiledInstancePlan &compiled_instance_plan() const;
+  void device_update_instance_groups(Device *device,
+                                     DeviceScene *dscene,
+                                     Scene *scene,
+                                     Progress &progress);
   void device_update_prim_offsets(Device *device, DeviceScene *dscene, Scene *scene);
 
   void device_update_flags(Device *device,
@@ -235,6 +242,10 @@ class ObjectManager {
   bool device_update_object_transform_pop_work(UpdateObjectTransformState *state,
                                                int *start_index,
                                                int *num_objects);
+
+  unique_ptr<CompiledInstancePlan> compiled_instance_plan_;
+  bool instance_plan_valid_ = false;
+  bool instance_plan_ok_ = true;
 };
 
 CCL_NAMESPACE_END

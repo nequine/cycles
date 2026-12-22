@@ -9,6 +9,7 @@
 #include "scene/camera.h"
 #include "scene/curves.h"
 #include "scene/hair.h"
+#include "scene/instance_group.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
@@ -791,6 +792,9 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   if (ob->use_holdout) {
     flag |= SD_OBJECT_HOLDOUT_MASK;
   }
+  if (!ob->has_explicit_material_binding) {
+    flag |= SD_OBJECT_DEFAULT_SURFACE;
+  }
   /* Atelier packed instances (docs/cycles-instancing.md). */
   if (ob->is_packed()) {
     flag |= SD_OBJECT_PACKED_INSTANCES;
@@ -858,8 +862,55 @@ void ObjectManager::device_update_prim_offsets(Device * /*device*/,
   dscene->object_prim_offset.clear_modified();
 }
 
+static size_t count_packed_instances(Scene *scene)
+{
+  size_t num_instances = 0;
+  for (Object *ob : scene->objects) {
+    ob->instance_offset = num_instances;
+    num_instances += ob->instance_tfm.size();
+  }
+  return num_instances;
+}
+
+static void fill_packed_instance_transforms(DeviceScene *dscene, const Scene *scene)
+{
+  Transform *instance_tfm_data = dscene->instance_tfm.data();
+  Transform *instance_itfm_data = dscene->instance_itfm.data();
+  for (const Object *ob : scene->objects) {
+    const size_t count = ob->instance_tfm.size();
+    if (count == 0) {
+      continue;
+    }
+    memcpy(instance_tfm_data + ob->instance_offset,
+           ob->instance_tfm.data(),
+           count * sizeof(Transform));
+    /* Atelier patch: inverting millions of per-instance transforms is
+     * pure math over disjoint slots — parallelize. */
+    parallel_for(blocked_range<size_t>(0, count, 65536), [&](const blocked_range<size_t> &r) {
+      for (size_t i = r.begin(); i != r.end(); i++) {
+        instance_itfm_data[ob->instance_offset + i] = transform_inverse(ob->instance_tfm[i]);
+      }
+    });
+  }
+}
+
+static size_t count_multilevel_static_instances(const CompiledInstancePlan &plan)
+{
+  size_t count = 0;
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      if (ce.num_motion_steps <= 1) {
+        count += size_t(ce.instance_count);
+      }
+    }
+  }
+  return count;
+}
+
 void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, Progress &progress)
 {
+  ensure_compiled_instance_plan(scene);
+
   UpdateObjectTransformState state;
   state.need_motion = scene->need_motion();
   state.have_motion.store(false, std::memory_order_relaxed);
@@ -908,38 +959,21 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
 
   /* Atelier packed instances: assign per-object offsets into the flat
    * per-instance transform arrays and fill them (docs/cycles-instancing.md).
-   * Prototype objects carry all of their instances' transforms in
-   * ob->instance_tfm; the device arrays are indexed by
-   * KernelObject::instance_offset + instance id. */
+   * Reserve trailing capacity for multi-level static transforms so
+   * device_update_instance_groups() appends without overwriting [0, num_packed). */
+  const size_t num_packed = count_packed_instances(scene);
+  const size_t num_multilevel_static = count_multilevel_static_instances(
+      compiled_instance_plan());
   {
-    size_t num_instances = 0;
-    for (Object *ob : scene->objects) {
-      ob->instance_offset = num_instances;
-      num_instances += ob->instance_tfm.size();
-    }
-    if (num_instances > 0) {
-      Transform *instance_tfm_data = dscene->instance_tfm.alloc(num_instances);
-      Transform *instance_itfm_data = dscene->instance_itfm.alloc(num_instances);
-      for (Object *ob : scene->objects) {
-        const size_t count = ob->instance_tfm.size();
-        if (count == 0) {
-          continue;
-        }
-        memcpy(instance_tfm_data + ob->instance_offset,
-               ob->instance_tfm.data(),
-               count * sizeof(Transform));
-        /* Atelier patch: inverting millions of per-instance transforms is
-         * pure math over disjoint slots — parallelize. */
-        parallel_for(blocked_range<size_t>(0, count, 65536),
-                     [&](const blocked_range<size_t> &r) {
-                       for (size_t i = r.begin(); i != r.end(); i++) {
-                         instance_itfm_data[ob->instance_offset + i] =
-                             transform_inverse(ob->instance_tfm[i]);
-                       }
-                     });
+    const size_t total_static = num_packed + num_multilevel_static;
+    if (total_static > 0) {
+      dscene->instance_tfm.alloc(total_static);
+      dscene->instance_itfm.alloc(total_static);
+      if (num_packed > 0) {
+        fill_packed_instance_transforms(dscene, scene);
       }
     }
-    state.have_packed_instances = (num_instances > 0);
+    state.have_packed_instances = (num_packed > 0);
   }
 
   /* as all the arrays are the same size, checking only dscene.objects is sufficient */
@@ -961,7 +995,7 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
   }
 
   dscene->objects.copy_to_device_if_modified();
-  if (state.have_packed_instances) {
+  if (state.have_packed_instances && num_multilevel_static == 0) {
     dscene->instance_tfm.copy_to_device();
     dscene->instance_itfm.copy_to_device();
   }
@@ -1003,6 +1037,12 @@ void ObjectManager::device_update(Device *device,
     dscene->shader_sss_proxy.tag_realloc();
     dscene->sss_group_geom_offset.tag_realloc();
     dscene->sss_group_geom_object.tag_realloc();
+    dscene->instance_tfm.tag_realloc();
+    dscene->instance_itfm.tag_realloc();
+    dscene->instance_entries.tag_realloc();
+    dscene->instance_motion.tag_realloc();
+    dscene->instance_motion_pass.tag_realloc();
+    dscene->instance_shader_overrides.tag_realloc();
     dscene->volume_step_size.tag_realloc();
 
     /* If objects are added to the scene or deleted, the object indices might change, so we need to
@@ -1023,6 +1063,9 @@ void ObjectManager::device_update(Device *device,
   device_free(device, dscene, false);
 
   if (scene->objects.empty()) {
+    dscene->data.bvh.have_multilevel_shadow_linking = 0;
+    dscene->data.bvh.max_instance_depth = 0;
+    dscene->data.kernel_features &= ~KERNEL_FEATURE_MULTILEVEL_INSTANCING;
     return;
   }
 
@@ -1105,6 +1148,7 @@ void ObjectManager::device_update(Device *device,
     progress.set_status("Updating Objects", "Copying Transformations to device");
     device_update_transforms(dscene, scene, progress);
     device_update_subsurface_proxies(dscene, scene);
+    device_update_instance_groups(device, dscene, scene, progress);
   }
 
   for (Object *object : scene->objects) {
@@ -1578,6 +1622,306 @@ void ObjectManager::device_update_subsurface_proxies(DeviceScene *dscene, Scene 
   dscene->object_sss_proxy.clear_modified();
 }
 
+bool ObjectManager::ensure_compiled_instance_plan(Scene *scene)
+{
+  if (!compiled_instance_plan_) {
+    compiled_instance_plan_ = make_unique<CompiledInstancePlan>();
+  }
+  if (instance_plan_valid_) {
+    return instance_plan_ok_;
+  }
+
+  if (scene->instance_groups.empty()) {
+    *compiled_instance_plan_ = CompiledInstancePlan();
+    instance_plan_valid_ = true;
+    instance_plan_ok_ = true;
+    return true;
+  }
+
+  vector<InstanceGroup *> authored;
+  authored.reserve(scene->instance_groups.size());
+  for (InstanceGroup *group : scene->instance_groups) {
+    if (group != nullptr) {
+      authored.push_back(group);
+    }
+  }
+
+  InstanceCompilePolicy policy;
+  const bool ok = compile_instance_groups(authored, policy, *compiled_instance_plan_);
+  if (!ok) {
+    LOG_ERROR << "Failed to compile InstanceGroup DAG (cycle detected); disabling multi-level "
+                 "instancing.";
+    *compiled_instance_plan_ = CompiledInstancePlan();
+  }
+  instance_plan_valid_ = true;
+  instance_plan_ok_ = ok;
+  return ok;
+}
+
+const CompiledInstancePlan &ObjectManager::compiled_instance_plan() const
+{
+  if (!compiled_instance_plan_) {
+    static const CompiledInstancePlan kEmptyPlan;
+    return kEmptyPlan;
+  }
+  return *compiled_instance_plan_;
+}
+
+void ObjectManager::device_update_instance_groups(Device * /*device*/,
+                                                  DeviceScene *dscene,
+                                                  Scene *scene,
+                                                  Progress &progress)
+{
+  ensure_compiled_instance_plan(scene);
+  const CompiledInstancePlan &plan = compiled_instance_plan();
+  const size_t num_packed = count_packed_instances(scene);
+
+  if (plan.total_entry_count == 0) {
+    dscene->instance_entries.free();
+    dscene->instance_motion.free();
+    dscene->instance_motion_pass.free();
+    dscene->instance_shader_overrides.free();
+    if (num_packed == 0) {
+      dscene->instance_tfm.free();
+      dscene->instance_itfm.free();
+    }
+    dscene->data.bvh.have_multilevel_shadow_linking = 0;
+    dscene->data.bvh.max_instance_depth = 0;
+    dscene->data.kernel_features &= ~KERNEL_FEATURE_MULTILEVEL_INSTANCING;
+    return;
+  }
+
+  const Scene::MotionType need_motion = scene->need_motion();
+  const bool want_motion_pass = (need_motion == Scene::MOTION_PASS ||
+                                 need_motion == Scene::MOTION_PASS_INTERACTIVE);
+
+  const size_t num_multilevel_static = count_multilevel_static_instances(plan);
+  const size_t total_static = num_packed + num_multilevel_static;
+  size_t num_motion_transforms = 0;
+  size_t num_motion_pass_transforms = 0;
+  size_t num_shader_override_slots = 0;
+  bool any_entry_has_attributes = false;
+
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      if (ce.num_motion_steps > 1) {
+        num_motion_transforms += size_t(ce.instance_count) * size_t(ce.num_motion_steps);
+        if (want_motion_pass) {
+          num_motion_pass_transforms += size_t(ce.instance_count) * OBJECT_MOTION_PASS_SIZE;
+        }
+      }
+      for (const Shader *sh : ce.instance_shader_overrides) {
+        if (sh != nullptr) {
+          num_shader_override_slots += size_t(ce.instance_count);
+          break;
+        }
+      }
+      if (!any_entry_has_attributes && ce.source_group != nullptr && ce.source_entry_index >= 0 &&
+          size_t(ce.source_entry_index) < ce.source_group->entries.size() &&
+          !ce.source_group->entries[ce.source_entry_index].attributes.attributes.empty())
+      {
+        any_entry_has_attributes = true;
+      }
+    }
+  }
+
+  if (total_static > 0) {
+    if (dscene->instance_tfm.size() != total_static) {
+      dscene->instance_tfm.alloc(total_static);
+      dscene->instance_itfm.alloc(total_static);
+      if (num_packed > 0) {
+        fill_packed_instance_transforms(dscene, scene);
+      }
+    }
+  }
+  else {
+    dscene->instance_tfm.free();
+    dscene->instance_itfm.free();
+  }
+
+  KernelInstanceEntry *kentries = dscene->instance_entries.alloc(plan.total_entry_count);
+  DecomposedTransform *motion_data = (num_motion_transforms > 0) ?
+                                         dscene->instance_motion.alloc(num_motion_transforms) :
+                                         nullptr;
+  if (num_motion_transforms == 0) {
+    dscene->instance_motion.free();
+  }
+
+  Transform *motion_pass_data = (num_motion_pass_transforms > 0) ?
+                                    dscene->instance_motion_pass.alloc(
+                                        num_motion_pass_transforms) :
+                                    nullptr;
+  if (num_motion_pass_transforms == 0) {
+    dscene->instance_motion_pass.free();
+  }
+
+  int *shader_overrides_data = (num_shader_override_slots > 0) ?
+                                   dscene->instance_shader_overrides.alloc(
+                                       num_shader_override_slots) :
+                                   nullptr;
+  if (num_shader_override_slots == 0) {
+    dscene->instance_shader_overrides.free();
+  }
+
+  Transform *static_tfm_data = (total_static > 0) ? dscene->instance_tfm.data() : nullptr;
+  Transform *static_itfm_data = (total_static > 0) ? dscene->instance_itfm.data() : nullptr;
+
+  size_t static_cursor = num_packed;
+  size_t motion_cursor = 0;
+  size_t motion_pass_cursor = 0;
+  size_t shader_override_cursor = 0;
+  bool have_multilevel_shadow_linking = false;
+
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    if (progress.get_cancel()) {
+      return;
+    }
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      assert(ce.entry_id < plan.total_entry_count);
+      KernelInstanceEntry &kentry = kentries[ce.entry_id];
+      kentry = {};
+      kentry.attribute_map_offset = uint(ATTR_STD_NOT_FOUND);
+      kentry.motion_pass_offset = 0xFFFFFFFFu;
+      kentry.shader_override_index = -1;
+      kentry.num_motion_steps = (ce.num_motion_steps > 1) ? ce.num_motion_steps : uint16_t(1);
+      kentry.instance_count = ce.instance_count;
+      kentry.ias_instance_base = ce.ias_instance_base;
+      kentry.leaf_object_index = (ce.child_type == InstanceEntry::CHILD_OBJECT &&
+                                  ce.child != nullptr) ?
+                                     static_cast<const Object *>(ce.child)->index :
+                                     OBJECT_NONE;
+
+      if (ce.num_motion_steps > 1) {
+        const size_t steps = size_t(ce.num_motion_steps);
+        const size_t count = size_t(ce.instance_count);
+        assert(ce.transforms.size() == count * steps);
+        kentry.tfm_offset = uint(motion_cursor);
+
+        parallel_for(blocked_range<size_t>(0, count, 4096), [&](const blocked_range<size_t> &r) {
+          for (size_t inst = r.begin(); inst != r.end(); ++inst) {
+            transform_motion_decompose(motion_data + motion_cursor + inst * steps,
+                                       ce.transforms.data() + inst * steps,
+                                       steps);
+          }
+        });
+        motion_cursor += count * steps;
+
+        if (want_motion_pass) {
+          kentry.motion_pass_offset = uint(motion_pass_cursor);
+          for (size_t inst = 0; inst < count; ++inst) {
+            const Transform *src = ce.transforms.data() + inst * steps;
+            Transform *dst = motion_pass_data + motion_pass_cursor +
+                             inst * OBJECT_MOTION_PASS_SIZE;
+            dst[0] = src[0];
+            dst[1] = src[steps - 1];
+          }
+          motion_pass_cursor += count * OBJECT_MOTION_PASS_SIZE;
+        }
+      }
+      else {
+        const size_t count = size_t(ce.instance_count);
+        assert(ce.transforms.size() == count);
+        kentry.tfm_offset = uint(static_cursor);
+        if (count > 0) {
+          memcpy(static_tfm_data + static_cursor, ce.transforms.data(), count * sizeof(Transform));
+          parallel_for(blocked_range<size_t>(0, count, 65536),
+                       [&](const blocked_range<size_t> &r) {
+                         for (size_t i = r.begin(); i != r.end(); ++i) {
+                           static_itfm_data[static_cursor + i] = transform_inverse(
+                               ce.transforms[i]);
+                         }
+                       });
+        }
+        static_cursor += count;
+      }
+
+      bool has_per_instance_shader = false;
+      for (const Shader *sh : ce.instance_shader_overrides) {
+        if (sh != nullptr) {
+          has_per_instance_shader = true;
+          break;
+        }
+      }
+      if (has_per_instance_shader) {
+        kentry.shader_override_index = -2;
+        kentry.shader_override_offset = uint(shader_override_cursor);
+        for (size_t i = 0; i < size_t(ce.instance_count); ++i) {
+          const Shader *sh = (i < ce.instance_shader_overrides.size() &&
+                              ce.instance_shader_overrides[i] != nullptr) ?
+                                 ce.instance_shader_overrides[i] :
+                                 ce.group_shader_override;
+          shader_overrides_data[shader_override_cursor + i] = (sh != nullptr) ? int(sh->id) : -1;
+        }
+        shader_override_cursor += size_t(ce.instance_count);
+      }
+      else if (ce.group_shader_override != nullptr) {
+        kentry.shader_override_index = int(ce.group_shader_override->id);
+        kentry.shader_override_offset = 0;
+      }
+
+      if (ce.shader_override_strength != 0 && kentry.shader_override_index != -1) {
+        kentry.flags |= INSTANCE_ENTRY_STRONGER_SHADER;
+      }
+      if (ce.pass_id != 0) {
+        kentry.flags |= INSTANCE_ENTRY_OVERRIDE_PASS_ID;
+        kentry.pass_id = ce.pass_id;
+      }
+      if (ce.has_receiver_light_set_override) {
+        kentry.flags |= INSTANCE_ENTRY_OVERRIDE_LIGHT_SET;
+        kentry.receiver_light_set = (ce.receiver_light_set >= LIGHT_LINK_SET_MAX) ?
+                                        0u :
+                                        ce.receiver_light_set;
+      }
+      if (ce.has_blocker_shadow_set_override) {
+        kentry.flags |= INSTANCE_ENTRY_OVERRIDE_SHADOW_SET;
+        kentry.blocker_shadow_set = (ce.blocker_shadow_set >= LIGHT_LINK_SET_MAX) ?
+                                        0u :
+                                        ce.blocker_shadow_set;
+        have_multilevel_shadow_linking = true;
+      }
+    }
+  }
+
+  assert(static_cursor == total_static);
+  assert(motion_cursor == num_motion_transforms);
+  assert(motion_pass_cursor == num_motion_pass_transforms);
+  assert(shader_override_cursor == num_shader_override_slots);
+
+  if (any_entry_has_attributes) {
+    /* GeometryManager::device_update_attributes() writes per-entry attribute maps
+     * and updates KernelInstanceEntry::attribute_map_offset. */
+    dscene->attributes_map.tag_realloc();
+  }
+
+  dscene->instance_entries.copy_to_device();
+  dscene->instance_entries.clear_modified();
+  if (total_static > 0) {
+    dscene->instance_tfm.copy_to_device();
+    dscene->instance_tfm.clear_modified();
+    dscene->instance_itfm.copy_to_device();
+    dscene->instance_itfm.clear_modified();
+  }
+  if (num_motion_transforms > 0) {
+    dscene->instance_motion.copy_to_device();
+    dscene->instance_motion.clear_modified();
+  }
+  if (num_motion_pass_transforms > 0) {
+    dscene->instance_motion_pass.copy_to_device();
+    dscene->instance_motion_pass.clear_modified();
+  }
+  if (num_shader_override_slots > 0) {
+    dscene->instance_shader_overrides.copy_to_device();
+    dscene->instance_shader_overrides.clear_modified();
+  }
+
+  dscene->data.bvh.have_multilevel_shadow_linking = have_multilevel_shadow_linking ? 1 : 0;
+  dscene->data.bvh.max_instance_depth = int(plan.max_depth);
+  dscene->data.kernel_features |= KERNEL_FEATURE_MULTILEVEL_INSTANCING;
+  if (plan.has_multilevel_motion && need_motion == Scene::MOTION_BLUR) {
+    dscene->data.bvh.have_motion = 1;
+  }
+}
+
 void ObjectManager::device_update_flags(Device * /*unused*/,
                                         DeviceScene *dscene,
                                         Scene *scene,
@@ -1854,6 +2198,15 @@ void ObjectManager::device_free(Device * /*unused*/, DeviceScene *dscene, bool f
   dscene->sss_group_geom_object.free_if_need_realloc(force_free);
   dscene->instance_tfm.free_if_need_realloc(force_free);
   dscene->instance_itfm.free_if_need_realloc(force_free);
+  dscene->instance_entries.free_if_need_realloc(force_free);
+  dscene->instance_motion.free_if_need_realloc(force_free);
+  dscene->instance_motion_pass.free_if_need_realloc(force_free);
+  dscene->instance_shader_overrides.free_if_need_realloc(force_free);
+  if (force_free) {
+    compiled_instance_plan_.reset();
+    instance_plan_valid_ = false;
+    instance_plan_ok_ = true;
+  }
 }
 
 void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, Progress &progress)
@@ -1943,6 +2296,9 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
 void ObjectManager::tag_update(Scene *scene, const uint32_t flag)
 {
   update_flags |= flag;
+  if (flag != GEOMETRY_MANAGER) {
+    instance_plan_valid_ = false;
+  }
 
   /* avoid infinite loops if the geometry manager tagged us for an update */
   if ((flag & GEOMETRY_MANAGER) == 0) {
