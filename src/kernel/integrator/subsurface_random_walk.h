@@ -5,6 +5,7 @@
 #include "kernel/bvh/bvh.h"
 
 #include "kernel/closure/volume.h"
+#include "kernel/geom/object.h"
 
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/path_state.h"
@@ -397,10 +398,12 @@ ccl_device_forceinline KernelSubsurfaceProxy subsurface_fetch_prim_proxy(
   return kernel_data_fetch(object_sss_proxy, hit_obj);
 }
 
-ccl_device_inline float3 subsurface_hit_world_normal(KernelGlobals kg,
-                                                     const int hit_object,
-                                                     const int hit_prim,
-                                                     const float time)
+ccl_device_inline float3 subsurface_hit_world_normal(
+    KernelGlobals kg,
+    const int hit_object,
+    const int hit_prim,
+    const float time,
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr)
 {
   const int position_offset = kernel_data_fetch(objects, hit_object).position_offset;
   const packed_uint3 vindex = kernel_data_fetch(tri_vindex, hit_prim);
@@ -412,13 +415,18 @@ ccl_device_inline float3 subsurface_hit_world_normal(KernelGlobals kg,
   float3 Ng = object_negative_scale_applied(object_flag) ? cross(v2 - v0, v1 - v0) :
                                                            cross(v1 - v0, v2 - v0);
   if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
-#  ifdef __OBJECT_MOTION__
     Transform itfm;
-    object_fetch_transform_motion_test(kg, hit_object, time, &itfm);
+    if (local_itfm != nullptr) {
+      itfm = *local_itfm;
+    }
+    else {
+#  ifdef __OBJECT_MOTION__
+      object_fetch_transform_motion_test(kg, hit_object, time, &itfm);
 #  else
-    (void)time;
-    const Transform itfm = object_fetch_transform(kg, hit_object, OBJECT_INVERSE_TRANSFORM);
+      (void)time;
+      itfm = object_fetch_transform(kg, hit_object, OBJECT_INVERSE_TRANSFORM);
 #  endif
+    }
     Ng = transform_direction_transposed(&itfm, Ng);
   }
   return safe_normalize(Ng);
@@ -513,6 +521,24 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   const float3 N = INTEGRATOR_STATE(state, subsurface, N);
   const int object = INTEGRATOR_STATE(state, isect, object);
   const int prim = INTEGRATOR_STATE(state, isect, prim);
+
+  MultilevelInstancePath ml_path ccl_optional_struct_init;
+  integrator_state_read_isect_multilevel(kg, state, &ml_path);
+  Transform composed_tfm;
+  Transform composed_itfm;
+  const ccl_private Transform *local_itfm = nullptr;
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      ml_path.inst_idx.x != INSTANCE_LEVEL_NONE)
+  {
+    multilevel_compose_object_transform(kg,
+                                        object,
+                                        ml_path.inst_entries,
+                                        ml_path.inst_idx,
+                                        time,
+                                        &composed_tfm,
+                                        &composed_itfm);
+    local_itfm = &composed_itfm;
+  }
 
 #  ifdef __KERNEL_GPU__
   const uint32_t walk_state = INTEGRATOR_STATE(state, subsurface, walk_state);
@@ -853,7 +879,7 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       scene_intersect_local_group(kg, &ray, &ss_isect, object, int(group_index));
     }
     else {
-      scene_intersect_local<true>(kg, &ray, &ss_isect, object, nullptr, 1);
+      scene_intersect_local<true>(kg, &ray, &ss_isect, object, nullptr, 1, local_itfm);
     }
     hit = (ss_isect.num_hits > 0);
 
@@ -1042,7 +1068,7 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
       float3 N_exit = N;
       if (kernel_data.integrator.train_guiding) {
         N_exit = subsurface_hit_world_normal(
-            kg, ss_isect.hits[0].object, ss_isect.hits[0].prim, time);
+            kg, ss_isect.hits[0].object, ss_isect.hits[0].prim, time, local_itfm);
         if (dot(N_exit, ray.D) < 0.0f) {
           N_exit = -N_exit;
         }

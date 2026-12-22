@@ -56,7 +56,7 @@ ccl_device_inline void film_write_data_passes(KernelGlobals kg,
         film_overwrite_pass_float(buffer + kernel_data.film.pass_depth, depth);
       }
       if (flag & PASSMASK(OBJECT_ID)) {
-        const float id = object_pass_id(kg, sd->object);
+        const float id = object_pass_id_sd(kg, sd);
         film_overwrite_pass_float(buffer + kernel_data.film.pass_object_id, id);
       }
       if (flag & PASSMASK(MATERIAL_ID)) {

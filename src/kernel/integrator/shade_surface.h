@@ -37,7 +37,10 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
   Ray ray ccl_optional_struct_init;
   integrator_state_read_ray(state, &ray);
 
-  shader_setup_from_ray(kg, sd, &ray, &isect);
+  MultilevelInstancePath ml_path ccl_optional_struct_init;
+  integrator_state_read_isect_multilevel(kg, state, &ml_path);
+
+  shader_setup_from_ray(kg, sd, &ray, &isect, &ml_path);
 
 #ifdef __SPECTRAL__
   shader_setup_wavelength(kg, sd, state);

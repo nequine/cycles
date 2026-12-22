@@ -16,6 +16,7 @@
 
 #include "kernel/globals.h"
 #include "kernel/types.h"
+#include "util/hash.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -115,30 +116,158 @@ ccl_device_inline Transform object_fetch_transform_motion_test(KernelGlobals kg,
   return tfm;
 }
 
+/* Multi-level instance transform composition. */
+
+ccl_device_inline Transform multilevel_fetch_entry_transform(KernelGlobals kg,
+                                                             const KernelInstanceEntry entry,
+                                                             const uint local_idx,
+                                                             const float time)
+{
+  if (entry.num_motion_steps > 1u) {
+    const uint steps = uint(entry.num_motion_steps);
+    const ccl_global DecomposedTransform *motion = &kernel_data_fetch(
+        instance_motion, entry.tfm_offset + local_idx * steps);
+    Transform tfm;
+    transform_motion_array_interpolate(&tfm, motion, int(steps), time);
+    return tfm;
+  }
+  return kernel_data_fetch(instance_tfm, entry.tfm_offset + local_idx);
+}
+
+ccl_device_inline void multilevel_compose_object_transform(KernelGlobals kg,
+                                                           const int object,
+                                                           const uint2 inst_entries,
+                                                           const uint4 inst_idx,
+                                                           const float time,
+                                                           ccl_private Transform *out_tfm,
+                                                           ccl_private Transform *out_itfm)
+{
+  Transform tfm = transform_identity();
+  for (uint level = 0u; level < 4u; ++level) {
+    const uint local_idx = multilevel_get_inst_idx(inst_idx, level);
+    if (local_idx == INSTANCE_LEVEL_NONE) {
+      break;
+    }
+    const uint entry_id = multilevel_unpack_entry_id(inst_entries, level);
+    const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+    tfm = tfm * multilevel_fetch_entry_transform(kg, entry, local_idx, time);
+  }
+  if (object != OBJECT_NONE) {
+    const uint leaf_flag = kernel_data_fetch(object_flag, object);
+#ifdef __OBJECT_MOTION__
+    if (leaf_flag & SD_OBJECT_MOTION) {
+      tfm = tfm * object_fetch_transform_motion(kg, object, time);
+    }
+    else
+#endif
+        if (!(leaf_flag & SD_OBJECT_TRANSFORM_APPLIED))
+    {
+      tfm = tfm * object_fetch_transform(kg, object, OBJECT_TRANSFORM);
+    }
+  }
+  *out_tfm = tfm;
+  if (out_itfm) {
+    *out_itfm = transform_inverse(tfm);
+  }
+}
+
+ccl_device_inline void shader_setup_object_transforms(KernelGlobals kg,
+                                                      ccl_private ShaderData *ccl_restrict sd,
+                                                      const float time)
+{
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      sd->inst_idx.x != INSTANCE_LEVEL_NONE)
+  {
+    multilevel_compose_object_transform(kg,
+                                        sd->object,
+                                        sd->inst_entries,
+                                        sd->inst_idx,
+                                        time,
+                                        &sd->ob_tfm_motion,
+                                        &sd->ob_itfm_motion);
+    sd->object_flag |= SD_OBJECT_MULTILEVEL_TRANSFORM;
+    if (transform_negative_scale(sd->ob_tfm_motion)) {
+      sd->object_flag |= SD_OBJECT_NEGATIVE_SCALE;
+    }
+    else {
+      sd->object_flag &= ~SD_OBJECT_NEGATIVE_SCALE;
+    }
+    return;
+  }
+
+  sd->object_flag &= ~SD_OBJECT_MULTILEVEL_TRANSFORM;
+#ifdef __OBJECT_MOTION__
+  if (sd->object_flag & SD_OBJECT_MOTION) {
+    sd->ob_tfm_motion = object_fetch_transform_motion(kg, sd->object, time);
+    sd->ob_itfm_motion = transform_inverse(sd->ob_tfm_motion);
+  }
+#endif
+}
+
+ccl_device_inline Transform object_fetch_motion_pass_transform_sd(
+    KernelGlobals kg, const ccl_private ShaderData *sd, enum ObjectVectorTransform type)
+{
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      sd->inst_idx.x != INSTANCE_LEVEL_NONE)
+  {
+    Transform tfm = transform_identity();
+    const uint step_offset = (type == OBJECT_PASS_MOTION_POST) ? 1u : 0u;
+    for (uint level = 0u; level < 4u; ++level) {
+      const uint local_idx = multilevel_get_inst_idx(sd->inst_idx, level);
+      if (local_idx == INSTANCE_LEVEL_NONE) {
+        break;
+      }
+      const uint entry_id = multilevel_unpack_entry_id(sd->inst_entries, level);
+      const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+      if (entry.motion_pass_offset != 0xFFFFFFFFu) {
+        tfm = tfm * kernel_data_fetch(instance_motion_pass,
+                                      entry.motion_pass_offset + local_idx * 2u + step_offset);
+      }
+      else if (entry.num_motion_steps > 1u) {
+        const float t = (type == OBJECT_PASS_MOTION_POST) ? 1.0f : 0.0f;
+        tfm = tfm * multilevel_fetch_entry_transform(kg, entry, local_idx, t);
+      }
+      else {
+        tfm = tfm * kernel_data_fetch(instance_tfm, entry.tfm_offset + local_idx);
+      }
+    }
+    if (sd->object != OBJECT_NONE) {
+      const uint leaf_flag = kernel_data_fetch(object_flag, sd->object);
+      if (leaf_flag & SD_OBJECT_MOTION) {
+        if (leaf_flag & SD_OBJECT_HAS_VERTEX_MOTION) {
+          tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type);
+        }
+        else {
+          /* Non-deforming object_motion_pass stores T(t) * inv(T(0.5)) (object.cpp:723). */
+          tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type) *
+                object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+        }
+      }
+      else if (!(leaf_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+        tfm = tfm * object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+      }
+    }
+    return tfm;
+  }
+  return object_fetch_motion_pass_transform(kg, sd->object, type);
+}
+
 /* Get transform matrix for shading point. */
 
 ccl_device_inline Transform object_get_transform(KernelGlobals kg,
                                                  const ccl_private ShaderData *sd)
 {
-#ifdef __OBJECT_MOTION__
-  return (sd->object_flag & SD_OBJECT_MOTION) ?
+  return (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) ?
              sd->ob_tfm_motion :
              object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
-#else
-  return object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
-#endif
 }
 
 ccl_device_inline Transform object_get_inverse_transform(KernelGlobals kg,
                                                          const ccl_private ShaderData *sd)
 {
-#ifdef __OBJECT_MOTION__
-  return (sd->object_flag & SD_OBJECT_MOTION) ?
+  return (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) ?
              sd->ob_itfm_motion :
              object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
-#else
-  return object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
-#endif
 }
 
 ccl_device_inline Transform lamp_get_inverse_transform(KernelGlobals kg,
@@ -154,12 +283,10 @@ ccl_device_inline void object_position_transform(KernelGlobals kg,
                                                  const ccl_private ShaderData *sd,
                                                  ccl_private T *P)
 {
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) {
     *P = transform_point_auto(&sd->ob_tfm_motion, *P);
     return;
   }
-#endif
 
   const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
   *P = transform_point(&tfm, *P);
@@ -172,12 +299,10 @@ ccl_device_inline void object_inverse_position_transform(KernelGlobals kg,
                                                          const ccl_private ShaderData *sd,
                                                          ccl_private T *P)
 {
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) {
     *P = transform_point_auto(&sd->ob_itfm_motion, *P);
     return;
   }
-#endif
 
   const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
   *P = transform_point(&tfm, *P);
@@ -200,14 +325,12 @@ ccl_device_inline void object_inverse_normal_transform(KernelGlobals kg,
                                                        const ccl_private ShaderData *sd,
                                                        ccl_private float3 *N)
 {
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) {
     if (sd->object != OBJECT_NONE) {
       *N = safe_normalize(transform_direction_transposed_auto(&sd->ob_tfm_motion, *N));
     }
     return;
   }
-#endif
 
   if (sd->object != OBJECT_NONE) {
     const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
@@ -221,12 +344,10 @@ ccl_device_inline void object_normal_transform(KernelGlobals kg,
                                                const ccl_private ShaderData *sd,
                                                ccl_private T *N)
 {
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) {
     *N = normalize(transform_direction_transposed_auto(&sd->ob_itfm_motion, *N));
     return;
   }
-#endif
 
   if (sd->object != OBJECT_NONE) {
     const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
@@ -245,12 +366,10 @@ ccl_device_inline void object_dir_transform(KernelGlobals kg,
                                             const ccl_private ShaderData *sd,
                                             ccl_private float3 *D)
 {
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) {
     *D = transform_direction_auto(&sd->ob_tfm_motion, *D);
     return;
   }
-#endif
 
   const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
   *D = transform_direction(&tfm, *D);
@@ -262,12 +381,10 @@ ccl_device_inline void object_inverse_dir_transform(KernelGlobals kg,
                                                     const ccl_private ShaderData *sd,
                                                     ccl_private float3 *D)
 {
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) {
     *D = transform_direction_auto(&sd->ob_itfm_motion, *D);
     return;
   }
-#endif
 
   const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_INVERSE_TRANSFORM);
   *D = transform_direction(&tfm, *D);
@@ -281,11 +398,9 @@ ccl_device_inline float3 object_location(KernelGlobals kg, const ccl_private Sha
     return make_float3(0.0f, 0.0f, 0.0f);
   }
 
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_MULTILEVEL_TRANSFORM)) {
     return make_float3(sd->ob_tfm_motion.x.w, sd->ob_tfm_motion.y.w, sd->ob_tfm_motion.z.w);
   }
-#endif
 
   const Transform tfm = object_fetch_transform_sd(kg, sd, OBJECT_TRANSFORM);
   return make_float3(tfm.x.w, tfm.y.w, tfm.z.w);
@@ -325,6 +440,37 @@ ccl_device_inline float object_pass_id(KernelGlobals kg, const int object)
   return kernel_data_fetch(objects, object).pass_id;
 }
 
+ccl_device_inline float object_pass_id_sd(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  if (sd->object == OBJECT_NONE) {
+    return 0.0f;
+  }
+
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      sd->inst_idx.x != INSTANCE_LEVEL_NONE)
+  {
+    int pass_id = 0;
+    bool has_override = false;
+    for (uint level = 0u; level < 4u; ++level) {
+      const uint local_idx = multilevel_get_inst_idx(sd->inst_idx, level);
+      if (local_idx == INSTANCE_LEVEL_NONE) {
+        break;
+      }
+      const uint entry_id = multilevel_unpack_entry_id(sd->inst_entries, level);
+      const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+      if ((entry.flags & INSTANCE_ENTRY_OVERRIDE_PASS_ID) && entry.pass_id != 0) {
+        pass_id = entry.pass_id;
+        has_override = true;
+      }
+    }
+    if (has_override) {
+      return float(pass_id);
+    }
+  }
+
+  return object_pass_id(kg, sd->object);
+}
+
 /* Light-group of object. */
 
 ccl_device_inline int object_lightgroup(KernelGlobals kg, const int object)
@@ -345,6 +491,24 @@ ccl_device_inline float object_random_number(KernelGlobals kg, const int object)
   }
 
   return kernel_data_fetch(objects, object).random_number;
+}
+
+ccl_device_inline float object_random_number_sd(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  if (sd->object == OBJECT_NONE) {
+    return 0.0f;
+  }
+
+  const float base = object_random_number(kg, sd->object);
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      sd->inst_idx.x != INSTANCE_LEVEL_NONE)
+  {
+    const uint64_t path_hash = multilevel_instance_hash(sd->inst_entries, sd->inst_idx);
+    const uint mixed = hash_uint2(__float_as_uint(base), uint(path_hash ^ (path_hash >> 32u)));
+    return uint_to_float_excl(mixed);
+  }
+
+  return base;
 }
 
 /* Particle ID from which this object was generated */

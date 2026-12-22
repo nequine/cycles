@@ -318,18 +318,21 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
 
 #ifdef __BVH_LOCAL__
 template<bool single_hit = false>
-ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
-                                                const ccl_private Ray *ray,
-                                                ccl_private LocalIntersection *local_isect,
-                                                const int local_object,
-                                                ccl_private uint *lcg_state,
-                                                const int max_hits)
+ccl_device_intersect bool scene_intersect_local(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int local_object,
+    ccl_private uint *lcg_state,
+    const int max_hits,
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr)
 {
   uint primitive_id_offset = kernel_data_fetch(object_prim_offset, local_object);
 
   metal::raytracing::ray r(ray->P, ray->D, ray->tmin, ray->tmax);
 
 #  if defined(__METALRT_MOTION__)
+  (void)local_itfm;
   metalrt_intersector_type metalrt_intersect;
   typename metalrt_intersector_type::result_type intersection;
 #  else
@@ -338,7 +341,9 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
 
   if (!(kernel_data_fetch(object_flag, local_object) & SD_OBJECT_TRANSFORM_APPLIED)) {
     /* Transform the ray into object's local space. */
-    Transform itfm = kernel_data_fetch(objects, local_object).itfm;
+    const Transform itfm = (local_itfm != nullptr) ?
+                               *local_itfm :
+                               kernel_data_fetch(objects, local_object).itfm;
     r.origin = transform_point(&itfm, r.origin);
     r.direction = transform_direction(&itfm, r.direction);
   }

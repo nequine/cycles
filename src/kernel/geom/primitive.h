@@ -35,7 +35,7 @@ ccl_device_forceinline T primitive_surface_attribute(KernelGlobals kg,
 {
   using BaseT = dual_base_t<T>;
 
-  if (desc.element & (ATTR_ELEMENT_OBJECT | ATTR_ELEMENT_MESH)) {
+  if (desc.element & (ATTR_ELEMENT_OBJECT | ATTR_ELEMENT_MESH | ATTR_ELEMENT_INSTANCE_ARRAY)) {
     return T(attribute_data_fetch<BaseT>(kg, desc.element, desc.offset));
   }
 
@@ -267,13 +267,24 @@ ccl_device_forceinline void primitive_motion_data_without_camera(KernelGlobals k
   }
 
   /* object motion. note that depending on the mesh having motion vectors, this
-   * transformation was set match the world/object space of motion_pre/post */
+   * transformation was set match the world/object space of motion_pre/post.
+   * For multi-level instances, object_fetch_motion_pass_transform_sd returns the
+   * composed object-to-world transform T(0) / T(1), so rigid world-space points
+   * must first be pulled back into leaf local space via the composed inverse. */
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      sd->inst_idx.x != INSTANCE_LEVEL_NONE && !(sd->object_flag & SD_OBJECT_HAS_VERTEX_MOTION))
+  {
+    const Transform itfm = object_get_inverse_transform(kg, sd);
+    *motion_pre = transform_point(&itfm, *motion_pre);
+    *motion_post = transform_point(&itfm, *motion_post);
+  }
+
   Transform tfm;
 
-  tfm = object_fetch_motion_pass_transform(kg, sd->object, OBJECT_PASS_MOTION_PRE);
+  tfm = object_fetch_motion_pass_transform_sd(kg, sd, OBJECT_PASS_MOTION_PRE);
   *motion_pre = transform_point(&tfm, *motion_pre);
 
-  tfm = object_fetch_motion_pass_transform(kg, sd->object, OBJECT_PASS_MOTION_POST);
+  tfm = object_fetch_motion_pass_transform_sd(kg, sd, OBJECT_PASS_MOTION_POST);
   *motion_post = transform_point(&tfm, *motion_post);
 }
 

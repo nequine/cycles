@@ -213,11 +213,15 @@ ccl_device bool shadow_linking_intersect(KernelGlobals kg, IntegratorState state
   /* Make a copy of primitives needed by the main path self-intersection check before writing the
    * new intersection. Those primitives will be restored before the main path is returned to the
    * intersect_closest state. */
-  shadow_linking_store_last_primitives(state);
+  shadow_linking_store_last_primitives(kg, state);
 
   /* Write intersection result into global integrator state memory, so that the
-   * shade_dedicated_light kernel can use it for calculation of the light sample. */
+   * shade_dedicated_light kernel can use it for calculation of the light sample.
+   * Clear multilevel path so shade_dedicated_light does not read the receiver's
+   * inst_idx/inst_entries when shading the dedicated light. */
   integrator_state_write_isect(state, &isect);
+  const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+  integrator_state_write_isect_multilevel(kg, state, &ml_none);
 
   integrator_path_next(state,
                        DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT,

@@ -33,20 +33,34 @@ ccl_device_forceinline bool shadow_linking_scene_need_shadow_ray(KernelGlobals k
  * These utilities makes a copy of the fields from the main intersection which are needed by the
  * intersect_closest kernel after the surface bounce. */
 
-ccl_device_forceinline void shadow_linking_store_last_primitives(IntegratorState state)
+ccl_device_forceinline void shadow_linking_store_last_primitives(KernelGlobals kg,
+                                                                 IntegratorState state)
 {
   INTEGRATOR_STATE_WRITE(state, shadow_link, last_isect_prim) = INTEGRATOR_STATE(
       state, isect, prim);
   INTEGRATOR_STATE_WRITE(state, shadow_link, last_isect_object) = INTEGRATOR_STATE(
       state, isect, object);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    INTEGRATOR_STATE_WRITE(state, shadow_link, last_isect_inst_idx) = INTEGRATOR_STATE(
+        state, isect, inst_idx);
+    INTEGRATOR_STATE_WRITE(state, shadow_link, last_isect_inst_entries) = INTEGRATOR_STATE(
+        state, isect, inst_entries);
+  }
 }
 
-ccl_device_forceinline void shadow_linking_restore_last_primitives(IntegratorState state)
+ccl_device_forceinline void shadow_linking_restore_last_primitives(KernelGlobals kg,
+                                                                   IntegratorState state)
 {
   INTEGRATOR_STATE_WRITE(state, isect, prim) = INTEGRATOR_STATE(
       state, shadow_link, last_isect_prim);
   INTEGRATOR_STATE_WRITE(state, isect, object) = INTEGRATOR_STATE(
       state, shadow_link, last_isect_object);
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    INTEGRATOR_STATE_WRITE(state, isect, inst_idx) = INTEGRATOR_STATE(
+        state, shadow_link, last_isect_inst_idx);
+    INTEGRATOR_STATE_WRITE(state, isect, inst_entries) = INTEGRATOR_STATE(
+        state, shadow_link, last_isect_inst_entries);
+  }
 }
 
 /* Schedule shadow linking intersection kernel if it is needed.

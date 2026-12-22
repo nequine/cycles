@@ -53,6 +53,7 @@ ccl_device_inline float shadow_linking_light_sample_mis_weight(
  * Expects that the current state of the ray is the one calculated by the surface bounce, and the
  * intersection corresponds to a point on an emitter. */
 ccl_device void shadow_linking_setup_ray_from_intersection(
+    KernelGlobals kg,
     IntegratorState state,
     ccl_private Ray *ccl_restrict ray,
     const ccl_private Intersection *ccl_restrict isect)
@@ -71,7 +72,14 @@ ccl_device void shadow_linking_setup_ray_from_intersection(
 
   ray->self.light_object = isect->object;
   ray->self.light_prim = isect->prim;
-  ray->self.instance_hash = 0ull;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    const uint4 last_inst_idx = INTEGRATOR_STATE(state, shadow_link, last_isect_inst_idx);
+    const uint2 last_inst_entries = INTEGRATOR_STATE(state, shadow_link, last_isect_inst_entries);
+    ray->self.instance_hash = multilevel_instance_hash(last_inst_entries, last_inst_idx);
+  }
+  else {
+    ray->self.instance_hash = 0ull;
+  }
 }
 
 ccl_device bool shadow_linking_shade_light(KernelGlobals kg,
@@ -182,7 +190,7 @@ ccl_device void shadow_linking_shade(KernelGlobals kg, IntegratorState state)
     return;
   }
 
-  shadow_linking_setup_ray_from_intersection(state, &ray, &isect);
+  shadow_linking_setup_ray_from_intersection(kg, state, &ray, &isect);
 
   /* Branch off shadow kernel. */
   IntegratorShadowState shadow_state = integrate_direct_light_shadow_init_common(
@@ -237,7 +245,7 @@ ccl_device void integrator_shade_dedicated_light(KernelGlobals kg,
 
   /* Restore self-intersection check primitives in the main state before returning to the
    * intersect_closest() state. */
-  shadow_linking_restore_last_primitives(state);
+  shadow_linking_restore_last_primitives(kg, state);
 #else
   kernel_assert(!"integrator_intersect_dedicated_light is not supposed to be scheduled");
 #endif

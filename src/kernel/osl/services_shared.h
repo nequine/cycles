@@ -1135,7 +1135,7 @@ ccl_device_inline bool osl_shared_get_object_standard_attribute(KernelGlobals kg
     return set_attribute(f, type, derivatives, val);
   }
   if (name == DeviceStrings::u_object_index) {
-    const float f = object_pass_id(kg, sd->object);
+    const float f = object_pass_id_sd(kg, sd);
     return set_attribute(f, type, derivatives, val);
   }
   if (name == DeviceStrings::u_object_is_light) {
@@ -1155,7 +1155,7 @@ ccl_device_inline bool osl_shared_get_object_standard_attribute(KernelGlobals kg
     return set_attribute(f, type, derivatives, val);
   }
   if (name == DeviceStrings::u_object_random) {
-    const float f = object_random_number(kg, sd->object);
+    const float f = object_random_number_sd(kg, sd);
     return set_attribute(f, type, derivatives, val);
   }
 

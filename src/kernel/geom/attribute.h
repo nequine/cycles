@@ -78,7 +78,9 @@ ccl_device_inline AttributeDescriptor find_attribute(const ccl_global AttributeM
   desc.element = (AttributeElement)attr_map.element;
 
   if (prim == PRIM_NONE &&
-      !(desc.element & (ATTR_ELEMENT_MESH | ATTR_ELEMENT_VOXEL | ATTR_ELEMENT_OBJECT)))
+      !(desc.element &
+        (ATTR_ELEMENT_MESH | ATTR_ELEMENT_VOXEL | ATTR_ELEMENT_OBJECT |
+         ATTR_ELEMENT_INSTANCE_ARRAY)))
   {
     return attribute_not_found();
   }
@@ -108,7 +110,52 @@ ccl_device_inline AttributeDescriptor find_attribute(KernelGlobals kg,
                                                      const ccl_private ShaderData *sd,
                                                      const uint64_t id)
 {
-  return find_attribute(kg, sd->object, sd->prim, id);
+  if (sd->object == OBJECT_NONE) {
+    return attribute_not_found();
+  }
+
+  const ccl_global AttributeMap *attributes_map = &kernel_data_fetch(attributes_map, 0);
+  const AttributeDescriptor proto_desc = find_attribute(
+      attributes_map, object_attribute_map_offset(kg, sd->object), sd->prim, id);
+
+  if (!(kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) ||
+      sd->inst_idx.x == INSTANCE_LEVEL_NONE)
+  {
+    return proto_desc;
+  }
+
+  /* USD domain precedence:
+   * 1. Prototype varying geometry primvar beats instancer constants or arrays. */
+  if (is_attribute_found(proto_desc) &&
+      !(proto_desc.element & (ATTR_ELEMENT_OBJECT | ATTR_ELEMENT_MESH)))
+  {
+    return proto_desc;
+  }
+
+  /* 2. Walk active instancer levels from innermost to outermost. */
+  for (int level = 3; level >= 0; --level) {
+    const uint local_idx = multilevel_get_inst_idx(sd->inst_idx, uint(level));
+    if (local_idx == INSTANCE_LEVEL_NONE) {
+      continue;
+    }
+    const uint entry_id = multilevel_unpack_entry_id(sd->inst_entries, uint(level));
+    const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+    if (entry.attribute_map_offset == uint(ATTR_STD_NOT_FOUND)) {
+      continue;
+    }
+    AttributeDescriptor inst_desc = find_attribute(
+        attributes_map, entry.attribute_map_offset, sd->prim, id);
+    if (is_attribute_found(inst_desc)) {
+      if (inst_desc.element & ATTR_ELEMENT_INSTANCE_ARRAY) {
+        const int elem_stride = (inst_desc.type == NODE_ATTR_MATRIX) ? 3 : 1;
+        inst_desc.offset += int(local_idx) * elem_stride;
+      }
+      return inst_desc;
+    }
+  }
+
+  /* 3. Fall back to prototype constant (or not found). */
+  return proto_desc;
 }
 
 /* Templated functions to read from the attribute data */

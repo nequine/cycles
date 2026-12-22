@@ -1190,7 +1190,7 @@ enum ShaderDataObjectFlag : uint {
                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
                      SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS |
-                     SD_OBJECT_DEFAULT_SURFACE)
+                     SD_OBJECT_DEFAULT_SURFACE | SD_OBJECT_MULTILEVEL_TRANSFORM)
 };
 
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
@@ -1259,12 +1259,11 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
   float3 dPdv;
 #endif
 
-#ifdef __OBJECT_MOTION__
-  /* Object <-> world space transformations for motion blur, cached to avoid
-   * re-interpolating them constantly for shading. */
+  /* Object <-> world space transformations for motion blur and composed
+   * multi-level instance transforms, cached to avoid recomputing them constantly
+   * for shading. */
   Transform ob_tfm_motion;
   Transform ob_itfm_motion;
-#endif
 
   /* ray start position, only set for backgrounds */
   float3 ray_P;

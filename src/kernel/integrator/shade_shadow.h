@@ -104,7 +104,10 @@ ccl_device_inline TransparentShadowEvalResult integrate_transparent_surface_shad
   Ray ray ccl_optional_struct_init;
   integrator_state_read_shadow_ray(state, &ray);
 
-  shader_setup_from_ray(kg, shadow_sd, &ray, &isect);
+  MultilevelInstancePath ml_path ccl_optional_struct_init;
+  integrator_state_read_shadow_isect_multilevel(kg, state, &ml_path, hit);
+
+  shader_setup_from_ray(kg, shadow_sd, &ray, &isect, &ml_path);
 
   /* Evaluate shader. */
   if (!(shadow_sd->shader_flag & SD_HAS_ONLY_VOLUME)) {

@@ -25,18 +25,6 @@ CCL_NAMESPACE_BEGIN
 
 /* ShaderData setup from incoming ray */
 
-ccl_device void shader_setup_object_transforms(KernelGlobals kg,
-                                               ccl_private ShaderData *ccl_restrict sd,
-                                               const float time)
-{
-#ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
-    sd->ob_tfm_motion = object_fetch_transform_motion(kg, sd->object, time);
-    sd->ob_itfm_motion = transform_inverse(sd->ob_tfm_motion);
-  }
-#endif
-}
-
 /* TODO: break this up if it helps reduce register pressure to load data from
  * global memory as we write it to shader-data.
  *
@@ -49,7 +37,9 @@ ccl_device_inline
     void shader_setup_from_ray(KernelGlobals kg,
                                ccl_private ShaderData *ccl_restrict sd,
                                const ccl_private Ray *ccl_restrict ray,
-                               const ccl_private Intersection *ccl_restrict isect)
+                               const ccl_private Intersection *ccl_restrict isect,
+                               const ccl_private MultilevelInstancePath *ccl_restrict ml_path =
+                                   nullptr)
 {
   /* Read intersection data into shader globals.
    *
@@ -62,9 +52,15 @@ ccl_device_inline
   sd->type = isect->type;
   sd->object = isect->object;
   sd->instance = isect->instance;
-  const MultilevelInstancePath ml_none = multilevel_instance_path_none();
-  sd->inst_idx = ml_none.inst_idx;
-  sd->inst_entries = ml_none.inst_entries;
+  if (ml_path != nullptr && (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING)) {
+    sd->inst_idx = ml_path->inst_idx;
+    sd->inst_entries = ml_path->inst_entries;
+  }
+  else {
+    const MultilevelInstancePath ml_none = multilevel_instance_path_none();
+    sd->inst_idx = ml_none.inst_idx;
+    sd->inst_entries = ml_none.inst_entries;
+  }
   sd->receiver_light_set = multilevel_resolve_receiver_light_set(
       kg, sd->object, sd->inst_entries, sd->inst_idx);
   sd->object_flag = kernel_data_fetch(object_flag, sd->object);
@@ -75,9 +71,7 @@ ccl_device_inline
   /* Read matrices and time. */
   sd->time = ray->time;
 
-#ifdef __OBJECT_MOTION__
   shader_setup_object_transforms(kg, sd, ray->time);
-#endif
 
   /* Read ray data into shader globals. */
   sd->wi = -ray->D;
@@ -117,6 +111,13 @@ ccl_device_inline
       object_dir_transform(kg, sd, &sd->dPdv);
 #endif
     }
+  }
+
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      sd->inst_idx.x != INSTANCE_LEVEL_NONE)
+  {
+    sd->shader = int(multilevel_resolve_shader(
+        kg, uint(sd->shader), sd->object, sd->inst_entries, sd->inst_idx));
   }
 
   sd->shader_flag = kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags;

@@ -29,7 +29,8 @@ ccl_device_inline
                                      ccl_private LocalIntersection *local_isect,
                                      const int local_object,
                                      ccl_private uint *lcg_state,
-                                     const int max_hits)
+                                     const int max_hits,
+                                     const ccl_private Transform *ccl_restrict local_itfm = nullptr)
 {
   /* todo:
    * - test if pushing distance on the stack helps (for non shadow rays)
@@ -61,11 +62,18 @@ ccl_device_inline
 
   const uint object_flag = kernel_data_fetch(object_flag, local_object);
   if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    if (local_itfm != nullptr) {
+      P = transform_point(local_itfm, ray->P);
+      dir = bvh_clamp_direction(transform_direction(local_itfm, ray->D));
+      idir = bvh_inverse_direction(dir);
+    }
+    else {
 #if BVH_FEATURE(BVH_MOTION)
-    bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
+      bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
 #else
-    bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
+      bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
 #endif
+    }
     object = local_object;
   }
 
@@ -219,14 +227,17 @@ ccl_device_inline
   return false;
 }
 
-ccl_device_inline bool BVH_FUNCTION_NAME(KernelGlobals kg,
-                                         const ccl_private Ray *ray,
-                                         ccl_private LocalIntersection *local_isect,
-                                         const int local_object,
-                                         ccl_private uint *lcg_state,
-                                         const int max_hits)
+ccl_device_inline bool BVH_FUNCTION_NAME(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int local_object,
+    ccl_private uint *lcg_state,
+    const int max_hits,
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr)
 {
-  return BVH_FUNCTION_FULL_NAME(BVH)(kg, ray, local_isect, local_object, lcg_state, max_hits);
+  return BVH_FUNCTION_FULL_NAME(BVH)(
+      kg, ray, local_isect, local_object, lcg_state, max_hits, local_itfm);
 }
 
 #undef BVH_FUNCTION_NAME

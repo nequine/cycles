@@ -51,6 +51,24 @@ ccl_device_inline bool subsurface_disk(KernelGlobals kg,
   const int object = INTEGRATOR_STATE(state, isect, object);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
 
+  MultilevelInstancePath ml_path ccl_optional_struct_init;
+  integrator_state_read_isect_multilevel(kg, state, &ml_path);
+  Transform composed_tfm;
+  Transform composed_itfm;
+  const ccl_private Transform *local_itfm = nullptr;
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) &&
+      ml_path.inst_idx.x != INSTANCE_LEVEL_NONE)
+  {
+    multilevel_compose_object_transform(kg,
+                                        object,
+                                        ml_path.inst_entries,
+                                        ml_path.inst_idx,
+                                        time,
+                                        &composed_tfm,
+                                        &composed_itfm);
+    local_itfm = &composed_itfm;
+  }
+
   /* Read subsurface scattering parameters. */
   const Spectrum radius = INTEGRATOR_STATE(state, subsurface, radius);
 
@@ -119,7 +137,7 @@ ccl_device_inline bool subsurface_disk(KernelGlobals kg,
       rng_state.rng_pixel, rng_state.rng_offset, rng_state.sample, 0x68bc21eb);
   const int max_hits = BSSRDF_MAX_HITS;
 
-  scene_intersect_local(kg, &ray, &ss_isect, object, &lcg_state, max_hits);
+  scene_intersect_local(kg, &ray, &ss_isect, object, &lcg_state, max_hits, local_itfm);
   const int num_eval_hits = min(ss_isect.num_hits, max_hits);
   if (num_eval_hits == 0) {
     return false;
@@ -147,7 +165,12 @@ ccl_device_inline bool subsurface_disk(KernelGlobals kg,
     if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
       /* Transform normal to world space. */
       Transform itfm;
-      object_fetch_transform_motion_test(kg, object, time, &itfm);
+      if (local_itfm != nullptr) {
+        itfm = *local_itfm;
+      }
+      else {
+        object_fetch_transform_motion_test(kg, object, time, &itfm);
+      }
       hit_Ng = normalize(transform_direction_transposed(&itfm, hit_Ng));
     }
 

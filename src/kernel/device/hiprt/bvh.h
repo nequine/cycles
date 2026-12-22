@@ -534,12 +534,14 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
 
 #ifdef __BVH_LOCAL__
 template<bool single_hit = false>
-ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
-                                                const ccl_private Ray *ray,
-                                                ccl_private LocalIntersection *local_isect,
-                                                const int local_object,
-                                                ccl_private uint *lcg_state,
-                                                const int max_hits)
+ccl_device_intersect bool scene_intersect_local(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int local_object,
+    ccl_private uint *lcg_state,
+    const int max_hits,
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr)
 {
   if (local_isect != nullptr) {
     local_isect->num_hits = 0;
@@ -563,11 +565,18 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
 
   const uint object_flag = kernel_data_fetch(object_flag, local_object);
   if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    if (local_itfm != nullptr) {
+      P = transform_point(local_itfm, ray->P);
+      dir = bvh_clamp_direction(transform_direction(local_itfm, ray->D));
+      idir = bvh_inverse_direction(dir);
+    }
+    else {
 #  ifdef __OBJECT_MOTION__
-    bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
+      bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
 #  else
-    bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
+      bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
 #  endif
+    }
   }
 
   hiprtRay ray_hip;

@@ -496,13 +496,16 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
 
 #ifdef __BVH_LOCAL__
 template<bool single_hit = false>
-ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
-                                                const ccl_private Ray *ray,
-                                                ccl_private LocalIntersection *local_isect,
-                                                const int local_object,
-                                                ccl_private uint *lcg_state,
-                                                const int max_hits)
+ccl_device_intersect bool scene_intersect_local(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int local_object,
+    ccl_private uint *lcg_state,
+    const int max_hits,
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr)
 {
+  (void)local_itfm;
   /* Note: some registers have hardcoded meaning.
    * Be careful when changing the values here. See the note at the top of this file for more
    * details. */
