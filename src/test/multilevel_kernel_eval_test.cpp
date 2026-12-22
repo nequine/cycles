@@ -426,6 +426,8 @@ TEST(MultilevelShading, MixedStaticAndMovingLevelsComposeAtTimeAndPassMotion)
   kentries[1].instance_count = 1u;
   kentries[1].leaf_object_index = 0;
 
+  /* 1. Scene::MOTION_BLUR layout: SD_OBJECT_MOTION set, object_motion populated,
+   *    object_motion_pass NOT allocated (nullptr) per src/scene/object.cpp:934-949. */
   KernelGlobalsCPU kg_base = {};
   kg_base.data.kernel_features = KERNEL_FEATURE_MULTILEVEL_INSTANCING;
   kg_base.objects.data = objects;
@@ -434,8 +436,8 @@ TEST(MultilevelShading, MixedStaticAndMovingLevelsComposeAtTimeAndPassMotion)
   kg_base.object_flag.width = 1;
   kg_base.object_motion.data = leaf_decomp;
   kg_base.object_motion.width = 3;
-  kg_base.object_motion_pass.data = object_motion_pass;
-  kg_base.object_motion_pass.width = 2;
+  kg_base.object_motion_pass.data = nullptr;
+  kg_base.object_motion_pass.width = 0;
   kg_base.instance_entries.data = kentries;
   kg_base.instance_entries.width = 2;
   kg_base.instance_tfm.data = static_tfms;
@@ -468,20 +470,123 @@ TEST(MultilevelShading, MixedStaticAndMovingLevelsComposeAtTimeAndPassMotion)
 
   /* Also verify helper routing uses ob_tfm_motion even when SD_OBJECT_MOTION is cleared. */
   sd.object_flag &= ~SD_OBJECT_MOTION;
-  float3 p = make_float3(1.0f, 0.0f, 0.0f);
+  const float3 local_p = make_float3(1.0f, 0.0f, 0.0f);
+  float3 p = local_p;
   object_position_transform(&kg, &sd, &p);
-  const float3 expected_p = transform_point(&expected_mid, make_float3(1.0f, 0.0f, 0.0f));
+  const float3 expected_p = transform_point(&expected_mid, local_p);
   EXPECT_NEAR(p.x, expected_p.x, 1e-5f);
   EXPECT_NEAR(p.y, expected_p.y, 1e-5f);
   EXPECT_NEAR(p.z, expected_p.z, 1e-5f);
 
   const Transform expected_pre = l0_steps[0] * l1_static * leaf_steps[0];
   const Transform expected_post = l0_steps[2] * l1_static * leaf_steps[2];
+  /* MOTION_BLUR path must read object_motion without dereferencing null object_motion_pass. */
   expect_transform_near(
       object_fetch_motion_pass_transform_sd(&kg, &sd, OBJECT_PASS_MOTION_PRE), expected_pre, 1e-5f);
   expect_transform_near(object_fetch_motion_pass_transform_sd(&kg, &sd, OBJECT_PASS_MOTION_POST),
                         expected_post,
                         1e-5f);
+
+  /* 2. Real Scene::MOTION_PASS layout (rigid non-deforming moving leaf):
+   *    SD_OBJECT_MOTION is NOT set, object_motion is nullptr, object_motion_pass stores
+   *    T_leaf(t) * inv(T_leaf(0.5)) per src/scene/object.cpp:723, 928-933. */
+  object_flags[0] = 0u;
+  kg.object_motion.data = nullptr;
+  kg.object_motion.width = 0;
+  kg.object_motion_pass.data = object_motion_pass;
+  kg.object_motion_pass.width = 2;
+  sd.object_flag = 0u;
+  shader_setup_object_transforms(&kg, &sd, 0.5f);
+  expect_transform_near(
+      object_fetch_motion_pass_transform_sd(&kg, &sd, OBJECT_PASS_MOTION_PRE), expected_pre, 1e-5f);
+  expect_transform_near(object_fetch_motion_pass_transform_sd(&kg, &sd, OBJECT_PASS_MOTION_POST),
+                        expected_post,
+                        1e-5f);
+
+  sd.P = transform_point(&expected_mid, local_p);
+  sd.prim = 0;
+  sd.type = PRIMITIVE_TRIANGLE;
+  float3 m_center, m_pre, m_post;
+  primitive_motion_data_without_camera(&kg, &sd, &m_center, &m_pre, &m_post);
+  const float3 expected_pre_p = transform_point(&expected_pre, local_p);
+  const float3 expected_post_p = transform_point(&expected_post, local_p);
+  EXPECT_NEAR(m_pre.x, expected_pre_p.x, 1e-5f);
+  EXPECT_NEAR(m_pre.y, expected_pre_p.y, 1e-5f);
+  EXPECT_NEAR(m_pre.z, expected_pre_p.z, 1e-5f);
+  EXPECT_NEAR(m_post.x, expected_post_p.x, 1e-5f);
+  EXPECT_NEAR(m_post.y, expected_post_p.y, 1e-5f);
+  EXPECT_NEAR(m_post.z, expected_post_p.z, 1e-5f);
+
+  /* 3. Moving-level fallback when motion_pass_offset == 0xFFFFFFFFu and num_motion_steps > 1. */
+  kentries[0].motion_pass_offset = 0xFFFFFFFFu;
+  kg.instance_motion_pass.data = nullptr;
+  kg.instance_motion_pass.width = 0;
+  expect_transform_near(
+      object_fetch_motion_pass_transform_sd(&kg, &sd, OBJECT_PASS_MOTION_PRE), expected_pre, 1e-5f);
+  expect_transform_near(object_fetch_motion_pass_transform_sd(&kg, &sd, OBJECT_PASS_MOTION_POST),
+                        expected_post,
+                        1e-5f);
+  kentries[0].motion_pass_offset = 0u;
+  kg.instance_motion_pass.data = l0_motion_pass;
+  kg.instance_motion_pass.width = 2;
+
+  /* 4. Real Scene::MOTION_PASS layout with SD_OBJECT_HAS_VERTEX_MOTION (no SD_OBJECT_MOTION):
+   *    object_motion_pass stores T_leaf(0) / T_leaf(1) directly (object.cpp:709-711, 721). */
+  Transform deform_motion_pass[2] = {leaf_steps[0], leaf_steps[2]};
+  kg.object_motion_pass.data = deform_motion_pass;
+  object_flags[0] = SD_OBJECT_HAS_VERTEX_MOTION;
+  objects[0].position_offset = 0;
+  objects[0].numverts = 3;
+  packed_uint3 deform_vindex[1] = {make_packed_uint3(0u, 1u, 2u)};
+  const float3 v_center = make_float3(0.0f, 0.0f, 0.0f);
+  const float3 v_pre = make_float3(0.0f, 0.0f, 1.0f);
+  const float3 v_post = make_float3(0.0f, 0.0f, 3.0f);
+  packed_float3 deform_verts[9] = {
+      /* center (0..2) */
+      packed_float3(v_center),
+      packed_float3(make_float3(1.0f, 0.0f, 0.0f)),
+      packed_float3(make_float3(0.0f, 1.0f, 0.0f)),
+      /* pre (3..5) */
+      packed_float3(v_pre),
+      packed_float3(make_float3(1.0f, 0.0f, 1.0f)),
+      packed_float3(make_float3(0.0f, 1.0f, 1.0f)),
+      /* post (6..8) */
+      packed_float3(v_post),
+      packed_float3(make_float3(1.0f, 0.0f, 3.0f)),
+      packed_float3(make_float3(0.0f, 1.0f, 3.0f)),
+  };
+  kg.tri_vindex.data = deform_vindex;
+  kg.tri_vindex.width = 1;
+  kg.tri_verts.data = deform_verts;
+  kg.tri_verts.width = 9;
+  sd.u = 0.0f;
+  sd.v = 0.0f;
+  sd.P = transform_point(&expected_mid, v_center);
+
+  /* 3-step vertex motion. */
+  objects[0].num_geom_steps = 3;
+  sd.object_flag = SD_OBJECT_HAS_VERTEX_MOTION;
+  shader_setup_object_transforms(&kg, &sd, 0.5f);
+  primitive_motion_data_without_camera(&kg, &sd, &m_center, &m_pre, &m_post);
+  const float3 exp_d3_pre = transform_point(&expected_pre, v_pre);
+  const float3 exp_d3_post = transform_point(&expected_post, v_post);
+  EXPECT_NEAR(m_pre.x, exp_d3_pre.x, 1e-5f);
+  EXPECT_NEAR(m_pre.y, exp_d3_pre.y, 1e-5f);
+  EXPECT_NEAR(m_pre.z, exp_d3_pre.z, 1e-5f);
+  EXPECT_NEAR(m_post.x, exp_d3_post.x, 1e-5f);
+  EXPECT_NEAR(m_post.y, exp_d3_post.y, 1e-5f);
+  EXPECT_NEAR(m_post.z, exp_d3_post.z, 1e-5f);
+
+  /* 2-step vertex motion (post falls back to pulling sd->P back to leaf local space). */
+  objects[0].num_geom_steps = 2;
+  primitive_motion_data_without_camera(&kg, &sd, &m_center, &m_pre, &m_post);
+  const float3 exp_d2_post = transform_point(&expected_post, v_center);
+  EXPECT_NEAR(m_pre.x, exp_d3_pre.x, 1e-5f);
+  EXPECT_NEAR(m_pre.y, exp_d3_pre.y, 1e-5f);
+  EXPECT_NEAR(m_pre.z, exp_d3_pre.z, 1e-5f);
+  EXPECT_NEAR(m_post.x, exp_d2_post.x, 1e-5f);
+  EXPECT_NEAR(m_post.y, exp_d2_post.y, 1e-5f);
+  EXPECT_NEAR(m_post.z, exp_d2_post.z, 1e-5f);
 }
 
 TEST(MultilevelShading, ComposedNegativeDeterminantFlipsObjectFlagCorrectly)
@@ -497,9 +602,26 @@ TEST(MultilevelShading, ComposedNegativeDeterminantFlipsObjectFlagCorrectly)
       transform_inverse(static_tfms[1]),
   };
 
+  packed_float3 mirror_verts[3] = {
+      packed_float3(make_float3(0.0f, 0.0f, 0.0f)),
+      packed_float3(make_float3(1.0f, 0.0f, 0.0f)),
+      packed_float3(make_float3(0.0f, 1.0f, 0.0f)),
+  };
+  packed_uint3 mirror_vindex[1] = {make_packed_uint3(0u, 1u, 2u)};
+  const float3 tilted_n = normalize(make_float3(1.0f, 0.0f, 1.0f));
+  packed_normal mirror_normals[3] = {
+      packed_normal(tilted_n),
+      packed_normal(tilted_n),
+      packed_normal(tilted_n),
+  };
+  uint mirror_tri_shaders[1] = {0u | uint(SHADER_SMOOTH_NORMAL)};
+  KernelShader mirror_shaders[1] = {};
+
   KernelObject objects[1] = {};
   objects[0].tfm = transform_identity();
   objects[0].itfm = transform_identity();
+  objects[0].position_offset = 0;
+  objects[0].mesh_volume.normal_offset = 0;
   uint object_flags[1] = {0u};
 
   KernelInstanceEntry kentries[2] = {};
@@ -517,6 +639,16 @@ TEST(MultilevelShading, ComposedNegativeDeterminantFlipsObjectFlagCorrectly)
   kg_base.objects.width = 1;
   kg_base.object_flag.data = object_flags;
   kg_base.object_flag.width = 1;
+  kg_base.shaders.data = mirror_shaders;
+  kg_base.shaders.width = 1;
+  kg_base.tri_shader.data = mirror_tri_shaders;
+  kg_base.tri_shader.width = 1;
+  kg_base.tri_verts.data = mirror_verts;
+  kg_base.tri_verts.width = 3;
+  kg_base.tri_vindex.data = mirror_vindex;
+  kg_base.tri_vindex.width = 1;
+  kg_base.attributes_normal.data = mirror_normals;
+  kg_base.attributes_normal.width = 3;
   kg_base.instance_entries.data = kentries;
   kg_base.instance_entries.width = 2;
   kg_base.instance_tfm.data = static_tfms;
@@ -526,23 +658,48 @@ TEST(MultilevelShading, ComposedNegativeDeterminantFlipsObjectFlagCorrectly)
   Profiler profiler;
   ThreadKernelGlobalsCPU kg(kg_base, nullptr, profiler, 0);
 
-  /* 1 mirrored level -> negative determinant -> SD_OBJECT_NEGATIVE_SCALE set. */
+  Ray ray = {};
+  ray.P = make_float3(-0.25f, 0.25f, 1.0f);
+  ray.D = make_float3(0.0f, 0.0f, -1.0f);
+  ray.time = 0.5f;
+  Intersection isect = {};
+  isect.t = 1.0f;
+  isect.u = 0.25f;
+  isect.v = 0.25f;
+  isect.prim = 0;
+  isect.object = 0;
+  isect.instance = OBJECT_NONE;
+  isect.type = PRIMITIVE_TRIANGLE;
+
+  /* 1 mirrored level -> negative determinant -> SD_OBJECT_NEGATIVE_SCALE set, and
+   * shader_setup_from_ray transforms N, Ng, dPdu, dPdv using composed negative scale. */
   ShaderData sd = {};
-  sd.object = 0;
-  sd.instance = OBJECT_NONE;
-  sd.inst_entries = make_test_entries(0u);
-  sd.inst_idx = make_test_inst_idx(0u);
-  sd.object_flag = 0u;
-  shader_setup_object_transforms(&kg, &sd, 0.5f);
+  MultilevelInstancePath path_1 = {make_test_inst_idx(0u), make_test_entries(0u)};
+  shader_setup_from_ray(&kg, &sd, &ray, &isect, &path_1);
   EXPECT_TRUE((sd.object_flag & SD_OBJECT_NEGATIVE_SCALE) != 0u);
   EXPECT_TRUE((sd.object_flag & SD_OBJECT_MULTILEVEL_TRANSFORM) != 0u);
+  EXPECT_NEAR(sd.P.x, -0.25f, 1e-5f);
+  EXPECT_NEAR(sd.P.y, 0.25f, 1e-5f);
+  EXPECT_NEAR(sd.Ng.z, 1.0f, 1e-5f);
+  EXPECT_NEAR(sd.N.x, -tilted_n.x, 1e-3f);
+  EXPECT_NEAR(sd.N.z, tilted_n.z, 1e-3f);
+  EXPECT_NEAR(sd.dPdu.x, -1.0f, 1e-5f);
+  EXPECT_NEAR(sd.dPdu.y, 0.0f, 1e-5f);
+  EXPECT_NEAR(sd.dPdv.x, 0.0f, 1e-5f);
+  EXPECT_NEAR(sd.dPdv.y, 1.0f, 1e-5f);
 
-  /* 2 mirrored levels -> positive determinant -> SD_OBJECT_NEGATIVE_SCALE cleared. */
-  sd.inst_entries = make_test_entries(0u, 1u);
-  sd.inst_idx = make_test_inst_idx(0u, 0u);
-  sd.object_flag = SD_OBJECT_NEGATIVE_SCALE;
-  shader_setup_object_transforms(&kg, &sd, 0.5f);
+  /* 2 mirrored levels -> positive determinant -> SD_OBJECT_NEGATIVE_SCALE cleared, and
+   * shader_setup_from_ray restores positive-scale N, Ng, dPdu, dPdv. */
+  ray.P = make_float3(0.25f, 0.25f, 1.0f);
+  MultilevelInstancePath path_2 = {make_test_inst_idx(0u, 0u), make_test_entries(0u, 1u)};
+  shader_setup_from_ray(&kg, &sd, &ray, &isect, &path_2);
   EXPECT_EQ(sd.object_flag & SD_OBJECT_NEGATIVE_SCALE, 0u);
+  EXPECT_NEAR(sd.P.x, 0.25f, 1e-5f);
+  EXPECT_NEAR(sd.Ng.z, 1.0f, 1e-5f);
+  EXPECT_NEAR(sd.N.x, tilted_n.x, 1e-3f);
+  EXPECT_NEAR(sd.N.z, tilted_n.z, 1e-3f);
+  EXPECT_NEAR(sd.dPdu.x, 1.0f, 1e-5f);
+  EXPECT_NEAR(sd.dPdv.y, 1.0f, 1e-5f);
 }
 
 TEST(MultilevelShading, UsdPrimvarDomainPrecedenceAndInstanceArrayIndexing)
@@ -551,12 +708,14 @@ TEST(MultilevelShading, UsdPrimvarDomainPrecedenceAndInstanceArrayIndexing)
   const uint64_t id_display_color = 102ull;
   const uint64_t id_only_proto = 103ull;
   const uint64_t id_inst_matrix = 104ull;
+  const uint64_t id_inner_const = 105ull;
 
   /* Cycles AttributeMap entries are laid out with stride ATTR_PRIM_TYPES (2).
    * Prototype map at offset 0: vertex "uv", constant "displayColor", constant "onlyProto".
    * Level 0 (outer) map at offset 8: instance array "displayColor", constant "uv",
-   *                                     instance array matrix "instMatrix".
-   * Level 1 (inner) map at offset 16: instance array "displayColor". */
+   *                                     instance array matrix "instMatrix",
+   *                                     instance array "innerConst".
+   * Level 1 (inner) map at offset 18: instance array "displayColor", constant "innerConst". */
   AttributeMap attr_maps[] = {
       /* Prototype (0..7) */
       {id_uv, 1, uint16_t(ATTR_ELEMENT_VERTEX), uint8_t(NODE_ATTR_FLOAT2), 0},
@@ -567,30 +726,47 @@ TEST(MultilevelShading, UsdPrimvarDomainPrecedenceAndInstanceArrayIndexing)
       {id_only_proto, 3, uint16_t(ATTR_ELEMENT_OBJECT), uint8_t(NODE_ATTR_FLOAT3), 0},
       {uint64_t(ATTR_STD_NONE), 0, 0, 0, 0},
       {uint64_t(ATTR_STD_NONE), 0, 0, 0, 0},
-      /* Level 0 outer (8..15) */
+      /* Level 0 outer (8..17) */
       {id_display_color, 10, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_FLOAT3), 0},
       {id_display_color, 10, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_FLOAT3), 0},
       {id_uv, 20, uint16_t(ATTR_ELEMENT_OBJECT), uint8_t(NODE_ATTR_FLOAT2), 0},
       {id_uv, 20, uint16_t(ATTR_ELEMENT_OBJECT), uint8_t(NODE_ATTR_FLOAT2), 0},
       {id_inst_matrix, 30, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_MATRIX), 0},
       {id_inst_matrix, 30, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_MATRIX), 0},
+      {id_inner_const, 50, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_FLOAT3), 0},
+      {id_inner_const, 50, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_FLOAT3), 0},
       {uint64_t(ATTR_STD_NONE), 0, 0, 0, 0},
       {uint64_t(ATTR_STD_NONE), 0, 0, 0, 0},
-      /* Level 1 inner (16..19) */
+      /* Level 1 inner (18..23) */
       {id_display_color, 40, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_FLOAT3), 0},
       {id_display_color, 40, uint16_t(ATTR_ELEMENT_INSTANCE_ARRAY), uint8_t(NODE_ATTR_FLOAT3), 0},
+      {id_inner_const, 60, uint16_t(ATTR_ELEMENT_OBJECT), uint8_t(NODE_ATTR_FLOAT3), 0},
+      {id_inner_const, 60, uint16_t(ATTR_ELEMENT_OBJECT), uint8_t(NODE_ATTR_FLOAT3), 0},
       {uint64_t(ATTR_STD_NONE), 0, 0, 0, 0},
       {uint64_t(ATTR_STD_NONE), 0, 0, 0, 0},
   };
 
   /* Attributes float3 buffer for primitive_surface_attribute check. */
-  packed_float3 attr_float3[42] = {};
+  packed_float3 attr_float3[61] = {};
   attr_float3[2] = packed_float3(make_float3(1.0f, 0.0f, 0.0f));   /* prototype constant */
   attr_float3[3] = packed_float3(make_float3(0.2f, 0.4f, 0.6f));   /* onlyProto constant */
   attr_float3[10] = packed_float3(make_float3(0.0f, 1.0f, 0.0f));  /* level 0 [0] */
   attr_float3[11] = packed_float3(make_float3(0.0f, 0.0f, 1.0f));  /* level 0 [1] */
   attr_float3[40] = packed_float3(make_float3(0.0f, 1.0f, 1.0f));  /* level 1 [0] */
   attr_float3[41] = packed_float3(make_float3(1.0f, 1.0f, 0.0f));  /* level 1 [1] */
+  attr_float3[51] = packed_float3(make_float3(0.1f, 0.2f, 0.3f));  /* outer innerConst [1] */
+  attr_float3[60] = packed_float3(make_float3(0.9f, 0.5f, 0.1f));  /* inner constant override */
+
+  /* Attributes float4 buffer for primitive_attribute_matrix check (3 float4 per Transform). */
+  const Transform expected_mat0 = transform_translate(1.0f, 2.0f, 3.0f);
+  const Transform expected_mat1 = transform_translate(4.0f, 5.0f, 6.0f);
+  float4 attr_float4[36] = {};
+  attr_float4[30] = expected_mat0.x;
+  attr_float4[31] = expected_mat0.y;
+  attr_float4[32] = expected_mat0.z;
+  attr_float4[33] = expected_mat1.x;
+  attr_float4[34] = expected_mat1.y;
+  attr_float4[35] = expected_mat1.z;
 
   KernelObject objects[1] = {};
   objects[0].attribute_map_offset = 0u;
@@ -600,7 +776,7 @@ TEST(MultilevelShading, UsdPrimvarDomainPrecedenceAndInstanceArrayIndexing)
   kentries[0].attribute_map_offset = 8u;
   kentries[0].instance_count = 2u;
   kentries[1] = make_test_kentry();
-  kentries[1].attribute_map_offset = 16u;
+  kentries[1].attribute_map_offset = 18u;
   kentries[1].instance_count = 2u;
   kentries[1].leaf_object_index = 0;
 
@@ -611,7 +787,9 @@ TEST(MultilevelShading, UsdPrimvarDomainPrecedenceAndInstanceArrayIndexing)
   kg_base.attributes_map.data = attr_maps;
   kg_base.attributes_map.width = sizeof(attr_maps) / sizeof(attr_maps[0]);
   kg_base.attributes_float3.data = attr_float3;
-  kg_base.attributes_float3.width = 42;
+  kg_base.attributes_float3.width = 61;
+  kg_base.attributes_float4.data = attr_float4;
+  kg_base.attributes_float4.width = 36;
   kg_base.instance_entries.data = kentries;
   kg_base.instance_entries.width = 2;
   Profiler profiler;
@@ -648,6 +826,25 @@ TEST(MultilevelShading, UsdPrimvarDomainPrecedenceAndInstanceArrayIndexing)
   EXPECT_EQ(mat_desc.element, ATTR_ELEMENT_INSTANCE_ARRAY);
   EXPECT_EQ(mat_desc.type, NODE_ATTR_MATRIX);
   EXPECT_EQ(mat_desc.offset, 33);
+  expect_transform_near(primitive_attribute_matrix(&kg, mat_desc), expected_mat1, 1e-6f);
+
+  /* Inner ATTR_ELEMENT_OBJECT overrides outer ATTR_ELEMENT_INSTANCE_ARRAY. */
+  const AttributeDescriptor inner_const_desc = find_attribute(&kg, &sd, id_inner_const);
+  EXPECT_EQ(inner_const_desc.element, ATTR_ELEMENT_OBJECT);
+  EXPECT_EQ(inner_const_desc.offset, 60);
+  const float3 inner_const_val = primitive_surface_attribute<float3>(&kg, &sd, inner_const_desc);
+  EXPECT_NEAR(inner_const_val.x, 0.9f, 1e-6f);
+  EXPECT_NEAR(inner_const_val.y, 0.5f, 1e-6f);
+  EXPECT_NEAR(inner_const_val.z, 0.1f, 1e-6f);
+
+  /* sd.prim == PRIM_NONE still resolves ATTR_ELEMENT_INSTANCE_ARRAY and falls through vertex. */
+  sd.prim = PRIM_NONE;
+  const AttributeDescriptor dc_no_prim = find_attribute(&kg, &sd, id_display_color);
+  EXPECT_EQ(dc_no_prim.element, ATTR_ELEMENT_INSTANCE_ARRAY);
+  EXPECT_EQ(dc_no_prim.offset, 41);
+  const AttributeDescriptor uv_no_prim = find_attribute(&kg, &sd, id_uv);
+  EXPECT_EQ(uv_no_prim.element, ATTR_ELEMENT_OBJECT);
+  EXPECT_EQ(uv_no_prim.offset, 20);
 }
 
 TEST(MultilevelShading, MaterialOverrideStrengthPrecedence)

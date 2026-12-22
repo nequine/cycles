@@ -233,18 +233,28 @@ ccl_device_inline Transform object_fetch_motion_pass_transform_sd(
     }
     if (sd->object != OBJECT_NONE) {
       const uint leaf_flag = kernel_data_fetch(object_flag, sd->object);
+#ifdef __OBJECT_MOTION__
       if (leaf_flag & SD_OBJECT_MOTION) {
-        if (leaf_flag & SD_OBJECT_HAS_VERTEX_MOTION) {
-          tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type);
-        }
-        else {
-          /* Non-deforming object_motion_pass stores T(t) * inv(T(0.5)) (object.cpp:723). */
-          tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type) *
-                object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
-        }
+        /* Scene::MOTION_BLUR sets SD_OBJECT_MOTION and leaves object_motion_pass unallocated;
+         * interpolate object_motion directly at shutter open/close. */
+        const float t = (type == OBJECT_PASS_MOTION_POST) ? 1.0f : 0.0f;
+        tfm = tfm * object_fetch_transform_motion(kg, sd->object, t);
+      }
+      else
+#endif
+          if (leaf_flag & SD_OBJECT_HAS_VERTEX_MOTION)
+      {
+        /* Scene::MOTION_PASS stores T_leaf(0) / T_leaf(1) directly for deforming leaves. */
+        tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type);
       }
       else if (!(leaf_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
-        tfm = tfm * object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+        /* Scene::MOTION_PASS stores T_leaf(t) * inv(T_leaf(0.5)) (object.cpp:723) or identity
+         * when static (object.cpp:728); right-multiplying T_leaf(0.5) recovers T_leaf(t). */
+        tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type) *
+              object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
+      }
+      else {
+        tfm = tfm * object_fetch_motion_pass_transform(kg, sd->object, type);
       }
     }
     return tfm;
