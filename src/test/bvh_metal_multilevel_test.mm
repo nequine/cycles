@@ -1844,6 +1844,7 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
 
   const void *child_ias_f3_raw =
       (__bridge const void *)static_cast<BVHMetal *>(child->bvh.get())->accel_struct;
+  EXPECT_NE(child_ias_f3_raw, nullptr);
   EXPECT_NE(child_ias_f3_raw, child_ias_f2_raw);
   EXPECT_TRUE(delayed_free_list_contains(mdev, child_ias_f2_raw));
   EXPECT_NE(cmd3.status, MTLCommandBufferStatusCompleted);
@@ -1891,6 +1892,149 @@ TEST(BVHMetalMultilevel, PartialSubIASRefitRetainsOldIASUntilCommandBufferComple
             << " overlapHitT=" << hit_t_f3 << "\n";
   EXPECT_GT(m_f3.non_zero_pixels, 150u);
   EXPECT_LT(m_f3.rmse, 1e-3);
+}
+
+TEST(BVHMetalMultilevel, RootGroupOverrideOnlyUpdatePreservesMetalRTInstanceBase)
+{
+  const int width = 64;
+  const int height = 64;
+  const int samples = 8;
+
+  auto build_scene = [](Scene *scene, const bool swap_overrides) {
+    setup_ortho_camera_and_lights(scene, width, height, 4.0f, false, false, false);
+    Shader *mat_root = make_diffuse_shader(scene, "/Mats/RootBase", make_float3(0.25f, 0.75f, 0.25f));
+    Shader *mat_red = make_diffuse_shader(scene, "/Mats/RootGrpRed", make_float3(0.9f, 0.1f, 0.1f));
+    Shader *mat_blue = make_diffuse_shader(scene, "/Mats/RootGrpBlue", make_float3(0.1f, 0.2f, 0.9f));
+
+    /* Regular root object + non-root leaf prototype guarantee root_group_base >= 2. */
+    Mesh *root_mesh = make_quad_mesh_node(scene, "/Mesh/RegularRootQuad", 0.35f, mat_root);
+    Object *root_ob = scene->create_node<Object>();
+    root_ob->name = ustring("/Obj/RegularRootQuad");
+    root_ob->set_geometry(root_mesh);
+    root_ob->set_tfm(transform_translate(make_float3(0.0f, 1.35f, 0.0f)));
+    root_ob->attach_to_root = true;
+    root_ob->has_explicit_material_binding = true;
+    root_ob->tag_update(scene);
+
+    Mesh *leaf_mesh = make_quad_mesh_node(scene, "/Mesh/RootGrpLeafQuad", 0.55f, mat_root);
+    Object *leaf_ob = scene->create_node<Object>();
+    leaf_ob->name = ustring("/Obj/RootGrpLeafQuad");
+    leaf_ob->set_geometry(leaf_mesh);
+    leaf_ob->attach_to_root = false;
+    leaf_ob->has_explicit_material_binding = true;
+    leaf_ob->tag_update(scene);
+
+    InstanceGroup *group = scene->create_node<InstanceGroup>();
+    group->name = ustring("/Groups/RootOnlyOverride");
+    group->is_root_attached = true;
+    {
+      InstanceEntry e;
+      e.child_type = InstanceEntry::CHILD_OBJECT;
+      e.child = leaf_ob;
+      e.transforms.resize(2);
+      e.transforms[0] = transform_translate(make_float3(-0.85f, -0.4f, 0.0f));
+      e.transforms[1] = transform_translate(make_float3(0.85f, -0.4f, 0.0f));
+      e.instance_shader_overrides.resize(2);
+      e.instance_shader_overrides[0] = swap_overrides ? mat_blue : mat_red;
+      e.instance_shader_overrides[1] = swap_overrides ? mat_red : mat_blue;
+      e.shader_override_strength = 1;
+      group->entries.push_back(std::move(e));
+    }
+    scene->object_manager->tag_update(scene, ObjectManager::UPDATE_ALL);
+  };
+
+  SessionParams sp = make_session_params(DEVICE_METAL, samples);
+  SceneParams scp = make_scene_params(BVH_TYPE_DYNAMIC);
+  unique_ptr<Session> session = make_unique<Session>(sp, scp);
+  Scene *scene = session->scene.get();
+  MetalDevice *mdev = static_cast<MetalDevice *>(session->device.get());
+  EXPECT_NE(mdev, nullptr);
+  if (mdev == nullptr) {
+    return;
+  }
+  EXPECT_TRUE(mdev->use_metalrt);
+
+  build_scene(scene, false);
+
+  std::vector<float> frame1_pixels;
+  session->set_output_driver(make_unique<MemoryOutputDriver>(width, height, frame1_pixels));
+
+  BufferParams bp;
+  bp.width = width;
+  bp.height = height;
+  bp.full_width = width;
+  bp.full_height = height;
+
+  session->reset(sp, bp);
+  session->start();
+  session->wait();
+  EXPECT_FALSE(mdev->has_error);
+
+  InstanceGroup *group = find_group_by_name(scene, "/Groups/RootOnlyOverride");
+  EXPECT_NE(group, nullptr);
+  if (!group) {
+    return;
+  }
+  const void *root_ias_f1_raw =
+      (__bridge const void *)static_cast<BVHMetal *>(scene->bvh.get())->accel_struct;
+  EXPECT_NE(root_ias_f1_raw, nullptr);
+  EXPECT_EQ(scene->dscene.instance_entries.size(), 1u);
+  if (scene->dscene.instance_entries.size() != 1u) {
+    return;
+  }
+  const uint32_t base_f1 = scene->dscene.instance_entries.data()[0].ias_instance_base;
+  EXPECT_GE(base_f1, 2u);
+
+  const RenderResult cpu_f1 = render_with_device(
+      DEVICE_CPU, width, height, samples, false, [&](Scene *s, int /*w*/, int /*h*/) {
+        build_scene(s, false);
+      });
+  const ImageMetrics m_f1 = compare_images(frame1_pixels, cpu_f1.combined, 3);
+  EXPECT_GT(m_f1.non_zero_pixels, 150u);
+  EXPECT_LT(m_f1.rmse, 1e-3);
+
+  /* Frame 2: mutate ONLY material overrides (OVERRIDES_MODIFIED, no TRANSFORM_MODIFIED).
+   * device_update_bvh() must NOT run (root IAS pointer stays identical), and
+   * ias_instance_base must stay patched to base_f1 instead of reverting to 0. */
+  std::swap(group->entries[0].instance_shader_overrides[0],
+            group->entries[0].instance_shader_overrides[1]);
+  group->tag_update(scene, OVERRIDES_MODIFIED);
+
+  Progress progress;
+  scene->device_update(mdev, progress);
+  EXPECT_FALSE(mdev->has_error);
+
+  const void *root_ias_f2_raw =
+      (__bridge const void *)static_cast<BVHMetal *>(scene->bvh.get())->accel_struct;
+  EXPECT_EQ(root_ias_f2_raw, root_ias_f1_raw);
+  EXPECT_EQ(scene->dscene.instance_entries.data()[0].ias_instance_base, base_f1);
+
+  std::vector<float> frame2_pixels;
+  session->set_output_driver(make_unique<MemoryOutputDriver>(width, height, frame2_pixels));
+  session->reset(sp, bp);
+  session->start();
+  session->wait();
+  EXPECT_FALSE(mdev->has_error);
+
+  const void *root_ias_after_f2_raw =
+      (__bridge const void *)static_cast<BVHMetal *>(scene->bvh.get())->accel_struct;
+  EXPECT_EQ(root_ias_after_f2_raw, root_ias_f1_raw);
+
+  const ImageMetrics diff_f2_f1 = compare_images(frame2_pixels, frame1_pixels, 3);
+  const RenderResult cpu_f2 = render_with_device(
+      DEVICE_CPU, width, height, samples, false, [&](Scene *s, int /*w*/, int /*h*/) {
+        build_scene(s, true);
+      });
+  const ImageMetrics m_f2 = compare_images(frame2_pixels, cpu_f2.combined, 3);
+  std::cout << "RootGroupOverrideOnlyUpdatePreservesMetalRTInstanceBase: base=" << base_f1
+            << " f1RMSE=" << m_f1.rmse << " f2RMSE=" << m_f2.rmse
+            << " f2VsF1RMSE=" << diff_f2_f1.rmse
+            << " f2VsF1MaxDiff=" << diff_f2_f1.max_diff
+            << " nonZeroPixels=" << m_f2.non_zero_pixels << "\n";
+  EXPECT_GT(diff_f2_f1.rmse, 0.005);
+  EXPECT_GT(diff_f2_f1.max_diff, 0.05);
+  EXPECT_GT(m_f2.non_zero_pixels, 150u);
+  EXPECT_LT(m_f2.rmse, 1e-3);
 }
 
 #ifdef CYCLES_HAS_HYDRA_SESSION
@@ -2151,6 +2295,10 @@ int main(int argc, char **argv)
     else {
       std::cout << "[  FAILED  ] " << t.suite << "." << t.name << "\n";
     }
+  }
+  if (ran == 0) {
+    std::cerr << "0 tests matched.\n";
+    return 1;
   }
   if (standalone_failures() != 0) {
     std::cerr << standalone_failures() << " assertion(s) failed.\n";

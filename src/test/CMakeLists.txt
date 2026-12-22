@@ -86,6 +86,10 @@ if(APPLE AND WITH_CYCLES_DEVICE_METAL)
 endif()
 
 if(WITH_GTESTS)
+  if(TARGET cycles_hydra)
+    add_definitions(-DCYCLES_HAS_HYDRA_SESSION)
+    list(APPEND LIB cycles_hydra)
+  endif()
   set(INC_SYS "")
   blender_add_test_suite_executable(cycles "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 endif()
@@ -224,7 +228,7 @@ if(NOT WITH_GTESTS)
   )
   add_test(NAME cycles_multilevel_kernel_eval_test COMMAND cycles_multilevel_kernel_eval_test)
 
-  if(APPLE)
+  if(APPLE AND WITH_CYCLES_DEVICE_METAL)
     add_executable(cycles_bvh_metal_multilevel_test bvh_metal_multilevel_test.mm)
     target_compile_definitions(cycles_bvh_metal_multilevel_test PRIVATE
       CYCLES_BVH_METAL_MULTILEVEL_STANDALONE_MAIN

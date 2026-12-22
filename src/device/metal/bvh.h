@@ -138,7 +138,21 @@ class BVHMetal : public BVH {
   vector<uint8_t> entry_is_wrapper_;
   vector<uint32_t> entry_visibility_;
 
+  struct EntryTracking {
+    vector<uint32_t> ids;
+    vector<uint32_t> counts;
+    vector<uint16_t> motion_steps;
+    vector<const void *> child_as;
+    vector<uint8_t> is_group;
+    vector<uint8_t> is_attached;
+    vector<uint8_t> is_wrapper;
+    vector<uint32_t> visibility;
+
+    void reserve(size_t n);
+  };
+
   void clear_instance_entry_tracking();
+  void apply_entry_tracking(EntryTracking &&tracking);
   API_AVAILABLE(macos(11.0))
   id<MTLAccelerationStructure> make_null_BLAS(id<MTLDevice> mtl_device, id<MTLCommandQueue> queue);
   API_AVAILABLE(macos(11.0))
@@ -150,9 +164,10 @@ class BVHMetal : public BVH {
                               size_t slot_index,
                               bool check_child_as,
                               bool check_visibility) const;
-  void record_entry_tracking(const CompiledInstanceEntry &entry,
-                             const BVHMetal *child_bvh,
-                             bool is_wrapper = false);
+  static void record_entry_tracking(EntryTracking &dst,
+                                    const CompiledInstanceEntry &entry,
+                                    const BVHMetal *child_bvh,
+                                    bool is_wrapper = false);
 };
 
 CCL_NAMESPACE_END

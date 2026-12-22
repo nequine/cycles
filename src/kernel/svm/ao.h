@@ -85,7 +85,9 @@ ccl_device float svm_ao(
       const ccl_private Transform *local_itfm = (sd->object_flag & SD_OBJECT_MULTILEVEL_TRANSFORM) ?
                                                     &sd->ob_itfm_motion :
                                                     nullptr;
-      if (!scene_intersect_local(kg, &ray, nullptr, sd->object, nullptr, 0, local_itfm)) {
+      if (!scene_intersect_local(
+              kg, &ray, nullptr, sd->object, nullptr, 0, local_itfm, ray.self.instance_hash))
+      {
         unoccluded++;
       }
     }

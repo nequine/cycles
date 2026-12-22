@@ -209,7 +209,9 @@ ccl_device float3 svm_bevel(
     const ccl_private Transform *local_itfm = (sd->object_flag & SD_OBJECT_MULTILEVEL_TRANSFORM) ?
                                                   &sd->ob_itfm_motion :
                                                   nullptr;
-    scene_intersect_local(kg, &ray, &isect, sd->object, &lcg_state, LOCAL_MAX_HITS, local_itfm);
+    const uint64_t target_instance_hash = multilevel_instance_hash(sd->inst_entries, sd->inst_idx);
+    scene_intersect_local(
+        kg, &ray, &isect, sd->object, &lcg_state, LOCAL_MAX_HITS, local_itfm, target_instance_hash);
 
     const int num_eval_hits = min(isect.num_hits, LOCAL_MAX_HITS);
 

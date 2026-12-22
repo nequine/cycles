@@ -524,6 +524,8 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
 
   MultilevelInstancePath ml_path ccl_optional_struct_init;
   integrator_state_read_isect_multilevel(kg, state, &ml_path);
+  const uint64_t target_instance_hash = multilevel_instance_hash(ml_path.inst_entries,
+                                                                 ml_path.inst_idx);
   Transform composed_tfm;
   Transform composed_itfm;
   const ccl_private Transform *local_itfm = nullptr;
@@ -876,10 +878,12 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
      * (group_index > 0) and ungrouped (group_index == 0) via ONE single 1-level BLAS intersector
      * call site; when have_sss_groups == 0, dead-code elimination leaves only single-BLAS. */
     if (kernel_data.bvh.have_sss_groups) {
-      scene_intersect_local_group(kg, &ray, &ss_isect, object, int(group_index));
+      scene_intersect_local_group(
+          kg, &ray, &ss_isect, object, int(group_index), local_itfm, target_instance_hash);
     }
     else {
-      scene_intersect_local<true>(kg, &ray, &ss_isect, object, nullptr, 1, local_itfm);
+      scene_intersect_local<true>(
+          kg, &ray, &ss_isect, object, nullptr, 1, local_itfm, target_instance_hash);
     }
     hit = (ss_isect.num_hits > 0);
 

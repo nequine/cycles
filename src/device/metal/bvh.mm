@@ -230,6 +230,18 @@ void BVHMetal::set_instance_group(const CompiledInstanceGroup *group)
   is_instance_group_ = (group != nullptr);
 }
 
+void BVHMetal::EntryTracking::reserve(const size_t n)
+{
+  ids.reserve(n);
+  counts.reserve(n);
+  motion_steps.reserve(n);
+  child_as.reserve(n);
+  is_group.reserve(n);
+  is_attached.reserve(n);
+  is_wrapper.reserve(n);
+  visibility.reserve(n);
+}
+
 void BVHMetal::clear_instance_entry_tracking()
 {
   entry_ids_.clear();
@@ -240,6 +252,18 @@ void BVHMetal::clear_instance_entry_tracking()
   entry_is_attached_.clear();
   entry_is_wrapper_.clear();
   entry_visibility_.clear();
+}
+
+void BVHMetal::apply_entry_tracking(EntryTracking &&tracking)
+{
+  entry_ids_ = std::move(tracking.ids);
+  entry_counts_ = std::move(tracking.counts);
+  entry_motion_steps_ = std::move(tracking.motion_steps);
+  entry_child_as_ = std::move(tracking.child_as);
+  entry_is_group_ = std::move(tracking.is_group);
+  entry_is_attached_ = std::move(tracking.is_attached);
+  entry_is_wrapper_ = std::move(tracking.is_wrapper);
+  entry_visibility_ = std::move(tracking.visibility);
 }
 
 API_AVAILABLE(macos(11.0))
@@ -279,7 +303,8 @@ const BVHMetal *BVHMetal::resolve_entry_bvh(const CompiledInstanceEntry &entry)
   return static_cast<const BVHMetal *>(geom->bvh.get());
 }
 
-void BVHMetal::record_entry_tracking(const CompiledInstanceEntry &entry,
+void BVHMetal::record_entry_tracking(EntryTracking &dst,
+                                     const CompiledInstanceEntry &entry,
                                      const BVHMetal *child_bvh,
                                      const bool is_wrapper)
 {
@@ -290,14 +315,14 @@ void BVHMetal::record_entry_tracking(const CompiledInstanceEntry &entry,
                                   1 :
                                   0;
 
-  entry_ids_.push_back(entry.entry_id);
-  entry_counts_.push_back(entry.instance_count);
-  entry_motion_steps_.push_back(steps);
-  entry_child_as_.push_back(has_child_as ? (const void *)child_bvh->accel_struct : nullptr);
-  entry_is_group_.push_back(is_group);
-  entry_is_attached_.push_back(is_attached);
-  entry_is_wrapper_.push_back(is_wrapper ? 1 : 0);
-  entry_visibility_.push_back(entry.visibility);
+  dst.ids.push_back(entry.entry_id);
+  dst.counts.push_back(entry.instance_count);
+  dst.motion_steps.push_back(steps);
+  dst.child_as.push_back(has_child_as ? (const void *)child_bvh->accel_struct : nullptr);
+  dst.is_group.push_back(is_group);
+  dst.is_attached.push_back(is_attached);
+  dst.is_wrapper.push_back(is_wrapper ? 1 : 0);
+  dst.visibility.push_back(entry.visibility);
 }
 
 bool BVHMetal::entry_matches_recorded(const CompiledInstanceEntry &entry,
@@ -1836,7 +1861,6 @@ bool BVHMetal::build_group(Progress &progress,
   @autoreleasepool {
     instance_group_ = &group;
     is_instance_group_ = true;
-    root_entry_ias_bases.clear();
 
     if (group.level_depth > MAX_INSTANCE_LEVELS) {
       const string err_msg = string_printf(
@@ -1907,6 +1931,7 @@ bool BVHMetal::build_group(Progress &progress,
 
     if (num_ias_instances == 0) {
       clear_instance_entry_tracking();
+      root_entry_ias_bases.clear();
       unique_blas_array.clear();
       unique_ias_array.clear();
       set_accel_struct_deferred(nil);
@@ -2019,21 +2044,14 @@ bool BVHMetal::build_group(Progress &progress,
       return uint32_t(idx);
     };
 
-    clear_instance_entry_tracking();
-    entry_ids_.reserve(group.entries.size());
-    entry_counts_.reserve(group.entries.size());
-    entry_motion_steps_.reserve(group.entries.size());
-    entry_child_as_.reserve(group.entries.size());
-    entry_is_group_.reserve(group.entries.size());
-    entry_is_attached_.reserve(group.entries.size());
-    entry_is_wrapper_.reserve(group.entries.size());
-    entry_visibility_.reserve(group.entries.size());
+    EntryTracking new_tracking;
+    new_tracking.reserve(group.entries.size());
 
     uint32_t instance_index = 0;
     uint32_t motion_transform_index = 0;
     for (const CompiledInstanceEntry &ce : group.entries) {
       const BVHMetal *child_bvh = resolve_entry_bvh(ce);
-      record_entry_tracking(ce, child_bvh, false);
+      record_entry_tracking(new_tracking, ce, child_bvh, false);
 
       if (ce.instance_count == 0) {
         continue;
@@ -2234,6 +2252,8 @@ bool BVHMetal::build_group(Progress &progress,
     last_ias_use_pcmi = effective_pcmi;
     last_ias_extended_limits = extended_limits;
 
+    apply_entry_tracking(std::move(new_tracking));
+    root_entry_ias_bases.clear();
     unique_blas_array = std::move(collected_blas);
     unique_ias_array = std::move(collected_ias);
 
@@ -2248,8 +2268,6 @@ bool BVHMetal::build_TLAS(Progress &progress,
 {
   /* Wait for all BLAS builds to finish. */
   g_bvh_build_throttler.wait_for_all();
-
-  root_entry_ias_bases.clear();
 
   const CompiledInstancePlan *active_plan = (instance_plan_ != nullptr &&
                                              instance_plan_->total_entry_count > 0 &&
@@ -2514,9 +2532,10 @@ bool BVHMetal::build_TLAS(Progress &progress,
   uint32_t instance_index = 0;
   uint32_t motion_transform_index = 0;
 
-  clear_instance_entry_tracking();
-  blas_array.clear();
-  blas_array.reserve(num_instances);
+  EntryTracking new_tracking;
+  vector<std::pair<uint32_t, uint32_t>> new_root_entry_ias_bases;
+  vector<id<MTLAccelerationStructure>> new_blas_array;
+  new_blas_array.reserve(num_instances);
 
   for (Object *ob : objects) {
     /* Skip non-traceable objects */
@@ -2529,11 +2548,11 @@ bool BVHMetal::build_TLAS(Progress &progress,
        * prototype is never double-attached and regular root instance_ids remain aligned. */
       id<MTLAccelerationStructure> null_as = ensure_null_BLAS(mtl_device, queue);
       if (blas && blas->accel_struct) {
-        blas_array.push_back(blas->accel_struct);
+        new_blas_array.push_back(blas->accel_struct);
         add_unique_blas(blas->accel_struct);
       }
       else {
-        blas_array.push_back(null_as);
+        new_blas_array.push_back(null_as);
       }
       add_unique_blas(null_as);
       const uint32_t accel_struct_index = (uint32_t)get_blas_index(nullptr);
@@ -2577,11 +2596,11 @@ bool BVHMetal::build_TLAS(Progress &progress,
       /* Workaround for issue in macOS <= 14.1: Insert degenerate BLAS instead of zero-filling
        * the descriptor. */
       id<MTLAccelerationStructure> null_as = ensure_null_BLAS(mtl_device, queue);
-      blas_array.push_back(null_as);
+      new_blas_array.push_back(null_as);
       add_unique_blas(null_as);
     }
     else {
-      blas_array.push_back(blas->accel_struct);
+      new_blas_array.push_back(blas->accel_struct);
       add_unique_blas(blas->accel_struct);
     }
 
@@ -2811,15 +2830,15 @@ bool BVHMetal::build_TLAS(Progress &progress,
         const uint32_t mask = group_traceable ? 0xFFu : 0u;
         const uint32_t currIndex = instance_index++;
 
-        entry_ids_.push_back(uint32_t(gi));
-        entry_counts_.push_back(1u);
-        entry_motion_steps_.push_back(1u);
-        entry_child_as_.push_back(group_traceable ? (const void *)group_bvh->accel_struct :
-                                                    nullptr);
-        entry_is_group_.push_back(1u);
-        entry_is_attached_.push_back(group_traceable ? 1u : 0u);
-        entry_is_wrapper_.push_back(1u);
-        entry_visibility_.push_back(PATH_RAY_VISIBILITY_OBJECT_ALL);
+        new_tracking.ids.push_back(uint32_t(gi));
+        new_tracking.counts.push_back(1u);
+        new_tracking.motion_steps.push_back(1u);
+        new_tracking.child_as.push_back(group_traceable ? (const void *)group_bvh->accel_struct :
+                                                          nullptr);
+        new_tracking.is_group.push_back(1u);
+        new_tracking.is_attached.push_back(group_traceable ? 1u : 0u);
+        new_tracking.is_wrapper.push_back(1u);
+        new_tracking.visibility.push_back(PATH_RAY_VISIBILITY_OBJECT_ALL);
 
         if (use_instance_motion) {
           MTLAccelerationStructureMotionInstanceDescriptor *instances =
@@ -2855,8 +2874,8 @@ bool BVHMetal::build_TLAS(Progress &progress,
       const uint32_t root_group_base = instance_index;
       for (const CompiledInstanceEntry &ce : cg.entries) {
         const BVHMetal *child_bvh = resolve_entry_bvh(ce);
-        record_entry_tracking(ce, child_bvh, false);
-        root_entry_ias_bases.push_back({ce.entry_id, root_group_base + ce.ias_instance_base});
+        record_entry_tracking(new_tracking, ce, child_bvh, false);
+        new_root_entry_ias_bases.push_back({ce.entry_id, root_group_base + ce.ias_instance_base});
 
         if (ce.instance_count == 0) {
           continue;
@@ -3068,6 +3087,9 @@ bool BVHMetal::build_TLAS(Progress &progress,
   last_ias_use_pcmi = effective_pcmi;
   last_ias_extended_limits = extended_limits;
 
+  apply_entry_tracking(std::move(new_tracking));
+  root_entry_ias_bases = std::move(new_root_entry_ias_bases);
+  blas_array = std::move(new_blas_array);
   unique_blas_array = std::move(collected_blas);
   unique_ias_array = std::move(collected_ias);
 

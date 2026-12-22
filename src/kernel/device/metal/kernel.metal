@@ -89,8 +89,11 @@ __intersection__local_tri_single_hit_mblur(
                               &instance,
                               &prim_offset,
                               &ml_path);
+  const uint64_t hit_instance_hash = multilevel_instance_hash(ml_path.inst_entries,
+                                                              ml_path.inst_idx);
   result.accept = (object != OBJECT_NONE) && (payload.self_prim != int(primitive_id)) &&
-                  (payload.self_object == object);
+                  (payload.self_object == object) &&
+                  (hit_instance_hash == payload.target_instance_hash);
 #    else
   result.accept = (payload.self_prim != primitive_id) && (payload.self_object == object);
 #    endif
@@ -262,7 +265,11 @@ __intersection__local_tri_mblur(
                               &instance,
                               &prim_offset,
                               &ml_path);
-  if (object == OBJECT_NONE || payload.self_object != object) {
+  const uint64_t hit_instance_hash = multilevel_instance_hash(ml_path.inst_entries,
+                                                              ml_path.inst_idx);
+  if (object == OBJECT_NONE || payload.self_object != object ||
+      hit_instance_hash != payload.target_instance_hash)
+  {
     PrimitiveIntersectionResult result;
     result.continue_search = true;
     result.accept = false;

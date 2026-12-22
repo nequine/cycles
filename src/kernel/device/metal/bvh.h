@@ -31,6 +31,9 @@ struct MetalRTIntersectionLocalPayload_single_hit {
 #if defined(__METALRT_MOTION__)
   int self_object;
 #endif
+#if defined(__METALRT_MULTILEVEL__)
+  uint64_t target_instance_hash;
+#endif
 };
 
 struct MetalRTIntersectionLocalGroupPayload {
@@ -52,6 +55,9 @@ struct MetalRTIntersectionLocalPayload {
   int self_prim;
 #if defined(__METALRT_MOTION__)
   int self_object;
+#endif
+#if defined(__METALRT_MULTILEVEL__)
+  uint64_t target_instance_hash;
 #endif
 
   uint lcg_state;
@@ -180,6 +186,18 @@ static constant constexpr uint METALRT_MULTILEVEL_USER_ID_FLAG = (1u << 31);
 static constant constexpr uint METALRT_MULTILEVEL_WRAPPER_FLAG = (1u << 30);
 static constant constexpr uint METALRT_MULTILEVEL_ENTRY_ID_MASK = 0xFFFFu;
 
+template<typename T, size_t N>
+static ccl_device_inline uint metalrt_array_size(const thread T (&)[N])
+{
+  return uint(N);
+}
+
+template<typename T>
+static ccl_device_inline uint metalrt_array_size(const thread T &arr)
+{
+  return uint(arr.size());
+}
+
 /* Decode a MetalRT hit (from either intersection_result's fixed arrays or an
  * [[intersection]] function's metal::array_ref<const uint>) into leaf object,
  * legacy packed instance index, primitive offset, and MultilevelInstancePath.
@@ -197,7 +215,9 @@ ccl_device_inline bool metalrt_resolve_hit(const uint instance_count,
   *out_ml_path = multilevel_instance_path_none();
   *out_instance = OBJECT_NONE;
 
-  if (instance_count == 0u) {
+  const uint inst_id_len = metalrt_array_size(inst_ids);
+  const uint user_id_len = metalrt_array_size(user_ids);
+  if (instance_count == 0u || user_id_len != inst_id_len || instance_count > inst_id_len) {
     *out_object = OBJECT_NONE;
     *out_prim_offset = 0u;
     return false;
@@ -239,6 +259,10 @@ ccl_device_inline bool metalrt_resolve_hit(const uint instance_count,
     }
     const uint entry_id = uid & METALRT_MULTILEVEL_ENTRY_ID_MASK;
     const KernelInstanceEntry entry = kernel_data_fetch(instance_entries, entry_id);
+    if (inst_ids[lvl] < entry.ias_instance_base) {
+      leaf_object = OBJECT_NONE;
+      break;
+    }
     const uint local_idx = inst_ids[lvl] - entry.ias_instance_base;
     ml_path.inst_entries = multilevel_pack_entry_id(ml_path.inst_entries, out_level, entry_id);
     ml_path.inst_idx = multilevel_set_inst_idx(ml_path.inst_idx, out_level, local_idx);
@@ -444,7 +468,8 @@ ccl_device_intersect bool scene_intersect_local(
     const int local_object,
     ccl_private uint *lcg_state,
     const int max_hits,
-    const ccl_private Transform *ccl_restrict local_itfm = nullptr)
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr,
+    const uint64_t target_instance_hash = 0ull)
 {
   uint primitive_id_offset = kernel_data_fetch(object_prim_offset, local_object);
 
@@ -473,6 +498,11 @@ ccl_device_intersect bool scene_intersect_local(
   if (single_hit) {
     MetalRTIntersectionLocalPayload_single_hit payload;
     payload.self_prim = ray->self.prim - primitive_id_offset;
+#  if defined(__METALRT_MULTILEVEL__)
+    payload.target_instance_hash = target_instance_hash;
+#  else
+    (void)target_instance_hash;
+#  endif
 
 #  if defined(__METALRT_MOTION__)
     /* We can't skip over the top-level BVH in the motion blur case, so still need to do
@@ -526,6 +556,11 @@ ccl_device_intersect bool scene_intersect_local(
   else {
     MetalRTIntersectionLocalPayload payload;
     payload.self_prim = ray->self.prim - primitive_id_offset;
+#  if defined(__METALRT_MULTILEVEL__)
+    payload.target_instance_hash = target_instance_hash;
+#  else
+    (void)target_instance_hash;
+#  endif
     payload.max_hits = max_hits;
     payload.num_hits = 0;
     if (lcg_state) {
@@ -603,11 +638,14 @@ ccl_device_intersect bool scene_intersect_local(
  * When have_sss_groups == 1 (non-motion), BOTH ungrouped objects (group_index == 0) and grouped
  * multi-object SSS groups (group_index > 0) share ONE single 1-level metalrt_blas_intersector_type
  * intersect() call site — eliminating 2-level TLAS indirection and keeping peak GPU occupancy. */
-ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
-                                                      const ccl_private Ray *ray,
-                                                      ccl_private LocalIntersection *local_isect,
-                                                      const int local_object,
-                                                      const int group_index)
+ccl_device_intersect bool scene_intersect_local_group(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int local_object,
+    const int group_index,
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr,
+    const uint64_t target_instance_hash = 0ull)
 {
   local_isect->num_hits = 0;
 
@@ -617,7 +655,8 @@ ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
 
 #  if defined(__METALRT_MOTION__)
   if (group_index <= 0) {
-    return scene_intersect_local<true>(kg, ray, local_isect, local_object, nullptr, 1);
+    return scene_intersect_local<true>(
+        kg, ray, local_isect, local_object, nullptr, 1, local_itfm, target_instance_hash);
   }
   metal::raytracing::ray r(ray->P, ray->D, ray->tmin, ray->tmax);
   metalrt_intersector_type metalrt_intersect;
@@ -679,9 +718,12 @@ ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
     target_blas = metal_ancillaries->sss_group_tlas_structs[group_index - 1].blas;
   }
   else {
+    (void)target_instance_hash;
     const uint prim_id_offset = kernel_data_fetch(object_prim_offset, local_object);
     if (!(kernel_data_fetch(object_flag, local_object) & SD_OBJECT_TRANSFORM_APPLIED)) {
-      Transform itfm = kernel_data_fetch(objects, local_object).itfm;
+      const Transform itfm = (local_itfm != nullptr) ?
+                                 *local_itfm :
+                                 kernel_data_fetch(objects, local_object).itfm;
       r.origin = transform_point(&itfm, r.origin);
       r.direction = transform_direction(&itfm, r.direction);
     }

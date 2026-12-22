@@ -316,4 +316,11 @@ class GeometryManager {
   void device_update_volume_images(Device *device, Scene *scene, Progress &progress);
 };
 
+#ifdef WITH_METAL
+struct CompiledInstancePlan;
+void sync_metal_root_instance_entry_bases(DeviceScene *dscene,
+                                          const BVH *bvh,
+                                          const CompiledInstancePlan &plan);
+#endif
+
 CCL_NAMESPACE_END

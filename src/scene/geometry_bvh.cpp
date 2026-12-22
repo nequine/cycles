@@ -227,6 +227,9 @@ void GeometryManager::device_update_bvh(Device *device,
                                        scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
                                        group_bvh->entry_structure_matches(cg);
           device->build_bvh(group_bvh, progress, group_can_refit);
+          if (device->have_error()) {
+            return;
+          }
         }
 #  endif
 #  ifdef WITH_METAL
@@ -248,6 +251,9 @@ void GeometryManager::device_update_bvh(Device *device,
                                        scene->params.bvh_type == BVH_TYPE_DYNAMIC &&
                                        bvh_metal_entry_structure_matches(group_bvh, cg);
           device->build_bvh(group_bvh, progress, group_can_refit);
+          if (device->have_error()) {
+            return;
+          }
         }
 #  endif
         group_dirty[gi] = 1;
@@ -323,8 +329,7 @@ void GeometryManager::device_update_bvh(Device *device,
                                      (update_flags & VISIBILITY_MODIFIED) == 0 &&
                                      bvh_metal_has_accel_struct(bvh) &&
                                      bvh_metal_root_entry_structure_matches(bvh, *instance_plan);
-      refit = can_refit_root_ml &&
-              (bvh->attach_set_matches(scene->objects) || multilevel_root_dirty);
+      refit = can_refit_root_ml && bvh->attach_set_matches(scene->objects);
     }
     else {
       const bool can_refit = scene->params.bvh_type == BVH_TYPE_DYNAMIC;
@@ -339,46 +344,6 @@ void GeometryManager::device_update_bvh(Device *device,
     refit = can_refit && bvh->attach_set_matches(scene->objects);
   }
   device->build_bvh(bvh, progress, refit);
-
-#ifdef WITH_METAL
-  if (bparams.bvh_layout == BVH_LAYOUT_METAL && has_multilevel_plan && instance_plan != nullptr &&
-      dscene->instance_entries.size() > 0)
-  {
-    /* Sync root-only InstanceGroup entry offsets to their actual hardware
-     * descriptor bases in the MetalRT root TLAS, and keep non-root entries at
-     * their group-local ias_instance_base. */
-    const vector<std::pair<uint32_t, uint32_t>> &root_bases = bvh_metal_root_entry_ias_bases(bvh);
-    KernelInstanceEntry *kentries = dscene->instance_entries.data();
-    const size_t num_kentries = dscene->instance_entries.size();
-    vector<uint32_t> desired_bases(num_kentries, 0);
-    vector<uint8_t> has_desired_base(num_kentries, 0);
-    for (const CompiledInstanceGroup &cg : instance_plan->groups) {
-      for (const CompiledInstanceEntry &ce : cg.entries) {
-        if (ce.entry_id < num_kentries) {
-          desired_bases[ce.entry_id] = ce.ias_instance_base;
-          has_desired_base[ce.entry_id] = 1;
-        }
-      }
-    }
-    for (const auto &entry_base : root_bases) {
-      if (entry_base.first < num_kentries) {
-        desired_bases[entry_base.first] = entry_base.second;
-        has_desired_base[entry_base.first] = 1;
-      }
-    }
-    bool patched = false;
-    for (size_t id = 0; id < num_kentries; ++id) {
-      if (has_desired_base[id] && kentries[id].ias_instance_base != desired_bases[id]) {
-        kentries[id].ias_instance_base = desired_bases[id];
-        patched = true;
-      }
-    }
-    if (patched) {
-      dscene->instance_entries.copy_to_device();
-      dscene->instance_entries.clear_modified();
-    }
-  }
-#endif
 
   if (progress.get_cancel()) {
     return;
@@ -447,5 +412,52 @@ void GeometryManager::device_update_bvh(Device *device,
 #endif
   dscene->data.num_sss_group_bvhs = 0;
 }
+
+#ifdef WITH_METAL
+void sync_metal_root_instance_entry_bases(DeviceScene *dscene,
+                                          const BVH *bvh,
+                                          const CompiledInstancePlan &plan)
+{
+  if (dscene == nullptr || bvh == nullptr || dscene->instance_entries.size() == 0 ||
+      plan.total_entry_count == 0 || plan.max_depth > MAX_INSTANCE_LEVELS)
+  {
+    return;
+  }
+
+  /* Sync root-only InstanceGroup entry offsets to their actual hardware
+   * descriptor bases in the MetalRT root TLAS, and keep non-root entries at
+   * their group-local ias_instance_base. */
+  const vector<std::pair<uint32_t, uint32_t>> &root_bases = bvh_metal_root_entry_ias_bases(bvh);
+  KernelInstanceEntry *kentries = dscene->instance_entries.data();
+  const size_t num_kentries = dscene->instance_entries.size();
+  vector<uint32_t> desired_bases(num_kentries, 0);
+  vector<uint8_t> has_desired_base(num_kentries, 0);
+  for (const CompiledInstanceGroup &cg : plan.groups) {
+    for (const CompiledInstanceEntry &ce : cg.entries) {
+      if (ce.entry_id < num_kentries) {
+        desired_bases[ce.entry_id] = ce.ias_instance_base;
+        has_desired_base[ce.entry_id] = 1;
+      }
+    }
+  }
+  for (const auto &entry_base : root_bases) {
+    if (entry_base.first < num_kentries) {
+      desired_bases[entry_base.first] = entry_base.second;
+      has_desired_base[entry_base.first] = 1;
+    }
+  }
+  bool patched = false;
+  for (size_t id = 0; id < num_kentries; ++id) {
+    if (has_desired_base[id] && kentries[id].ias_instance_base != desired_bases[id]) {
+      kentries[id].ias_instance_base = desired_bases[id];
+      patched = true;
+    }
+  }
+  if (patched) {
+    dscene->instance_entries.copy_to_device();
+    dscene->instance_entries.clear_modified();
+  }
+}
+#endif
 
 CCL_NAMESPACE_END

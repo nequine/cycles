@@ -302,8 +302,10 @@ ccl_device_intersect bool scene_intersect_local(
     const int local_object,
     ccl_private uint *lcg_state,
     const int max_hits,
-    const ccl_private Transform *ccl_restrict local_itfm = nullptr)
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr,
+    const uint64_t target_instance_hash = 0ull)
 {
+  (void)target_instance_hash;
   if (!intersection_ray_valid(ray)) {
     if (local_isect) {
       local_isect->num_hits = 0;
@@ -337,11 +339,14 @@ ccl_device_intersect bool scene_intersect_local(
   return false;
 }
 
-ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
-                                                      const ccl_private Ray *ray,
-                                                      ccl_private LocalIntersection *local_isect,
-                                                      const int local_object,
-                                                      const int group_index)
+ccl_device_intersect bool scene_intersect_local_group(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int local_object,
+    const int group_index,
+    const ccl_private Transform *ccl_restrict local_itfm = nullptr,
+    const uint64_t target_instance_hash = 0ull)
 {
   if (!intersection_ray_valid(ray)) {
     if (local_isect) {
@@ -361,7 +366,8 @@ ccl_device_intersect bool scene_intersect_local_group(KernelGlobals kg,
   }
 #    endif
 
-  return scene_intersect_local<true>(kg, ray, local_isect, local_object, nullptr, 1);
+  return scene_intersect_local<true>(
+      kg, ray, local_isect, local_object, nullptr, 1, local_itfm, target_instance_hash);
 }
 #  endif
 

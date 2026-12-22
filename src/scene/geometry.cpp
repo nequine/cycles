@@ -1200,6 +1200,19 @@ void GeometryManager::device_update(Device *device,
     }
   }
 
+#ifdef WITH_METAL
+  if (bvh_layout == BVH_LAYOUT_METAL && scene->bvh != nullptr &&
+      dscene->instance_entries.size() > 0 && !scene->instance_groups.empty())
+  {
+    /* Re-apply MetalRT root TLAS descriptor offsets even on OBJECT_MODIFIED /
+     * OVERRIDES_MODIFIED-only updates where ObjectManager re-uploaded
+     * instance_entries with group-local ias_instance_base starting at 0. */
+    scene->object_manager->ensure_compiled_instance_plan(scene);
+    sync_metal_root_instance_entry_bases(
+        dscene, scene->bvh.get(), scene->object_manager->compiled_instance_plan());
+  }
+#endif
+
   /* Always set BVH layout again after displacement where it was set to none,
    * to avoid ray-tracing at that stage. */
   dscene->data.bvh.bvh_layout = BVHParams::best_bvh_layout(
