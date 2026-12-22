@@ -40,6 +40,28 @@ ccl_device_inline float bsdf_get_specular_roughness_squared(const ccl_private Sh
   return 1.0f;
 }
 
+/* Exact non-singularity predicate matching bsdf_eval() so surface path guiding (both
+ * guiding_surface_bsdf_lobe() non_sing_prob and surface_shader_bsdf_sample() forward MIS)
+ * never disagrees with NEE on evaluable sharp microfacet/Ashikhmin-Shirley lobes. */
+ccl_device_inline bool bsdf_is_evaluable_for_guiding(const ccl_private ShaderClosure *sc)
+{
+  if (CLOSURE_IS_BSSRDF(sc->type) || CLOSURE_IS_BSDF_TRANSPARENT(sc->type) ||
+      CLOSURE_IS_RAY_PORTAL(sc->type) || CLOSURE_IS_BSDF_SINGULAR(sc->type) ||
+      sc->type == CLOSURE_BSDF_HAIR_HUANG_ID)
+  {
+    return false;
+  }
+  if (sc->type == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID) {
+    const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+    return fmaxf(bsdf->alpha_x, bsdf->alpha_y) > 1e-4f;
+  }
+  if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+    const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+    return !alpha_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y);
+  }
+  return true;
+}
+
 ccl_device_inline float bsdf_get_roughness_pass_squared(const ccl_private ShaderClosure *sc)
 {
   if (sc->type == CLOSURE_BSDF_OREN_NAYAR_ID || sc->type == CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID) {

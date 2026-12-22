@@ -775,16 +775,10 @@ ccl_device_forceinline void guiding_surface_bsdf_lobe(KernelGlobals kg,
       *out_guidable_prob = 0.0f;
       return;
     }
-    if (CLOSURE_IS_BSSRDF(sc->type) || CLOSURE_IS_BSDF_TRANSPARENT(sc->type) ||
-        CLOSURE_IS_RAY_PORTAL(sc->type))
-    {
+    if (!bsdf_is_evaluable_for_guiding(sc)) {
       continue;
     }
     const float r2 = bsdf_get_specular_roughness_squared(sc);
-    /* Strictly singular / mirror closures have r2 == 0 and zero continuous bsdf_eval PDF. */
-    if (r2 <= 1.0e-8f) {
-      continue;
-    }
     sum_non_sing += sw;
     N_avg += sc->N * sw;
     if (r2 >= rough_thresh) {

@@ -744,9 +744,7 @@ ccl_device_inline int surface_shader_bsdf_unified_sample_closure(
                               (kernel_data.integrator.guiding_runtime_flags &
                                GUIDING_RUNTIME_SURFACE) != 0 &&
                               guiding_dist != nullptr && guiding_dist->valid &&
-                              !CLOSURE_IS_BSDF_TRANSPARENT(sc->type) &&
-                              (sc->type != CLOSURE_BSDF_HAIR_HUANG_ID) &&
-                              (bsdf_get_specular_roughness_squared(sc) > 1.0e-8f);
+                              bsdf_is_evaluable_for_guiding(sc);
 
   const bool use_ris = active_guiding &&
                        (kernel_data.integrator.guiding_directional_sampling_type ==
