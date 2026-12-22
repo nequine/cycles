@@ -34,6 +34,15 @@ ccl_device void integrator_volume_stack_update_for_subsurface(KernelGlobals kg,
   volume_ray.self.prim = INTEGRATOR_STATE(state, isect, prim);
   volume_ray.self.light_object = OBJECT_NONE;
   volume_ray.self.light_prim = PRIM_NONE;
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+    MultilevelInstancePath last_ml_path ccl_optional_struct_init;
+    integrator_state_read_isect_multilevel(kg, state, &last_ml_path);
+    volume_ray.self.instance_hash = multilevel_instance_hash(last_ml_path.inst_entries,
+                                                             last_ml_path.inst_idx);
+  }
+  else {
+    volume_ray.self.instance_hash = 0ull;
+  }
   /* Store to avoid global fetches on every intersection step. */
   const uint volume_stack_size = kernel_data.volume_stack_size;
 
@@ -74,6 +83,7 @@ ccl_device void integrator_volume_stack_update_for_subsurface(KernelGlobals kg,
     volume_ray.tmin = intersection_t_offset(isect.t);
     volume_ray.self.object = isect.object;
     volume_ray.self.prim = isect.prim;
+    volume_ray.self.instance_hash = 0ull;
     ++step;
   }
 #  endif
@@ -98,6 +108,7 @@ ccl_device void integrator_volume_stack_init(KernelGlobals kg, IntegratorState s
   volume_ray.self.prim = PRIM_NONE;
   volume_ray.self.light_object = OBJECT_NONE;
   volume_ray.self.light_prim = PRIM_NONE;
+  volume_ray.self.instance_hash = 0ull;
 
   int stack_index = 0;
   int enclosed_index = 0;
@@ -217,6 +228,7 @@ ccl_device void integrator_volume_stack_init(KernelGlobals kg, IntegratorState s
     volume_ray.tmin = intersection_t_offset(isect.t);
     volume_ray.self.object = isect.object;
     volume_ray.self.prim = isect.prim;
+    volume_ray.self.instance_hash = 0ull;
     ++step;
   }
 #  endif

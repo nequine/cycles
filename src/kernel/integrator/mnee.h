@@ -414,6 +414,7 @@ ccl_device_inline bool mnee_newton_solver(KernelGlobals kg,
   Ray projection_ray;
   projection_ray.self.light_object = OBJECT_NONE;
   projection_ray.self.light_prim = PRIM_NONE;
+  projection_ray.self.instance_hash = 0ull;
   projection_ray.dP = differential_make_compact(sd->dP);
   projection_ray.dD = differential_zero_compact();
   projection_ray.tmin = 0.0f;
@@ -476,12 +477,15 @@ ccl_device_inline bool mnee_newton_solver(KernelGlobals kg,
       if (vi == 0) {
         projection_ray.self.object = sd->object;
         projection_ray.self.prim = sd->prim;
+        projection_ray.self.instance_hash = multilevel_instance_hash(sd->inst_entries,
+                                                                     sd->inst_idx);
         projection_ray.P = sd->P;
       }
       else {
         const ccl_private ManifoldVertex &pv = vertices[vi - 1];
         projection_ray.self.object = pv.object;
         projection_ray.self.prim = pv.prim;
+        projection_ray.self.instance_hash = 0ull;
         projection_ray.P = pv.p;
       }
       projection_ray.D = normalize_len(tentative_p - projection_ray.P, &projection_ray.tmax);
@@ -502,6 +506,7 @@ ccl_device_inline bool mnee_newton_solver(KernelGlobals kg,
 
         projection_ray.self.object = projection_isect.object;
         projection_ray.self.prim = projection_isect.prim;
+        projection_ray.self.instance_hash = 0ull;
         projection_ray.tmin = intersection_t_offset(projection_isect.t);
       }
       if (!projection_success) {
@@ -863,6 +868,7 @@ ccl_device_inline ShaderEvalResult mnee_path_contribution(KernelGlobals kg,
 
   probe_ray.self.object = sd->object;
   probe_ray.self.prim = sd->prim;
+  probe_ray.self.instance_hash = multilevel_instance_hash(sd->inst_entries, sd->inst_idx);
   probe_ray.P = sd->P;
 
   float3 wi;
@@ -883,6 +889,7 @@ ccl_device_inline ShaderEvalResult mnee_path_contribution(KernelGlobals kg,
     }
     probe_ray.self.object = v.object;
     probe_ray.self.prim = v.prim;
+    probe_ray.self.instance_hash = 0ull;
     probe_ray.P = v.p;
 
     /* Set view looking direction. */
@@ -965,6 +972,7 @@ ccl_device_inline ShaderEvalResult kernel_path_mnee_sample(KernelGlobals kg,
   probe_ray.self.prim = sd->prim;
   probe_ray.self.light_object = ls->object;
   probe_ray.self.light_prim = ls->prim;
+  probe_ray.self.instance_hash = multilevel_instance_hash(sd->inst_entries, sd->inst_idx);
   probe_ray.P = sd->P;
   probe_ray.tmin = 0.0f;
   if (ls->t == FLT_MAX) {
@@ -1079,6 +1087,7 @@ ccl_device_inline ShaderEvalResult kernel_path_mnee_sample(KernelGlobals kg,
 
     probe_ray.self.object = probe_isect.object;
     probe_ray.self.prim = probe_isect.prim;
+    probe_ray.self.instance_hash = 0ull;
     probe_ray.tmin = intersection_t_offset(probe_isect.t);
   };
 

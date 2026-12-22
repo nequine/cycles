@@ -71,6 +71,7 @@ ccl_device void shadow_linking_setup_ray_from_intersection(
 
   ray->self.light_object = isect->object;
   ray->self.light_prim = isect->prim;
+  ray->self.instance_hash = 0ull;
 }
 
 ccl_device bool shadow_linking_shade_light(KernelGlobals kg,
