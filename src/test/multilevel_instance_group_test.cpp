@@ -303,15 +303,30 @@ TEST(InstanceGroupCompiler, DepthExceedingMaxLevelsTailFlattensNonDestructively)
   EXPECT_EQ(plan.groups[g3_idx].total_ias_instances, uint32_t(8));
   EXPECT_EQ(int(plan.groups[g3_idx].level_depth), 1);
 
-  /* Check G3's flattened translations cover 0..7 exactly. */
+  /* Check G3's flattened translations cover 0..7 exactly and verify flattened provenance:
+   * source_instance_indices maps all 8 compiled instances back into G5's 2 authored slots,
+   * and source_groups records G3, intermediate G4, and leaf-most G5. */
   bool seen[8] = {};
   for (const CompiledInstanceEntry &ce : plan.groups[g3_idx].entries) {
     EXPECT_EQ(ce.child_type, InstanceEntry::CHILD_OBJECT);
     EXPECT_TRUE(ce.is_flattened);
+    EXPECT_EQ(ce.source_group, &groups[5]);
+    EXPECT_EQ(ce.source_entry_index, 0);
+    const size_t authored_count = ce.source_group->entries[ce.source_entry_index].instance_count();
+    EXPECT_EQ(authored_count, size_t(2));
+    EXPECT_EQ(ce.source_instance_indices.size(), size_t(ce.instance_count));
+    EXPECT_EQ(ce.source_groups.size(), size_t(3));
+    EXPECT_EQ(ce.source_groups[0], &groups[3]);
+    EXPECT_EQ(ce.source_groups[1], &groups[4]);
+    EXPECT_EQ(ce.source_groups[2], &groups[5]);
     for (uint32_t i = 0; i < ce.instance_count; ++i) {
+      const uint32_t src_idx = ce.source_instance_index(i);
+      EXPECT_LT(size_t(src_idx), authored_count);
       const float tx = ce.transforms[i].x.w;
       const int bucket = int(std::lround(tx));
       EXPECT_NEAR(tx, float(bucket), 1e-5f);
+      /* G5 carries the LSB (0 or 1), matching src_idx exactly. */
+      EXPECT_EQ(bucket & 1, int(src_idx));
       if (bucket >= 0 && bucket < 8) {
         seen[bucket] = true;
       }
@@ -320,6 +335,12 @@ TEST(InstanceGroupCompiler, DepthExceedingMaxLevelsTailFlattensNonDestructively)
   for (int b = 0; b < 8; ++b) {
     EXPECT_TRUE(seen[b]);
   }
+  EXPECT_EQ(plan.groups[g3_idx].source_groups.size(), size_t(3));
+  EXPECT_EQ(plan.groups[g3_idx].source_groups[0], &groups[3]);
+  EXPECT_EQ(plan.groups[g3_idx].source_groups[1], &groups[4]);
+  EXPECT_EQ(plan.groups[g3_idx].source_groups[2], &groups[5]);
+  EXPECT_EQ(plan.groups[g0_idx].source_groups.size(), size_t(1));
+  EXPECT_EQ(plan.groups[g0_idx].source_groups[0], &groups[0]);
 
   /* Verify authored G0..G5 remain completely untouched (non-destructive). */
   for (int level = 0; level < 6; ++level) {
@@ -467,6 +488,9 @@ TEST(InstanceGroupCompiler, CycleDetectionAndEmptySubgroupSafeCompilation)
   EXPECT_EQ(mixed_plan.groups[0].active_leaf_instances, size_t(2));
   EXPECT_NEAR(mixed_plan.groups[0].entries[0].transforms[0].x.w, 1.0f, 1e-5f);
   EXPECT_NEAR(mixed_plan.groups[0].entries[0].transforms[1].x.w, 3.0f, 1e-5f);
+  EXPECT_EQ(mixed_plan.groups[0].entries[0].source_instance_indices.size(), size_t(2));
+  EXPECT_EQ(mixed_plan.groups[0].entries[0].source_instance_index(0), uint32_t(0));
+  EXPECT_EQ(mixed_plan.groups[0].entries[0].source_instance_index(1), uint32_t(2));
   verify_sequential_entry_ids(mixed_plan);
 }
 
@@ -539,14 +563,21 @@ TEST(InstanceGroupCompiler, HybridPolicyFlattensTinySparseGroupKeepsDenseSharedG
   for (const CompiledInstanceEntry &ce : plan.groups[pa_idx].entries) {
     if (ce.child_type == InstanceEntry::CHILD_OBJECT && ce.is_flattened) {
       EXPECT_EQ(ce.instance_count, uint32_t(2));
+      EXPECT_EQ(ce.source_groups.size(), size_t(2));
+      EXPECT_EQ(ce.source_groups[0], &parent_a);
+      EXPECT_EQ(ce.source_groups[1], &tiny_group);
       saw_flattened_tiny = true;
     }
     if (ce.child_type == InstanceEntry::CHILD_INSTANCE_GROUP &&
         ce.compiled_child_group_index == dense_idx)
     {
+      EXPECT_TRUE(ce.source_instance_indices.empty());
       saw_nested_dense_a = true;
     }
   }
+  EXPECT_EQ(plan.groups[pa_idx].source_groups.size(), size_t(2));
+  EXPECT_EQ(plan.groups[pa_idx].source_groups[0], &parent_a);
+  EXPECT_EQ(plan.groups[pa_idx].source_groups[1], &tiny_group);
   EXPECT_TRUE(saw_flattened_tiny);
   EXPECT_TRUE(saw_nested_dense_a);
 

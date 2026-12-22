@@ -142,10 +142,23 @@ struct CompiledInstanceEntry {
   Node *child = nullptr; /* Object* (CHILD_OBJECT) or InstanceGroup* (CHILD_INSTANCE_GROUP). */
   int compiled_child_group_index = -1; /* Index into CompiledInstancePlan::groups. */
 
-  /* Provenance back to authored DAG node/entry for attributes and dirty-flag mapping. */
+  /* Provenance back to authored DAG node/entry for attributes and dirty-flag mapping:
+   * - source_group / source_entry_index identify the leaf-most authored InstanceEntry
+   *   (the direct entry when is_flattened == false, or the innermost CHILD_OBJECT entry
+   *   when is_flattened == true).
+   * - source_instance_indices maps compiled instance i (0..instance_count-1) back to
+   *   its original instance index in source_group->entries[source_entry_index]. Empty
+   *   when the mapping is uncompacted 1:1 identity (i -> i); populated with length
+   *   instance_count whenever visibility compaction or flattening makes it non-identity.
+   * - source_groups is the unique deterministic list of all authored InstanceGroup*
+   *   nodes whose entries/transforms contributed to this entry (including the owning
+   *   parent group and any flattened intermediates), so dirty-flag checks never miss
+   *   mutations to flattened intermediate groups. */
   const InstanceGroup *source_group = nullptr;
   int source_entry_index = -1;
   bool is_flattened = false;
+  array<uint32_t> source_instance_indices; /* size 0 (identity) or instance_count */
+  vector<const InstanceGroup *> source_groups;
 
   /* Compacted active transforms (instance-major: [inst * num_motion_steps + step]). */
   array<Transform> transforms;
@@ -181,6 +194,8 @@ struct CompiledInstanceEntry {
       source_group = other.source_group;
       source_entry_index = other.source_entry_index;
       is_flattened = other.is_flattened;
+      source_instance_indices.steal_data(other.source_instance_indices);
+      source_groups = std::move(other.source_groups);
       transforms.steal_data(other.transforms);
       num_motion_steps = other.num_motion_steps;
       instance_count = other.instance_count;
@@ -199,6 +214,11 @@ struct CompiledInstanceEntry {
   }
   CompiledInstanceEntry(const CompiledInstanceEntry &) = delete;
   CompiledInstanceEntry &operator=(const CompiledInstanceEntry &) = delete;
+
+  uint32_t source_instance_index(const uint32_t i) const
+  {
+    return (i < source_instance_indices.size()) ? source_instance_indices[i] : i;
+  }
 };
 
 struct CompiledInstanceGroup {
@@ -207,6 +227,11 @@ struct CompiledInstanceGroup {
   uint8_t level_depth = 0; /* 0 = empty, 1 = leaves only, 2 = group of leaves-only, ... */
   bool is_root_attached = false;
   BoundBox bounds = BoundBox::empty;
+
+  /* Unique deterministic list of all authored InstanceGroup* nodes whose entries
+   * contributed to this compiled group (always starts with `source`, plus any
+   * flattened intermediate or leaf-most groups). */
+  vector<const InstanceGroup *> source_groups;
 
   vector<CompiledInstanceEntry> entries;
   uint32_t total_ias_instances = 0;

@@ -300,20 +300,62 @@ struct FlattenedBatchKeyHash {
   }
 };
 
+void append_unique_group(vector<const InstanceGroup *> &dst, const InstanceGroup *group)
+{
+  if (!group) {
+    return;
+  }
+  for (const InstanceGroup *existing : dst) {
+    if (existing == group) {
+      return;
+    }
+  }
+  dst.push_back(group);
+}
+
+void assign_source_instance_indices(CompiledInstanceEntry &ce,
+                                    const vector<uint32_t> &indices,
+                                    const size_t authored_instance_count)
+{
+  bool is_identity = (indices.size() == authored_instance_count);
+  if (is_identity) {
+    for (size_t i = 0; i < indices.size(); ++i) {
+      if (indices[i] != uint32_t(i)) {
+        is_identity = false;
+        break;
+      }
+    }
+  }
+  if (is_identity) {
+    ce.source_instance_indices.clear();
+    return;
+  }
+  ce.source_instance_indices.resize(indices.size());
+  for (size_t i = 0; i < indices.size(); ++i) {
+    ce.source_instance_indices[i] = indices[i];
+  }
+}
+
 struct FlattenedBatch {
   FlattenedBatchKey key;
   vector<Transform> transforms;
   vector<uint> visibilities;
   vector<Shader *> shader_overrides;
+  vector<uint32_t> source_instance_indices;
+  vector<const InstanceGroup *> source_groups;
 };
 
 void flatten_group_subtree(const InstanceGroup *group,
                            const Transform *parent_tfms,
                            const uint16_t parent_steps,
                            const OverrideState &parent_overrides,
+                           const vector<const InstanceGroup *> &ancestor_groups,
                            vector<FlattenedBatch> &batches,
                            unordered_map<FlattenedBatchKey, size_t, FlattenedBatchKeyHash> &lookup)
 {
+  vector<const InstanceGroup *> current_groups = ancestor_groups;
+  append_unique_group(current_groups, group);
+
   for (size_t ei = 0; ei < group->entries.size(); ++ei) {
     const InstanceEntry &entry = group->entries[ei];
     if (entry.child == nullptr) {
@@ -366,11 +408,20 @@ void flatten_group_subtree(const InstanceGroup *group,
             batch.transforms.end(), composed_tfms.begin(), composed_tfms.end());
         batch.visibilities.push_back(merged.visibility);
         batch.shader_overrides.push_back(merged.shader_override);
+        batch.source_instance_indices.push_back(uint32_t(i));
+        for (const InstanceGroup *sg : current_groups) {
+          append_unique_group(batch.source_groups, sg);
+        }
       }
       else {
         const InstanceGroup *child_group = static_cast<const InstanceGroup *>(entry.child);
-        flatten_group_subtree(
-            child_group, composed_tfms.data(), composed_steps, merged, batches, lookup);
+        flatten_group_subtree(child_group,
+                              composed_tfms.data(),
+                              composed_steps,
+                              merged,
+                              current_groups,
+                              batches,
+                              lookup);
       }
     }
   }
@@ -442,6 +493,8 @@ void finalize_compacted_entry(const InstanceGroup *source_group,
   ce.source_group = source_group;
   ce.source_entry_index = source_entry_index;
   ce.is_flattened = false;
+  ce.source_groups.clear();
+  append_unique_group(ce.source_groups, source_group);
   ce.num_motion_steps = steps;
   ce.instance_count = uint32_t(active_count);
   ce.shader_override_strength = entry.shader_override_strength;
@@ -454,8 +507,10 @@ void finalize_compacted_entry(const InstanceGroup *source_group,
   ce.transforms.resize(active_count * size_t(steps));
   vector<uint> visibilities;
   vector<Shader *> shader_overrides;
+  vector<uint32_t> source_indices;
   visibilities.reserve(active_count);
   shader_overrides.reserve(active_count);
+  source_indices.reserve(active_count);
 
   for (size_t dst = 0; dst < active_count; ++dst) {
     const size_t src = active_indices[dst];
@@ -464,8 +519,10 @@ void finalize_compacted_entry(const InstanceGroup *source_group,
     }
     visibilities.push_back(entry.effective_visibility(src));
     shader_overrides.push_back(entry.effective_shader_override(src));
+    source_indices.push_back(uint32_t(src));
   }
 
+  assign_source_instance_indices(ce, source_indices, entry.instance_count());
   assign_visibility_array(ce, visibilities);
   assign_shader_override_array(ce, shader_overrides);
 }
@@ -604,6 +661,7 @@ bool compile_instance_groups(const vector<InstanceGroup *> &authored_groups,
     cg.is_root_attached = group->is_root_attached ||
                           (referenced_as_child.find(group) == referenced_as_child.end());
     cg.bounds = BoundBox::empty;
+    append_unique_group(cg.source_groups, group);
 
     const int group_level = max_nesting_level[group];
     const bool allow_nested_children = policy.enable_multilevel && (group_level < max_depth - 1);
@@ -662,6 +720,7 @@ bool compile_instance_groups(const vector<InstanceGroup *> &authored_groups,
           /* Non-destructive tail / policy flattening into this compiled group. */
           vector<FlattenedBatch> batches;
           unordered_map<FlattenedBatchKey, size_t, FlattenedBatchKeyHash> lookup;
+          const vector<const InstanceGroup *> root_ancestors = {group};
           const uint16_t steps = entry.effective_motion_steps();
 
           for (const size_t src : active_indices) {
@@ -679,6 +738,7 @@ bool compile_instance_groups(const vector<InstanceGroup *> &authored_groups,
                                   &entry.transforms[src * size_t(steps)],
                                   steps,
                                   root_overrides,
+                                  root_ancestors,
                                   batches,
                                   lookup);
           }
@@ -695,6 +755,10 @@ bool compile_instance_groups(const vector<InstanceGroup *> &authored_groups,
             ce.source_group = batch.key.source_group;
             ce.source_entry_index = batch.key.source_entry_index;
             ce.is_flattened = true;
+            ce.source_groups = std::move(batch.source_groups);
+            const size_t authored_count =
+                batch.key.source_group->entries[batch.key.source_entry_index].instance_count();
+            assign_source_instance_indices(ce, batch.source_instance_indices, authored_count);
             ce.num_motion_steps = batch.key.num_motion_steps;
             ce.instance_count = uint32_t(batch_count);
             ce.shader_override_strength = batch.key.shader_override_strength;
@@ -710,6 +774,10 @@ bool compile_instance_groups(const vector<InstanceGroup *> &authored_groups,
             }
             assign_visibility_array(ce, batch.visibilities);
             assign_shader_override_array(ce, batch.shader_overrides);
+
+            for (const InstanceGroup *sg : ce.source_groups) {
+              append_unique_group(cg.source_groups, sg);
+            }
 
             const BoundBox leaf_bounds = object_local_bounds(batch.key.leaf);
             grow_bounds_with_transforms(cg.bounds, leaf_bounds, ce.transforms);
