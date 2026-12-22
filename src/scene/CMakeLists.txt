@@ -30,6 +30,7 @@ set(SRC
   image_oiio.cpp
   image_sky.cpp
   image_vdb.cpp
+  instance_group.cpp
   integrator.cpp
   scene_attributes.cpp
   light.cpp
@@ -73,6 +74,7 @@ set(SRC_HEADERS
   image_oiio.h
   image_sky.h
   image_vdb.h
+  instance_group.h
   integrator.h
   light.h
   light_tree.h

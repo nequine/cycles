@@ -102,6 +102,15 @@ class Object : public Node {
   array<Transform> instance_tfm;
   size_t instance_offset = 0;
 
+  /* Multi-level instancing: leaf prototype Objects referenced by InstanceGroup
+   * entries remain in Scene::objects for indexing/shading, with attach_to_root
+   * cleared so root TLAS builders do not double-attach them. */
+  bool attach_to_root = true;
+  /* Tracks whether the prototype had an explicit material binding (vs. falling
+   * back to Scene::default_surface), so weakerThanDescendants instancer
+   * overrides apply only to unbound prototypes. */
+  bool has_explicit_material_binding = true;
+
   bool is_packed() const
   {
     return instance_tfm.size() != 0;

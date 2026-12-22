@@ -35,6 +35,7 @@ set(SRC
   integrator_render_scheduler_test.cpp
   integrator_tile_test.cpp
   kernel_camera_projection_test.cpp
+  multilevel_instance_group_test.cpp
   render_graph_finalize_test.cpp
   scene_determinism_test.cpp
   util_aligned_malloc_test.cpp
@@ -157,4 +158,17 @@ if(NOT WITH_GTESTS)
     BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
   )
   add_test(NAME cycles_scene_determinism_test COMMAND cycles_scene_determinism_test)
+
+  add_executable(cycles_multilevel_instance_group_test multilevel_instance_group_test.cpp)
+  target_compile_definitions(cycles_multilevel_instance_group_test PRIVATE
+    CYCLES_MULTILEVEL_INSTANCE_GROUP_STANDALONE_MAIN
+    GLOG_NO_ABBREVIATED_SEVERITIES=1
+    TBB_USE_DEBUG=$<CONFIG:DEBUG>
+  )
+  target_link_libraries(cycles_multilevel_instance_group_test PRIVATE ${LIB})
+  set_target_properties(cycles_multilevel_instance_group_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+  )
+  add_test(NAME cycles_multilevel_instance_group_test COMMAND cycles_multilevel_instance_group_test)
 endif()

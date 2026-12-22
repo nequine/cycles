@@ -15,6 +15,7 @@
 #include "scene/devicescene.h"
 #include "scene/film.h"
 #include "scene/hair.h"
+#include "scene/instance_group.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
@@ -103,6 +104,7 @@ void Scene::free_memory(bool final)
    * then the managers and their associated device data.
    */
   procedurals.clear();
+  instance_groups.clear();
   objects.clear();
   geometry.clear();
   particle_systems.clear();
@@ -544,6 +546,9 @@ void Scene::reset()
   light_manager->tag_update(this, LightManager::UPDATE_ALL);
   particle_system_manager->tag_update(this);
   procedural_manager->tag_update();
+  for (InstanceGroup *group : instance_groups) {
+    group->update_flags |= INSTANCE_GROUP_UPDATE_ALL;
+  }
 }
 
 void Scene::device_free()
@@ -1016,6 +1021,16 @@ template<> Object *Scene::create_node<Object>()
   return node_ptr;
 }
 
+template<> InstanceGroup *Scene::create_node<InstanceGroup>()
+{
+  unique_ptr<InstanceGroup> node = make_unique<InstanceGroup>();
+  InstanceGroup *node_ptr = node.get();
+  node->set_owner(this);
+  instance_groups.push_back(std::move(node));
+  object_manager->tag_update(this, ObjectManager::OBJECT_ADDED);
+  return node_ptr;
+}
+
 template<> ParticleSystem *Scene::create_node<ParticleSystem>()
 {
   unique_ptr<ParticleSystem> node = make_unique<ParticleSystem>();
@@ -1158,6 +1173,13 @@ template<> void Scene::delete_node(Object *node)
   object_manager->tag_update(this, flag);
 }
 
+template<> void Scene::delete_node(InstanceGroup *node)
+{
+  assert(node->get_owner() == this);
+  instance_groups.erase_by_swap(node);
+  object_manager->tag_update(this, ObjectManager::OBJECT_REMOVED);
+}
+
 template<> void Scene::delete_node(ParticleSystem *node)
 {
   assert(node->get_owner() == this);
@@ -1212,6 +1234,13 @@ template<> void Scene::delete_nodes(const set<Object *> &nodes, const NodeOwner 
   assert_same_owner(nodes, owner);
   volume_manager->tag_update(nodes, ObjectManager::OBJECT_REMOVED);
   objects.erase_in_set(nodes);
+  object_manager->tag_update(this, ObjectManager::OBJECT_REMOVED);
+}
+
+template<> void Scene::delete_nodes(const set<InstanceGroup *> &nodes, const NodeOwner *owner)
+{
+  assert_same_owner(nodes, owner);
+  instance_groups.erase_in_set(nodes);
   object_manager->tag_update(this, ObjectManager::OBJECT_REMOVED);
 }
 

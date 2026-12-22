@@ -29,6 +29,7 @@ class Camera;
 class Device;
 class DeviceInfo;
 class Film;
+class InstanceGroup;
 class Integrator;
 class SceneAttributes;
 class PointLight;
@@ -166,6 +167,7 @@ class Scene : public NodeOwner {
   unique_ptr_vector<ParticleSystem> particle_systems;
   unique_ptr_vector<Geometry> geometry;
   unique_ptr_vector<Object> objects;
+  unique_ptr_vector<InstanceGroup> instance_groups;
   unique_ptr_vector<Procedural> procedurals;
 
   /* data managers */
@@ -353,6 +355,7 @@ template<> SunLight *Scene::create_node<SunLight>();
 template<> BackgroundLight *Scene::create_node<BackgroundLight>();
 template<> Mesh *Scene::create_node<Mesh>();
 template<> Object *Scene::create_node<Object>();
+template<> InstanceGroup *Scene::create_node<InstanceGroup>();
 template<> Hair *Scene::create_node<Hair>();
 template<> Volume *Scene::create_node<Volume>();
 template<> PointCloud *Scene::create_node<PointCloud>();
@@ -372,6 +375,7 @@ template<> void Scene::delete_node(PointCloud *node);
 template<> void Scene::delete_node(Hair *node);
 template<> void Scene::delete_node(Geometry *node);
 template<> void Scene::delete_node(Object *node);
+template<> void Scene::delete_node(InstanceGroup *node);
 template<> void Scene::delete_node(ParticleSystem *node);
 template<> void Scene::delete_node(Shader *node);
 template<> void Scene::delete_node(Procedural *node);
@@ -379,6 +383,7 @@ template<> void Scene::delete_node(Pass *node);
 
 template<> void Scene::delete_nodes(const set<Geometry *> &nodes, const NodeOwner *owner);
 template<> void Scene::delete_nodes(const set<Object *> &nodes, const NodeOwner *owner);
+template<> void Scene::delete_nodes(const set<InstanceGroup *> &nodes, const NodeOwner *owner);
 template<> void Scene::delete_nodes(const set<ParticleSystem *> &nodes, const NodeOwner *owner);
 template<> void Scene::delete_nodes(const set<Shader *> &nodes, const NodeOwner *owner);
 template<> void Scene::delete_nodes(const set<Procedural *> &nodes, const NodeOwner *owner);
