@@ -8,10 +8,10 @@
  * Evaluates a race-free weight window [W_low, W_high] around each camera path's
  * barrier-frozen reference indirect energy (adrrs_ref_energy, locked from
  * GuidingReadCell::irradiance_est at the first non-delta trained surface hit):
- *   - ratio = C_est / ref_E < W_low  : Adjoint Russian Roulette (min survival 0.05)
+ *   - ratio = C_est / ref_E < W_low  : Adjoint Russian Roulette (min survival 0.15)
  *   - ratio in [W_low, W_high]       : Normal 1-path continuation
- *   - ratio > W_high                 : Bounded Path Splitting (up to 8x at bounce 1,
- *                                      4x at bounce 2, 2x at bounce 3)
+ *   - ratio > W_high                 : Bounded Path Splitting (up to 4x at bounce 1,
+ *                                      2x at bounce 2)
  *
  * Backpressure Unbiasedness:
  *   - CPU embeds a 16-entry L1-resident DFS stack in IntegratorStateCPU drained by
@@ -493,6 +493,12 @@ ccl_device_noinline ADRRSDecision adrrs_evaluate_surface_continuation_impl(
 
   /* Never split or RR primary camera bounce. */
   if (bounce <= 0) {
+    return out;
+  }
+
+  /* Mirror path_state_continuation_probability(): intersect_closest does not defer RR on
+   * PATH_RAY_TRANSPARENT vertices, so skip ADRRS RR/splitting here to never double-RR. */
+  if (path_flag & PATH_RAY_TRANSPARENT) {
     return out;
   }
 

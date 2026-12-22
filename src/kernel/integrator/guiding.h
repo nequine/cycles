@@ -1075,14 +1075,18 @@ ccl_device_forceinline
                                       const float3 u,
                                       ccl_private float3 *wo)
 {
-  /* Pick lobe k using u.z, then sample lobe direction with (u.x, u.y). */
-  int chosen = GUIDING_VMF_NUM_LOBES - 1;
+  /* Pick lobe k using u.z, tracking the last non-zero-weight lobe so floating-point
+   * rounding at u.z -> 1 can never fall through to a zero-weight lobe excluded by eval. */
+  int chosen = 0;
   float cdf = 0.0f;
   for (int k = 0; k < GUIDING_VMF_NUM_LOBES; ++k) {
-    cdf += guiding_unpack_weight(dist->prod_kw[k]);
-    if (u.z < cdf) {
+    const uint32_t kw = dist->prod_kw[k];
+    if ((kw & 0xFFFFu) != 0u) {
       chosen = k;
-      break;
+      cdf += guiding_unpack_weight(kw);
+      if (u.z < cdf) {
+        break;
+      }
     }
   }
   *wo = guiding_vmf_sample(guiding_oct_decode(dist->prod_mu_oct[chosen]),

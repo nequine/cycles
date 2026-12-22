@@ -125,18 +125,10 @@ ccl_device void subsurface_random_walk_coefficients(const Spectrum albedo,
     *throughput = safe_divide_color(*throughput, albedo);
   }
 
-  /* With low albedo values (like 0.025) we get diffusion_length 1.0 and
-   * infinite phase functions. To avoid a sharp discontinuity as we go from
-   * such values to 0.0, increase alpha and reduce the throughput to compensate. */
-  const float min_alpha = 0.2f;
-  FOREACH_SPECTRUM_CHANNEL (i) {
-    if (GET_SPECTRUM_CHANNEL(*alpha, i) < min_alpha) {
-      if (adjust_throughput) {
-        GET_SPECTRUM_CHANNEL(*throughput, i) *= GET_SPECTRUM_CHANNEL(*alpha, i) / min_alpha;
-      }
-      GET_SPECTRUM_CHANNEL(*alpha, i) = min_alpha;
-    }
-  }
+  /* Keep physical single-scattering albedo alpha exact (unclamped) so entry and nested
+   * media transport identically for all k >= 1 scatters even at very low albedo (< 0.04).
+   * Dwivedi guiding parameters safely floor alpha at 0.2f at diffusion_length_dwivedi()
+   * call sites without biasing transport weights. */
 }
 
 /* References for Dwivedi sampling:
@@ -617,7 +609,10 @@ ccl_device_inline SubsurfaceWalkStatus subsurface_random_walk(KernelGlobals kg,
   }
   Spectrum sigma_s_org = sigma_t_org * alpha;
 
-  float diffusion_length = diffusion_length_dwivedi(reduce_max(alpha));
+  if (is_zero(throughput) || reduce_max(alpha) <= 0.0f) {
+    return SUBSURFACE_WALK_TERMINATED;
+  }
+  float diffusion_length = diffusion_length_dwivedi(fmaxf(reduce_max(alpha), 0.2f));
   if (diffusion_length == 1.0f) {
     return SUBSURFACE_WALK_TERMINATED;
   }

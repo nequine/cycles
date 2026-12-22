@@ -823,8 +823,8 @@ ccl_device Spectrum volume_transmittance(KernelGlobals kg,
                                  rng_state->rng_pixel >> 5,
                                  rng_state->sample,
                                  rng_state->rng_offset + PRNG_VOLUME_EXPANSION_ORDER);
-  /* A hard cut-off to prevent taking too many samples on the GPU. The probability of going beyond
-   * this order is 1e-5f. */
+  /* A hard cut-off to prevent taking too many samples on the GPU. With r = 0.65 and
+   * cut_off = 4, the probability of exceeding this order is (1 - r)^(cut_off + 1) ≈ 5.3e-3f. */
   constexpr int cut_off = 4;
   float pmf;
   /* Number of independent estimators of T_k. */
