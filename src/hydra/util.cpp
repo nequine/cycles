@@ -117,6 +117,15 @@ void ApplyPrimvars(AttributeSet &attributes,
 
   const void *data = HdGetValueData(value);
   const size_t arrayCount = value.GetArraySize();
+  if (elem == ATTR_ELEMENT_OBJECT) {
+    if (arrayCount == 0 || data == nullptr) {
+      return;
+    }
+    if (arrayCount != 1) {
+      TF_WARN("Constant primvar '%s' has %zu elements; expected 1", name.c_str(), arrayCount);
+      return;
+    }
+  }
   size_t size = arrayCount;
 
   const HdType valueType = HdGetValueTupleType(value).type;

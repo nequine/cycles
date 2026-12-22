@@ -1351,6 +1351,183 @@ TEST(BVHEmbreeMultilevel, DepthClampedPlanResolvesRootInstanceGroupEntrySafely)
   rtcReleaseDevice(rtc_device);
 }
 
+TEST(BVHEmbreeMultilevel, ExceededMotionStepsStrideAndLookupPointerStableOnRefit)
+{
+  RTCDevice rtc_device = rtcNewDevice(nullptr);
+  EXPECT_NE(rtc_device, nullptr);
+  if (!rtc_device) {
+    return;
+  }
+
+  unique_ptr<Mesh> mesh = make_quad_mesh(rtc_device, 0.5f);
+  Object leaf_ob;
+  leaf_ob.set_geometry(mesh.get());
+  leaf_ob.set_visibility(PATH_RAY_VISIBILITY_ALL);
+  leaf_ob.attach_to_root = false;
+  leaf_ob.index = 0;
+
+  vector<Object *> objects = {&leaf_ob};
+  vector<Geometry *> geoms = {mesh.get()};
+
+  const uint16_t src_steps = uint16_t(RTC_MAX_TIME_STEP_COUNT + 2);
+  InstanceGroup root;
+  root.is_root_attached = true;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_OBJECT;
+    e.child = &leaf_ob;
+    e.num_motion_steps = src_steps;
+    e.transforms.resize(size_t(2) * size_t(src_steps));
+    for (uint16_t s = 0; s < src_steps; ++s) {
+      /* Put decoy offset at index RTC_MAX_TIME_STEP_COUNT so a clamped stride
+       * causes instance 1 step 0 to read x=99 instead of x=20. */
+      e.transforms[s] = transform_translate(
+          make_float3((s == RTC_MAX_TIME_STEP_COUNT) ? 99.0f : 0.0f, 0.0f, 0.0f));
+      e.transforms[size_t(src_steps) + s] = transform_translate(make_float3(20.0f, 0.0f, 0.0f));
+    }
+    root.entries.push_back(std::move(e));
+  }
+
+  vector<InstanceGroup *> authored = {&root};
+  CompiledInstancePlan plan;
+  InstanceCompilePolicy policy;
+  policy.max_depth = 4;
+  EXPECT_TRUE(compile_instance_groups(authored, policy, plan));
+
+  Progress progress;
+  BVHEmbree top_bvh(make_group_bvh_params(), geoms, objects);
+  top_bvh.set_instance_plan(&plan);
+  top_bvh.build(progress, nullptr, rtc_device);
+  EXPECT_EQ(rtcGetDeviceError(rtc_device), RTC_ERROR_NONE);
+
+  const EmbreeMultilevelLookup *lookup_ptr_before = &top_bvh.multilevel_lookup();
+
+  TestKernelEnv env;
+  env.init(objects, plan, top_bvh);
+  {
+    Ray ray = make_ray(make_float3(20.0f, 0.0f, 5.0f), make_float3(0.0f, 0.0f, -1.0f), 0.0f);
+    Intersection isect{};
+    MultilevelInstancePath ml_path = multilevel_instance_path_none();
+    EXPECT_TRUE(
+        kernel_embree_intersect(env.kg.get(), &ray, PATH_RAY_VISIBILITY_ALL, &isect, &ml_path));
+    EXPECT_EQ(isect.object, leaf_ob.index);
+    EXPECT_EQ(ml_path.inst_idx.x, 1u);
+  }
+
+  /* Update instance 1 across all src_steps and refit: lookup pointer must be reused in place. */
+  for (uint16_t s = 0; s < src_steps; ++s) {
+    root.entries[0].transforms[size_t(src_steps) + s] = transform_translate(
+        make_float3(24.0f, 0.0f, 0.0f));
+  }
+  EXPECT_TRUE(compile_instance_groups(authored, policy, plan));
+  top_bvh.refit(progress);
+  EXPECT_EQ(rtcGetDeviceError(rtc_device), RTC_ERROR_NONE);
+  EXPECT_EQ(&top_bvh.multilevel_lookup(), lookup_ptr_before);
+
+  env.init(objects, plan, top_bvh);
+  {
+    Ray ray = make_ray(make_float3(24.0f, 0.0f, 5.0f), make_float3(0.0f, 0.0f, -1.0f), 0.0f);
+    Intersection isect{};
+    MultilevelInstancePath ml_path = multilevel_instance_path_none();
+    EXPECT_TRUE(
+        kernel_embree_intersect(env.kg.get(), &ray, PATH_RAY_VISIBILITY_ALL, &isect, &ml_path));
+    EXPECT_EQ(isect.object, leaf_ob.index);
+    EXPECT_EQ(ml_path.inst_idx.x, 1u);
+  }
+
+  mesh->bvh.reset();
+  if (top_bvh.scene) {
+    rtcReleaseScene(top_bvh.scene);
+    top_bvh.scene = nullptr;
+  }
+  rtcReleaseDevice(rtc_device);
+}
+
+TEST(BVHEmbreeMultilevel, UnresolvedHitObjectNoneGuardsAreSafe)
+{
+  RTCDevice rtc_device = rtcNewDevice(nullptr);
+  EXPECT_NE(rtc_device, nullptr);
+  if (!rtc_device) {
+    return;
+  }
+
+  unique_ptr<Mesh> mesh = make_quad_mesh(rtc_device, 0.5f);
+  Object leaf_ob;
+  leaf_ob.set_geometry(mesh.get());
+  leaf_ob.set_visibility(PATH_RAY_VISIBILITY_ALL);
+  leaf_ob.attach_to_root = false;
+  leaf_ob.index = 0;
+
+  vector<Object *> objects = {&leaf_ob};
+  vector<Geometry *> geoms = {mesh.get()};
+
+  InstanceGroup root;
+  root.is_root_attached = true;
+  {
+    InstanceEntry e;
+    e.child_type = InstanceEntry::CHILD_OBJECT;
+    e.child = &leaf_ob;
+    e.transforms.resize(1);
+    e.transforms[0] = transform_identity();
+    root.entries.push_back(std::move(e));
+  }
+
+  vector<InstanceGroup *> authored = {&root};
+  CompiledInstancePlan plan;
+  InstanceCompilePolicy policy;
+  policy.max_depth = 4;
+  EXPECT_TRUE(compile_instance_groups(authored, policy, plan));
+
+  Progress progress;
+  BVHEmbree top_bvh(make_group_bvh_params(), geoms, objects);
+  top_bvh.set_instance_plan(&plan);
+  top_bvh.build(progress, nullptr, rtc_device);
+
+  TestKernelEnv env;
+  env.init(objects, plan, top_bvh);
+
+  /* Construct an RTCHit whose instID[0] lies outside root_slot_count so lookup yields OBJECT_NONE. */
+  RTCRay ray{};
+  ray.tfar = 5.0f;
+  RTCHit hit{};
+  hit.geomID = 0;
+  hit.primID = 0;
+  hit.u = 0.25f;
+  hit.v = 0.5f;
+  for (int i = 0; i < RTC_MAX_INSTANCE_LEVEL_COUNT; ++i) {
+    hit.instID[i] = RTC_INVALID_GEOMETRY_ID;
+    hit.instPrimID[i] = RTC_INVALID_GEOMETRY_ID;
+  }
+  hit.instID[0] = top_bvh.multilevel_lookup().root_geom_id_base + 100u;
+
+  int object = 123;
+  MultilevelInstancePath ml_path = multilevel_instance_path_none();
+  EXPECT_FALSE(kernel_embree_resolve_hit(env.kg.get(), &hit, &object, &ml_path));
+  EXPECT_EQ(object, OBJECT_NONE);
+  EXPECT_EQ(ml_path.inst_idx.x, INSTANCE_LEVEL_NONE);
+
+  Ray cray = make_ray(make_float3(0.0f, 0.0f, 5.0f), make_float3(0.0f, 0.0f, -1.0f));
+  cray.self.object = OBJECT_NONE;
+  EXPECT_FALSE(kernel_embree_is_self_intersection(env.kg.get(), &hit, &cray, OBJECT_NONE, 0ull));
+
+  Intersection isect{};
+  isect.object = 99;
+  isect.prim = 99;
+  isect.type = PRIMITIVE_TRIANGLE;
+  kernel_embree_convert_hit(env.kg.get(), &ray, &hit, &isect, &ml_path);
+  EXPECT_EQ(isect.object, OBJECT_NONE);
+  EXPECT_EQ(isect.prim, PRIM_NONE);
+  EXPECT_EQ(isect.type, int(PRIMITIVE_NONE));
+  EXPECT_EQ(ml_path.inst_idx.x, INSTANCE_LEVEL_NONE);
+
+  mesh->bvh.reset();
+  if (top_bvh.scene) {
+    rtcReleaseScene(top_bvh.scene);
+    top_bvh.scene = nullptr;
+  }
+  rtcReleaseDevice(rtc_device);
+}
+
 #endif /* WITH_EMBREE */
 
 CCL_NAMESPACE_END

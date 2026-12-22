@@ -66,8 +66,17 @@ ccl_device int shadow_linking_pick_mesh_intersection(KernelGlobals kg,
     /* Only record primitives that potentially have emission.
      * TODO: optimize with a dedicated ray visibility flag, which could then also be
      * used once lights are in the BVH as geometry? */
-    const int shader = intersection_get_shader(kg, &current_isect);
-    const int shader_flags = kernel_data_fetch(shaders, shader).flags;
+    const uint prim_shader = intersection_get_raw_shader_from_isect_prim(
+        kg, current_isect.prim, current_isect.type);
+    const uint resolved_shader = (kernel_data.kernel_features &
+                                  KERNEL_FEATURE_MULTILEVEL_INSTANCING) ?
+                                     multilevel_resolve_shader(kg,
+                                                               prim_shader,
+                                                               current_isect.object,
+                                                               current_ml_path.inst_entries,
+                                                               current_ml_path.inst_idx) :
+                                     prim_shader;
+    const int shader_flags = kernel_data_fetch(shaders, (resolved_shader & uint(SHADER_MASK))).flags;
     if (light_link_object_match(kg, object_receiver, current_isect.object) &&
         (shader_flags & SD_HAS_EMISSION))
     {

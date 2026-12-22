@@ -189,25 +189,34 @@ inline CyclesBase *clone_geometry_with_override_shader(Scene *scene,
   dst->set_motion_steps(src->get_motion_steps());
   dst->set_use_motion_blur(src->get_use_motion_blur());
 
-  auto copy_attributes = [](const AttributeSet &srcAttrs, AttributeSet &dstAttrs) {
+  auto copy_attributes = [dst](const AttributeSet &srcAttrs, AttributeSet &dstAttrs) {
     for (const Attribute &a : srcAttrs.attributes) {
+      Attribute *da = nullptr;
       if (a.std == ATTR_STD_POSITION || a.std == ATTR_STD_RADIUS) {
-        if (Attribute *existing = dstAttrs.find(a.std)) {
-          existing->resize(a.size);
-          const size_t bytes = a.data_sizeof() * a.size;
-          if (bytes > 0 && a.data()) {
-            std::memcpy(existing->data_for_write(), a.data(), bytes);
-          }
-          continue;
-        }
+        da = dstAttrs.find(a.std);
       }
-      Attribute *da = dstAttrs.add(a.name, a.type, a.element);
-      da->std = a.std;
+      if (!da) {
+        da = dstAttrs.add(a.name, a.type, a.element);
+        da->std = a.std;
+      }
       da->flags = a.flags;
       da->resize(a.size);
       const size_t bytes = a.data_sizeof() * a.size;
-      if (bytes > 0 && a.data()) {
-        std::memcpy(da->data_for_write(), a.data(), bytes);
+      if (bytes > 0 && a.data(0)) {
+        if (void *dst_data = da->data_for_write(0)) {
+          std::memcpy(dst_data, a.data(0), bytes);
+        }
+      }
+      if (a.has_motion()) {
+        da->add_motion(dst);
+        const int steps = std::min(a.num_motion_steps(), da->num_motion_steps());
+        for (int s = 1; s < steps; ++s) {
+          if (bytes > 0 && a.data(s)) {
+            if (void *dst_step = da->data_for_write(s)) {
+              std::memcpy(dst_step, a.data(s), bytes);
+            }
+          }
+        }
       }
     }
   };
@@ -660,6 +669,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         hdSession->DeleteNode(cloneGeom);
       }
       _fallbackOverrideGeoms.clear();
+      hdSession->UntrackGeometryOverrideShaders(_geom);
 
       if (useMultilevel) {
         /* If re-parented to a different instancer, unregister from the old one first. */
@@ -830,6 +840,14 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
             }
             else {
               fallbackNeedsShaderClone = true;
+              std::vector<const Shader *> overrideShaders;
+              overrideShaders.reserve(newSize);
+              for (Shader *sh : fallbackResolvedShaders) {
+                if (sh && sh != baseShader) {
+                  overrideShaders.push_back(sh);
+                }
+              }
+              hdSession->TrackGeometryOverrideShaders(_geom, overrideShaders);
               hdSession->MarkGlobalAttributesDirty();
             }
           }
@@ -1036,6 +1054,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
 
   if (_geom) {
     session->UntrackMaterialBinding(_geom);
+    session->UntrackGeometryOverrideShaders(_geom);
   }
 
   if (!keep_nodes) {

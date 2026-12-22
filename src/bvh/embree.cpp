@@ -210,6 +210,7 @@ bool BVHEmbree::entry_matches_recorded(const CompiledInstanceEntry &entry,
     return false;
   }
   const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
+  const size_t src_steps = max<size_t>(1, size_t(entry.num_motion_steps));
   const uint16_t steps = effective_entry_motion_steps(entry);
   const RTCScene child_scene = resolve_entry_child_scene(entry);
   const uint8_t should_attach = (entry.instance_count > 0 && entry.visibility != 0 &&
@@ -350,7 +351,9 @@ void BVHEmbree::rebuild_multilevel_lookup(const CompiledInstancePlan &plan)
 #  endif
   }
 
-  ml_lookup_ = make_unique<EmbreeMultilevelLookup>();
+  if (!ml_lookup_) {
+    ml_lookup_ = make_unique<EmbreeMultilevelLookup>();
+  }
   ml_lookup_->root_geom_id_base = root_entry_geom_id_base_;
   ml_lookup_->root_slot_count = root_slot_count;
   ml_lookup_->slot_entry_ids = ml_slot_entry_ids_.empty() ? nullptr : ml_slot_entry_ids_.data();
@@ -949,6 +952,7 @@ void BVHEmbree::add_instance_entry(const CompiledInstanceEntry &entry,
                                    RTCScene child_scene)
 {
   (void)local_slot;
+  const size_t src_steps = max<size_t>(1, size_t(entry.num_motion_steps));
   const uint16_t steps = effective_entry_motion_steps(entry);
   const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
   const bool should_attach = (entry.instance_count > 0 && entry.visibility != 0 &&
@@ -968,7 +972,7 @@ void BVHEmbree::add_instance_entry(const CompiledInstanceEntry &entry,
   }
 
   const size_t num_instances = size_t(entry.instance_count);
-  const size_t expected_transforms = num_instances * size_t(steps);
+  const size_t expected_transforms = num_instances * src_steps;
   assert(entry.transforms.size() >= expected_transforms);
   if (entry.transforms.size() < expected_transforms) {
     entry_geom_ids_.push_back(RTC_INVALID_GEOMETRY_ID);
@@ -994,7 +998,7 @@ void BVHEmbree::add_instance_entry(const CompiledInstanceEntry &entry,
                                                        num_instances);
       if (transforms) {
         copy_instance_array_step_slice(
-            static_cast<char *>(transforms), src, num_instances, size_t(steps), t);
+            static_cast<char *>(transforms), src, num_instances, src_steps, t);
       }
     }
   }
@@ -1042,6 +1046,7 @@ void BVHEmbree::update_instance_entry(const CompiledInstanceEntry &entry,
     return;
   }
 
+  const size_t src_steps = max<size_t>(1, size_t(entry.num_motion_steps));
   const uint16_t steps = effective_entry_motion_steps(entry);
   const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
   if (entry_counts_[slot_index] != entry.instance_count ||
@@ -1056,7 +1061,9 @@ void BVHEmbree::update_instance_entry(const CompiledInstanceEntry &entry,
   }
 
   const size_t num_instances = size_t(entry.instance_count);
-  if (entry.transforms.size() < num_instances * size_t(steps)) {
+  const size_t expected_transforms = num_instances * src_steps;
+  assert(entry.transforms.size() >= expected_transforms);
+  if (entry.transforms.size() < expected_transforms) {
     return;
   }
 
@@ -1090,7 +1097,7 @@ void BVHEmbree::update_instance_entry(const CompiledInstanceEntry &entry,
           geom, RTC_BUFFER_TYPE_TRANSFORM, (unsigned int)t);
       if (transforms) {
         copy_instance_array_step_slice(
-            static_cast<char *>(transforms), src, num_instances, size_t(steps), t);
+            static_cast<char *>(transforms), src, num_instances, src_steps, t);
         rtcUpdateGeometryBuffer(geom, RTC_BUFFER_TYPE_TRANSFORM, (unsigned int)t);
       }
     }

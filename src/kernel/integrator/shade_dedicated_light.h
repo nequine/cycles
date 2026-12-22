@@ -72,7 +72,9 @@ ccl_device void shadow_linking_setup_ray_from_intersection(
 
   ray->self.light_object = isect->object;
   ray->self.light_prim = isect->prim;
-  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+  const uint64_t ml_shadow_link = KERNEL_FEATURE_MULTILEVEL_INSTANCING |
+                                  KERNEL_FEATURE_SHADOW_LINKING;
+  if ((kernel_data.kernel_features & ml_shadow_link) == ml_shadow_link) {
     const uint4 last_inst_idx = INTEGRATOR_STATE(state, shadow_link, last_isect_inst_idx);
     const uint2 last_inst_entries = INTEGRATOR_STATE(state, shadow_link, last_isect_inst_entries);
     ray->self.instance_hash = multilevel_instance_hash(last_inst_entries, last_inst_idx);

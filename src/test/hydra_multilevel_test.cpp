@@ -1779,6 +1779,362 @@ TEST(HdCyclesMultilevel, EmissivePrototypeAndEmissiveOverrideFallBackToFlattened
   EXPECT_EQ(wkLeaf, 1u);
 }
 
+TEST(HdCyclesMultilevel, ApplyPrimvarsConstantRejectsEmptyAndMultiElement)
+{
+  AttributeSet attrs(nullptr, ATTR_PRIM_GEOMETRY);
+  const ustring emptyName("empty_const");
+  const ustring multiName("multi_const");
+  const ustring scalarName("scalar_const");
+  const ustring singleName("single_vec_const");
+
+  HdCycles::ApplyPrimvars(
+      attrs, emptyName, VtValue(VtFloatArray{}), ATTR_ELEMENT_OBJECT, ATTR_STD_NONE);
+  EXPECT_EQ(attrs.find(emptyName), nullptr);
+
+  HdCycles::ApplyPrimvars(attrs,
+                          multiName,
+                          VtValue(VtFloatArray{1.0f, 2.0f}),
+                          ATTR_ELEMENT_OBJECT,
+                          ATTR_STD_NONE);
+  EXPECT_EQ(attrs.find(multiName), nullptr);
+
+  HdCycles::ApplyPrimvars(attrs, scalarName, VtValue(1.5f), ATTR_ELEMENT_OBJECT, ATTR_STD_NONE);
+  Attribute *scalarAttr = attrs.find(scalarName);
+  EXPECT_NE(scalarAttr, nullptr);
+  if (scalarAttr) {
+    EXPECT_EQ(scalarAttr->size, 1);
+    EXPECT_NEAR(*scalarAttr->data<float>(), 1.5f, 1e-6f);
+  }
+
+  HdCycles::ApplyPrimvars(attrs,
+                          singleName,
+                          VtValue(VtVec3fArray{GfVec3f(2.0f, 3.0f, 4.0f)}),
+                          ATTR_ELEMENT_OBJECT,
+                          ATTR_STD_NONE);
+  Attribute *singleAttr = attrs.find(singleName);
+  EXPECT_NE(singleAttr, nullptr);
+  if (singleAttr) {
+    EXPECT_EQ(singleAttr->size, 1);
+  }
+}
+
+TEST(HdCyclesMultilevel, MixedOverrideStrengthParityBetweenMultilevelAndFlattened)
+{
+  ScopedEnvVar env("HD_CYCLES_MULTILEVEL_INSTANCES", "1");
+  MultilevelHydraHarness h(true);
+
+  const SdfPath matGroup("/World/MatGroup");
+  const SdfPath matPerInst("/World/MatPerInst");
+  const SdfPath instStrongGroupWeakPer("/World/InstStrongGroupWeakPer");
+  const SdfPath instWeakGroupStrongPer("/World/InstWeakGroupStrongPer");
+  const SdfPath protoA("/World/ProtoA");
+  const SdfPath protoB("/World/ProtoB");
+
+  const VtVec3fArray twoTrans = {GfVec3f(-1.0f, 0.0f, 0.0f), GfVec3f(1.0f, 0.0f, 0.0f)};
+  const VtArray<SdfPath> mixedMats = {matPerInst, SdfPath()};
+  auto idXform = HdRetainedTypedSampledDataSource<GfMatrix4d>::New(GfMatrix4d(1.0));
+
+  h.scene_index->AddPrims({
+      {matGroup, HdPrimTypeTokens->material, make_diffuse_material_ds(GfVec3f(0.8f, 0.1f, 0.1f))},
+      {matPerInst,
+       HdPrimTypeTokens->material,
+       make_diffuse_material_ds(GfVec3f(0.1f, 0.8f, 0.1f))},
+
+      {instStrongGroupWeakPer,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex({protoA},
+                            {{0, 1}},
+                            HdRetainedTypedSampledDataSource<VtVec3fArray>::New(twoTrans),
+                            nullptr,
+                            SdfPath(),
+                            nullptr,
+                            make_material_overrides_instancer_ds(matGroup, 1, &mixedMats, 0))},
+      {instWeakGroupStrongPer,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex({protoB},
+                            {{0, 1}},
+                            HdRetainedTypedSampledDataSource<VtVec3fArray>::New(twoTrans),
+                            nullptr,
+                            SdfPath(),
+                            nullptr,
+                            make_material_overrides_instancer_ds(matGroup, 0, &mixedMats, 1))},
+
+      {protoA,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(SdfPath(), false, instStrongGroupWeakPer, idXform)},
+      {protoB,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(SdfPath(), false, instWeakGroupStrongPer, idXform)},
+  });
+
+  h.sync_all();
+
+  Scene *scene = h.scene();
+  auto *groupMat = static_cast<HdCycles::HdCyclesMaterial *>(
+      h.render_index->GetSprim(HdPrimTypeTokens->material, matGroup));
+  auto *perInstMat = static_cast<HdCycles::HdCyclesMaterial *>(
+      h.render_index->GetSprim(HdPrimTypeTokens->material, matPerInst));
+  EXPECT_NE(groupMat, nullptr);
+  EXPECT_NE(perInstMat, nullptr);
+  if (!groupMat || !perInstMat) {
+    return;
+  }
+
+  /* Case 1: groupStrength=1, perInstanceStrength=0 -> strong group wins for all slots. */
+  InstanceGroup *grpA = find_instance_group(scene, instStrongGroupWeakPer);
+  EXPECT_NE(grpA, nullptr);
+  if (grpA && grpA->entries.size() == 1u) {
+    EXPECT_EQ(grpA->entries[0].group_shader_override, groupMat->GetCyclesShader());
+    EXPECT_TRUE(grpA->entries[0].instance_shader_overrides.empty());
+    EXPECT_EQ(grpA->entries[0].shader_override_strength, uint8_t(1));
+  }
+  auto *instA = static_cast<HdCycles::HdCyclesInstancer *>(
+      h.render_index->GetInstancer(instStrongGroupWeakPer));
+  HdCycles::HdCyclesInstancer::FlattenedInstanceData flatA;
+  instA->ComputeFlattenedInstanceData(
+      protoA, {GfMatrix4d(1.0)}, h.hd_session()->GetShutterConfig(), flatA);
+  EXPECT_EQ(flatA.materialOverrides.size(), 2u);
+  for (const auto &ov : flatA.materialOverrides) {
+    EXPECT_EQ(ov.material, groupMat);
+    EXPECT_EQ(ov.strength, uint8_t(1));
+  }
+
+  /* Case 2: groupStrength=0, perInstanceStrength=1 -> effective strength 1 for both paths. */
+  InstanceGroup *grpB = find_instance_group(scene, instWeakGroupStrongPer);
+  EXPECT_NE(grpB, nullptr);
+  if (grpB && grpB->entries.size() == 1u) {
+    EXPECT_EQ(grpB->entries[0].group_shader_override, groupMat->GetCyclesShader());
+    EXPECT_EQ(grpB->entries[0].instance_shader_overrides.size(), 2u);
+    if (grpB->entries[0].instance_shader_overrides.size() == 2u) {
+      EXPECT_EQ(grpB->entries[0].instance_shader_overrides[0], perInstMat->GetCyclesShader());
+      EXPECT_EQ(grpB->entries[0].instance_shader_overrides[1], nullptr);
+    }
+    EXPECT_EQ(grpB->entries[0].shader_override_strength, uint8_t(1));
+  }
+  auto *instB = static_cast<HdCycles::HdCyclesInstancer *>(
+      h.render_index->GetInstancer(instWeakGroupStrongPer));
+  HdCycles::HdCyclesInstancer::FlattenedInstanceData flatB;
+  instB->ComputeFlattenedInstanceData(
+      protoB, {GfMatrix4d(1.0)}, h.hd_session()->GetShutterConfig(), flatB);
+  EXPECT_EQ(flatB.materialOverrides.size(), 2u);
+  if (flatB.materialOverrides.size() == 2u) {
+    EXPECT_EQ(flatB.materialOverrides[0].material, perInstMat);
+    EXPECT_EQ(flatB.materialOverrides[0].strength, uint8_t(1));
+    EXPECT_EQ(flatB.materialOverrides[1].material, groupMat);
+    EXPECT_EQ(flatB.materialOverrides[1].strength, uint8_t(1));
+  }
+}
+
+namespace {
+
+class MovingPointsDataSource final : public HdSampledDataSource {
+ public:
+  explicit MovingPointsDataSource(float halfSize) : _halfSize(halfSize) {}
+
+  VtValue GetValue(Time shutterOffset) override
+  {
+    const float dx = shutterOffset * 2.0f;
+    return VtValue(VtVec3fArray{
+        GfVec3f(-_halfSize + dx, -_halfSize, 0.0f),
+        GfVec3f(_halfSize + dx, -_halfSize, 0.0f),
+        GfVec3f(_halfSize + dx, _halfSize, 0.0f),
+        GfVec3f(-_halfSize + dx, _halfSize, 0.0f),
+    });
+  }
+
+  bool GetContributingSampleTimesForInterval(Time startTime,
+                                             Time endTime,
+                                             std::vector<Time> *outSampleTimes) override
+  {
+    if (!outSampleTimes) {
+      return false;
+    }
+    *outSampleTimes = {startTime, 0.5f * (startTime + endTime), endTime};
+    return true;
+  }
+
+ private:
+  float _halfSize;
+};
+
+}  // namespace
+
+TEST(HdCyclesMultilevel, FallbackClonePreservesMotionAndNonUniformOverrideAttributes)
+{
+  ScopedEnvVar env("HD_CYCLES_MULTILEVEL_INSTANCES", "1");
+  MultilevelHydraHarness h(true);
+  h.hd_session()->SetMotionBlur(true);
+  h.hd_session()->SetMotionSteps(3);
+
+  const SdfPath matBase("/World/CloneMatBase");
+  const SdfPath matEmission("/World/CloneMatEmission");
+  const SdfPath matUvAttr("/World/CloneMatUvAttr");
+  const SdfPath instPath("/World/CloneInst");
+  const SdfPath protoPath("/World/CloneProto");
+
+  const VtVec3fArray twoTrans = {GfVec3f(-2.0f, 0.0f, 0.0f), GfVec3f(2.0f, 0.0f, 0.0f)};
+  const VtArray<SdfPath> perInstMats = {matEmission, matUvAttr};
+  auto idXform = HdRetainedTypedSampledDataSource<GfMatrix4d>::New(GfMatrix4d(1.0));
+
+  const VtIntArray counts = {4};
+  const VtIntArray indices = {0, 1, 2, 3};
+  const VtVec2fArray uvs = {
+      GfVec2f(0.0f, 0.0f),
+      GfVec2f(1.0f, 0.0f),
+      GfVec2f(1.0f, 1.0f),
+      GfVec2f(0.0f, 1.0f),
+  };
+  const TfToken pvNames[] = {HdTokens->points, TfToken("st")};
+  const HdDataSourceBaseHandle pvVals[] = {
+      HdPrimvarSchema::Builder()
+          .SetPrimvarValue(std::make_shared<MovingPointsDataSource>(0.5f))
+          .SetInterpolation(HdRetainedTypedSampledDataSource<TfToken>::New(
+              HdPrimvarSchemaTokens->vertex))
+          .SetRole(HdRetainedTypedSampledDataSource<TfToken>::New(HdPrimvarRoleTokens->point))
+          .Build(),
+      HdPrimvarSchema::Builder()
+          .SetPrimvarValue(HdRetainedTypedSampledDataSource<VtVec2fArray>::New(uvs))
+          .SetInterpolation(HdRetainedTypedSampledDataSource<TfToken>::New(
+              HdPrimvarSchemaTokens->faceVarying))
+          .SetRole(HdRetainedTypedSampledDataSource<TfToken>::New(
+              HdPrimvarRoleTokens->textureCoordinate))
+          .Build(),
+  };
+  const TfToken meshNames[] = {
+      HdMeshSchema::GetSchemaToken(),
+      HdPrimvarsSchema::GetSchemaToken(),
+      HdXformSchema::GetSchemaToken(),
+      HdMaterialBindingsSchema::GetSchemaToken(),
+      TfToken("cycles:materialOverrides"),
+      HdInstancedBySchema::GetSchemaToken(),
+  };
+  const HdDataSourceBaseHandle meshVals[] = {
+      HdMeshSchema::Builder()
+          .SetTopology(
+              HdMeshTopologySchema::Builder()
+                  .SetFaceVertexCounts(HdRetainedTypedSampledDataSource<VtIntArray>::New(counts))
+                  .SetFaceVertexIndices(HdRetainedTypedSampledDataSource<VtIntArray>::New(indices))
+                  .SetOrientation(HdRetainedTypedSampledDataSource<TfToken>::New(
+                      HdTokens->rightHanded))
+                  .Build())
+          .SetSubdivisionScheme(
+              HdRetainedTypedSampledDataSource<TfToken>::New(PxOsdOpenSubdivTokens->none))
+          .Build(),
+      HdPrimvarsSchema::BuildRetained(2, pvNames, pvVals),
+      HdXformSchema::Builder().SetMatrix(idXform).Build(),
+      make_material_bindings_ds(matBase),
+      make_material_overrides_leaf_ds(true),
+      HdInstancedBySchema::Builder()
+          .SetPaths(HdRetainedTypedSampledDataSource<VtArray<SdfPath>>::New(
+              VtArray<SdfPath>{instPath}))
+          .Build(),
+  };
+  HdContainerDataSourceHandle movingMeshDs = HdRetainedContainerDataSource::New(
+      6, meshNames, meshVals);
+
+  h.scene_index->AddPrims({
+      {matBase, HdPrimTypeTokens->material, make_diffuse_material_ds(GfVec3f(0.4f, 0.4f, 0.4f))},
+      {matEmission,
+       HdPrimTypeTokens->material,
+       make_emission_material_ds(GfVec3f(1.0f, 0.5f, 0.2f), 3.0f)},
+      {matUvAttr,
+       HdPrimTypeTokens->material,
+       make_diffuse_material_ds(GfVec3f(1.0f, 1.0f, 1.0f), "st")},
+      {instPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex({protoPath},
+                            {{0, 1}},
+                            HdRetainedTypedSampledDataSource<VtVec3fArray>::New(twoTrans),
+                            nullptr,
+                            SdfPath(),
+                            nullptr,
+                            make_material_overrides_instancer_ds(SdfPath(), 0, &perInstMats, 1))},
+      {protoPath, HdPrimTypeTokens->mesh, movingMeshDs},
+  });
+
+  h.sync_all();
+
+  Scene *scene = h.scene();
+  auto *uvMat = static_cast<HdCycles::HdCyclesMaterial *>(
+      h.render_index->GetSprim(HdPrimTypeTokens->material, matUvAttr));
+  EXPECT_NE(uvMat, nullptr);
+  if (!uvMat || !uvMat->GetCyclesShader()) {
+    return;
+  }
+
+  /* Seed shader->attributes requests for matUvAttr and attach motion steps onto the
+   * prototype's ATTR_STD_POSITION, then re-sync primvars/st + instancer so Phase-1 merges
+   * non-uniform override attribute requests before Phase-2 and Phase-3 clones motion steps. */
+  {
+    const HdCycles::SceneLock lock(h.hd_session());
+    uvMat->GetCyclesShader()->attributes.add(ustring("st"));
+    lock.scene->shader_manager->tag_update(lock.scene, ShaderManager::UPDATE_ALL);
+    h.hd_session()->MarkGlobalAttributesDirty();
+
+    for (Geometry *g : lock.scene->geometry) {
+      if (g && g->name == ustring(protoPath.GetString()) && g->is_mesh()) {
+        g->set_motion_steps(3);
+        g->set_use_motion_blur(true);
+        if (Attribute *baseP = g->attributes.find(ATTR_STD_POSITION)) {
+          baseP->add_motion(g);
+          packed_float3 *m0 = baseP->data_for_write<packed_float3>(0);
+          packed_float3 *m1 = baseP->data_for_write<packed_float3>(1);
+          packed_float3 *m2 = baseP->data_for_write<packed_float3>(2);
+          for (int vi = 0; vi < baseP->size; ++vi) {
+            m1[vi] = packed_float3(make_float3(m0[vi].x + 10.0f, m0[vi].y, m0[vi].z));
+            m2[vi] = packed_float3(make_float3(m0[vi].x + 20.0f, m0[vi].y, m0[vi].z));
+          }
+        }
+        break;
+      }
+    }
+  }
+  h.scene_index->DirtyPrims(
+      {{protoPath,
+        HdDataSourceLocatorSet{HdInstancedBySchema::GetDefaultLocator(),
+                               HdDataSourceLocator(TfToken("primvars"), TfToken("st"))}}});
+  h.sync_all();
+
+  Geometry *uvClone = nullptr;
+  Geometry *baseGeom = nullptr;
+  for (Object *ob : scene->objects) {
+    if (ob && ob->name == ustring(protoPath.GetString()) && ob->get_geometry()) {
+      Geometry *g = ob->get_geometry();
+      if (!g->get_used_shaders().empty() && g->get_used_shaders()[0] == uvMat->GetCyclesShader()) {
+        uvClone = g;
+      }
+      else {
+        baseGeom = g;
+      }
+    }
+  }
+  EXPECT_NE(uvClone, nullptr);
+  EXPECT_NE(baseGeom, nullptr);
+  if (!uvClone || !baseGeom) {
+    return;
+  }
+
+  Attribute *stAttr = uvClone->attributes.find(ustring("st"));
+  EXPECT_NE(stAttr, nullptr);
+
+  Attribute *posAttr = uvClone->attributes.find(ATTR_STD_POSITION);
+  EXPECT_NE(posAttr, nullptr);
+  EXPECT_TRUE(posAttr && posAttr->has_motion());
+  if (posAttr && posAttr->has_motion()) {
+    EXPECT_EQ(posAttr->num_motion_steps(), 3);
+    const packed_float3 *step0 = posAttr->data<packed_float3>(0);
+    const packed_float3 *step1 = posAttr->data<packed_float3>(1);
+    const packed_float3 *step2 = posAttr->data<packed_float3>(2);
+    EXPECT_NE(step0, nullptr);
+    EXPECT_NE(step1, nullptr);
+    EXPECT_NE(step2, nullptr);
+    if (step0 && step1 && step2) {
+      EXPECT_NEAR(step1[0].x - step0[0].x, 10.0f, 1e-5f);
+      EXPECT_NEAR(step2[0].x - step0[0].x, 20.0f, 1e-5f);
+    }
+  }
+}
+
 #endif  // CYCLES_HAS_HYDRA_SESSION
 
 CCL_NAMESPACE_END

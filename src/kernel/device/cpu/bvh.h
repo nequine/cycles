@@ -201,14 +201,20 @@ ccl_device_inline bool kernel_embree_resolve_hit(
       prev_entry_id = entry_id;
     }
 
-    *out_object = (prev_entry_id < lookup->entry_count) ?
-                      lookup->entry_leaf_object[prev_entry_id] :
-                      OBJECT_NONE;
+    const int resolved_object = (prev_entry_id < lookup->entry_count) ?
+                                    lookup->entry_leaf_object[prev_entry_id] :
+                                    OBJECT_NONE;
+    *out_object = resolved_object;
     if (out_ml_path != nullptr) {
-      out_ml_path->inst_entries = inst_entries;
-      out_ml_path->inst_idx = make_uint4(inst_idxs[0], inst_idxs[1], inst_idxs[2], inst_idxs[3]);
+      if (resolved_object != OBJECT_NONE) {
+        out_ml_path->inst_entries = inst_entries;
+        out_ml_path->inst_idx = make_uint4(inst_idxs[0], inst_idxs[1], inst_idxs[2], inst_idxs[3]);
+      }
+      else {
+        *out_ml_path = multilevel_instance_path_none();
+      }
     }
-    return true;
+    return resolved_object != OBJECT_NONE;
   }
 #else
   (void)lookup;
@@ -247,6 +253,9 @@ ccl_device_inline bool kernel_embree_is_self_intersection(
     const int object,
     const uint64_t hit_instance_hash = 0ull)
 {
+  if (object == OBJECT_NONE) {
+    return false;
+  }
   int prim;
   if ((ray->self.object == object) || (ray->self.light_object == object)) {
     const int prim_offset = kernel_data_fetch(object_prim_offset, object);
@@ -274,6 +283,19 @@ ccl_device_inline void kernel_embree_convert_hit(
   int object = OBJECT_NONE;
   MultilevelInstancePath ml_path = multilevel_instance_path_none();
   const bool is_multilevel = kernel_embree_resolve_hit(kg, hit, &object, &ml_path);
+  if (object == OBJECT_NONE) {
+    isect->t = ray->tfar;
+    isect->prim = PRIM_NONE;
+    isect->object = OBJECT_NONE;
+    isect->instance = OBJECT_NONE;
+    isect->type = PRIMITIVE_NONE;
+    isect->u = hit->u;
+    isect->v = hit->v;
+    if (out_ml_path != nullptr) {
+      *out_ml_path = multilevel_instance_path_none();
+    }
+    return;
+  }
   const int prim_offset = kernel_data_fetch(object_prim_offset, object);
 
   isect->t = ray->tfar;
@@ -345,6 +367,10 @@ ccl_device_forceinline void kernel_embree_filter_intersection_func_impl(
   int object = OBJECT_NONE;
   MultilevelInstancePath ml_path = multilevel_instance_path_none();
   const bool is_multilevel = kernel_embree_resolve_hit(kg, hit, &object, &ml_path);
+  if (object == OBJECT_NONE) {
+    *args->valid = 0;
+    return;
+  }
   const uint64_t hit_instance_hash = is_multilevel ?
                                          multilevel_instance_hash(ml_path.inst_entries,
                                                                   ml_path.inst_idx) :
@@ -587,6 +613,10 @@ ccl_device_forceinline void kernel_embree_filter_occluded_shadow_all_func_impl(
   Intersection isect;
   MultilevelInstancePath ml_path = multilevel_instance_path_none();
   kernel_embree_convert_hit(kg, ray, hit, &isect, &ml_path);
+  if (isect.object == OBJECT_NONE) {
+    *args->valid = 0;
+    return;
+  }
 
   if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_ALL & ~ISECT_TEST_VISIBILITY_FLAG>(
           kg, payload.state, payload, payload.base.ray_self, 0, isect, ml_path.inst_entries, ml_path.inst_idx))
@@ -620,6 +650,10 @@ ccl_device_forceinline void kernel_embree_filter_occluded_local_func_impl(
   }
   else {
     kernel_embree_convert_hit(kg, ray, hit, &current_isect);
+    if (current_isect.object == OBJECT_NONE) {
+      *args->valid = 0;
+      return;
+    }
     if (ctx->local_object_id != current_isect.object) {
       /* This tells Embree to continue tracing. */
       *args->valid = 0;
@@ -712,6 +746,10 @@ ccl_device_forceinline void kernel_embree_filter_occluded_volume_all_func_impl(
 #endif
     Intersection current_isect;
     kernel_embree_convert_hit(kg, ray, hit, &current_isect);
+    if (current_isect.object == OBJECT_NONE) {
+      *args->valid = 0;
+      return;
+    }
 
     if (bvh_volume_anyhit_triangle_filter<false>(
             kg, current_isect.object, current_isect.prim, cray->self, 0))
@@ -881,7 +919,7 @@ ccl_device_intersect bool kernel_embree_intersect(
   }
 
   kernel_embree_convert_hit(kg, &ray_hit.ray, &ray_hit.hit, isect, out_ml_path);
-  return true;
+  return isect->object != OBJECT_NONE;
 }
 
 #ifdef __BVH_LOCAL__

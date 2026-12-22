@@ -239,13 +239,23 @@ CCL_NAMESPACE_BEGIN
 struct KernelFeatureRequest {
   uint64_t on;
   uint64_t off;
+  bool require_all;
 
-  explicit KernelFeatureRequest(const uint64_t on) : on(on), off(0) {}
-  KernelFeatureRequest(const uint64_t on, const uint64_t off) : on(on), off(off) {}
+  explicit KernelFeatureRequest(const uint64_t on) : on(on), off(0), require_all(false) {}
+  KernelFeatureRequest(const uint64_t on, const uint64_t off, const bool require_all = false)
+      : on(on), off(off), require_all(require_all)
+  {
+  }
+
+  static KernelFeatureRequest all(const uint64_t features)
+  {
+    return KernelFeatureRequest(features, 0, true);
+  }
 
   bool test(const uint64_t features) const
   {
-    return (features & on) && !(features & off);
+    const bool on_ok = require_all ? ((features & on) == on) : ((features & on) != 0);
+    return on_ok && !(features & off);
   }
 };
 

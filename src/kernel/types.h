@@ -670,6 +670,9 @@ struct Intersection {
  * packed_isect so Apple Silicon packed-state casts remain unchanged). */
 #define INSTANCE_LEVEL_NONE 0xFFFFFFFFu
 
+/* Contract: unused 16-bit half-words in inst_entries MUST be zeroed so
+ * multilevel_instance_hash() produces identical hashes across Embree, MetalRT,
+ * OptiX, and HIPRT backends. */
 struct MultilevelInstancePath {
   uint4 inst_idx;
   uint2 inst_entries;
@@ -743,6 +746,9 @@ ccl_device_inline uint4 multilevel_set_inst_idx(uint4 inst_idx,
   return inst_idx;
 }
 
+/* Contract: unused 16-bit half-words in inst_entries MUST be zeroed (as maintained
+ * by multilevel_instance_path_none() and packed level writes) because the full
+ * 64-bit packed word enters the hash directly. */
 ccl_device_inline uint64_t multilevel_instance_hash(const uint2 inst_entries, const uint4 inst_idx)
 {
   if (inst_idx.x == INSTANCE_LEVEL_NONE) {

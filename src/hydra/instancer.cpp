@@ -36,6 +36,42 @@ extern Transform convert_transform(const GfMatrix4d &matrix);
 
 namespace {
 
+struct ResolvedOverridePolicy {
+  bool usePerInstance = false;
+  uint8_t effectiveStrength = 0;
+};
+
+/* An InstanceEntry carries a single shader_override_strength flag shared across all
+ * instance slots. When both groupMaterial and non-empty perInstanceMaterials are set
+ * with differing strengths, stronger (1) wins so multi-level and flattened paths match:
+ * - groupStrength == 1, perInstanceStrength == 0: the strong group override applies to
+ *   all slots at strength 1 (weak per-instance overrides neither replace nor weaken it).
+ * - groupStrength == 0, perInstanceStrength == 1: the entry resolves at strength 1 so
+ *   strong per-instance overrides stay strong and empty slots inheriting groupMaterial
+ *   match identically on both paths. */
+ResolvedOverridePolicy resolve_override_policy(const bool hasGroupMat,
+                                               const uint8_t groupStrength,
+                                               const bool anyPerInstanceMat,
+                                               const bool hasPerInstanceStrength,
+                                               const uint8_t perInstanceStrength)
+{
+  const uint8_t perInstStrength = hasPerInstanceStrength ? perInstanceStrength : groupStrength;
+  const bool groupBeatsWeakPerInstance = hasGroupMat && anyPerInstanceMat &&
+                                         (groupStrength > perInstStrength);
+  ResolvedOverridePolicy policy;
+  policy.usePerInstance = anyPerInstanceMat && !groupBeatsWeakPerInstance;
+  if (hasGroupMat && anyPerInstanceMat) {
+    policy.effectiveStrength = std::max(groupStrength, perInstStrength);
+  }
+  else if (anyPerInstanceMat) {
+    policy.effectiveStrength = perInstStrength;
+  }
+  else {
+    policy.effectiveStrength = groupStrength;
+  }
+  return policy;
+}
+
 bool convert_rotation_value(const VtValue &v, VtVec4fArray &out)
 {
   out.clear();
@@ -720,7 +756,13 @@ void HdCyclesInstancer::BuildEntryDataUnlocked(const SdfPath &protoId,
       }
     }
   }
-  if (anyPerInstanceMat) {
+  const ResolvedOverridePolicy overridePolicy = resolve_override_policy(
+      !snap.groupMaterial.IsEmpty(),
+      snap.groupStrength,
+      anyPerInstanceMat,
+      snap.hasPerInstanceStrength,
+      snap.perInstanceStrength);
+  if (overridePolicy.usePerInstance) {
     outData.instanceMaterials.assign(outData.instanceCount, nullptr);
     for (size_t i = 0; i < outData.instanceCount; ++i) {
       const int rawIdx = indices[i];
@@ -738,12 +780,8 @@ void HdCyclesInstancer::BuildEntryDataUnlocked(const SdfPath &protoId,
         }
       }
     }
-    outData.shaderOverrideStrength =
-        snap.hasPerInstanceStrength ? snap.perInstanceStrength : snap.groupStrength;
   }
-  else {
-    outData.shaderOverrideStrength = snap.groupStrength;
-  }
+  outData.shaderOverrideStrength = overridePolicy.effectiveStrength;
 
   outData.hasReceiverLightSet = snap.hasReceiverLightSet;
   outData.receiverLightSet = snap.receiverLightSet;
@@ -1254,17 +1292,38 @@ void HdCyclesInstancer::ComputeFlattenedRecursive(
   const size_t localCount = indices.size();
   HdRenderIndex &ri = GetDelegate()->GetRenderIndex();
 
+  bool anyPerInstanceMat = false;
+  if (!snap.perInstanceMaterials.empty() && localCount > 0) {
+    for (size_t i = 0; i < localCount; ++i) {
+      const int rawIdx = indices[i];
+      if (rawIdx >= 0 && static_cast<size_t>(rawIdx) < snap.perInstanceMaterials.size() &&
+          !snap.perInstanceMaterials[rawIdx].IsEmpty())
+      {
+        anyPerInstanceMat = true;
+        break;
+      }
+    }
+  }
+  const bool hasGroupMat = !snap.groupMaterial.IsEmpty();
+  const ResolvedOverridePolicy overridePolicy = resolve_override_policy(
+      hasGroupMat,
+      snap.groupStrength,
+      anyPerInstanceMat,
+      snap.hasPerInstanceStrength,
+      snap.perInstanceStrength);
+
   std::vector<FlattenedMaterialOverride> localMats(localCount);
   bool anyLocalMat = false;
   for (size_t i = 0; i < localCount; ++i) {
     const int rawIdx = indices[i];
     SdfPath matPath = snap.groupMaterial;
-    uint8_t strength = snap.groupStrength;
-    if (rawIdx >= 0 && static_cast<size_t>(rawIdx) < snap.perInstanceMaterials.size() &&
+    uint8_t strength = hasGroupMat ? overridePolicy.effectiveStrength : uint8_t(0);
+    if (overridePolicy.usePerInstance && rawIdx >= 0 &&
+        static_cast<size_t>(rawIdx) < snap.perInstanceMaterials.size() &&
         !snap.perInstanceMaterials[rawIdx].IsEmpty())
     {
       matPath = snap.perInstanceMaterials[rawIdx];
-      strength = snap.hasPerInstanceStrength ? snap.perInstanceStrength : snap.groupStrength;
+      strength = overridePolicy.effectiveStrength;
     }
     if (!matPath.IsEmpty()) {
       localMats[i].material = static_cast<const HdCyclesMaterial *>(
@@ -1446,13 +1505,28 @@ void HdCyclesInstancer::CollectAncestorOverrideMaterials(
       outOverrides.push_back(FlattenedMaterialOverride{mat, strength});
     };
 
-    push_unique(snap.groupMaterial, snap.groupStrength);
+    bool anyPerInstanceMat = false;
     if (!snap.perInstanceMaterials.empty() && !indices.empty()) {
-      const uint8_t perInstStrength = snap.hasPerInstanceStrength ? snap.perInstanceStrength :
-                                                                    snap.groupStrength;
+      for (const int rawIdx : indices) {
+        if (rawIdx >= 0 && static_cast<size_t>(rawIdx) < snap.perInstanceMaterials.size() &&
+            !snap.perInstanceMaterials[rawIdx].IsEmpty())
+        {
+          anyPerInstanceMat = true;
+          break;
+        }
+      }
+    }
+    const ResolvedOverridePolicy overridePolicy = resolve_override_policy(
+        !snap.groupMaterial.IsEmpty(),
+        snap.groupStrength,
+        anyPerInstanceMat,
+        snap.hasPerInstanceStrength,
+        snap.perInstanceStrength);
+    push_unique(snap.groupMaterial, overridePolicy.effectiveStrength);
+    if (overridePolicy.usePerInstance) {
       for (const int rawIdx : indices) {
         if (rawIdx >= 0 && static_cast<size_t>(rawIdx) < snap.perInstanceMaterials.size()) {
-          push_unique(snap.perInstanceMaterials[rawIdx], perInstStrength);
+          push_unique(snap.perInstanceMaterials[rawIdx], overridePolicy.effectiveStrength);
         }
       }
     }

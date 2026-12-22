@@ -116,6 +116,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void TrackMaterialBinding(CCL_NS::InstanceGroup *group,
                             const std::vector<PXR_NS::SdfPath> &materialIds);
   void UntrackMaterialBinding(CCL_NS::InstanceGroup *group);
+  void TrackGeometryOverrideShaders(const CCL_NS::Geometry *geom,
+                                    const std::vector<const CCL_NS::Shader *> &shaders);
+  void UntrackGeometryOverrideShaders(const CCL_NS::Geometry *geom);
   void NotifyMaterialModified(const PXR_NS::SdfPath &materialId);
   void RebindMaterialGeometries(const PXR_NS::SdfPath &materialId,
                                 CCL_NS::Shader *oldShader,
@@ -283,6 +286,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
                      PXR_NS::SdfPath::Hash>
       _materialInstanceGroups;
   std::unordered_map<CCL_NS::InstanceGroup *, std::vector<PXR_NS::SdfPath>> _instanceGroupMaterials;
+  std::unordered_map<const CCL_NS::Geometry *, std::vector<const CCL_NS::Shader *>>
+      _geometryOverrideShaders;
   std::atomic<bool> _lightsDirty{true};
   std::atomic<bool> _sceneOrderDirty{false};
   std::atomic<bool> _hasDeletedNodes{false};

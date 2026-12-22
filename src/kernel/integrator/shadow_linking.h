@@ -40,7 +40,9 @@ ccl_device_forceinline void shadow_linking_store_last_primitives(KernelGlobals k
       state, isect, prim);
   INTEGRATOR_STATE_WRITE(state, shadow_link, last_isect_object) = INTEGRATOR_STATE(
       state, isect, object);
-  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+  const uint64_t ml_shadow_link = KERNEL_FEATURE_MULTILEVEL_INSTANCING |
+                                  KERNEL_FEATURE_SHADOW_LINKING;
+  if ((kernel_data.kernel_features & ml_shadow_link) == ml_shadow_link) {
     INTEGRATOR_STATE_WRITE(state, shadow_link, last_isect_inst_idx) = INTEGRATOR_STATE(
         state, isect, inst_idx);
     INTEGRATOR_STATE_WRITE(state, shadow_link, last_isect_inst_entries) = INTEGRATOR_STATE(
@@ -55,7 +57,9 @@ ccl_device_forceinline void shadow_linking_restore_last_primitives(KernelGlobals
       state, shadow_link, last_isect_prim);
   INTEGRATOR_STATE_WRITE(state, isect, object) = INTEGRATOR_STATE(
       state, shadow_link, last_isect_object);
-  if (kernel_data.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) {
+  const uint64_t ml_shadow_link = KERNEL_FEATURE_MULTILEVEL_INSTANCING |
+                                  KERNEL_FEATURE_SHADOW_LINKING;
+  if ((kernel_data.kernel_features & ml_shadow_link) == ml_shadow_link) {
     INTEGRATOR_STATE_WRITE(state, isect, inst_idx) = INTEGRATOR_STATE(
         state, shadow_link, last_isect_inst_idx);
     INTEGRATOR_STATE_WRITE(state, isect, inst_entries) = INTEGRATOR_STATE(

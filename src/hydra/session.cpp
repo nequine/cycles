@@ -642,6 +642,55 @@ void HdCyclesSession::TrackMaterialBinding(InstanceGroup *group,
   }
 }
 
+void HdCyclesSession::TrackGeometryOverrideShaders(const Geometry *geom,
+                                                     const std::vector<const Shader *> &shaders)
+{
+  if (!geom) {
+    return;
+  }
+  std::vector<const Shader *> uniqueShaders;
+  uniqueShaders.reserve(shaders.size());
+  for (const Shader *sh : shaders) {
+    if (!sh) {
+      continue;
+    }
+    if (std::find(uniqueShaders.begin(), uniqueShaders.end(), sh) == uniqueShaders.end()) {
+      uniqueShaders.push_back(sh);
+    }
+  }
+  if (uniqueShaders.empty()) {
+    UntrackGeometryOverrideShaders(geom);
+    return;
+  }
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(_materialBindingsMutex);
+    auto it = _geometryOverrideShaders.find(geom);
+    if (it == _geometryOverrideShaders.end() || it->second != uniqueShaders) {
+      _geometryOverrideShaders[geom] = std::move(uniqueShaders);
+      changed = true;
+    }
+  }
+  if (changed) {
+    MarkGlobalAttributesDirty();
+  }
+}
+
+void HdCyclesSession::UntrackGeometryOverrideShaders(const Geometry *geom)
+{
+  if (!geom) {
+    return;
+  }
+  bool erased = false;
+  {
+    std::lock_guard<std::mutex> lock(_materialBindingsMutex);
+    erased = (_geometryOverrideShaders.erase(geom) > 0);
+  }
+  if (erased) {
+    MarkGlobalAttributesDirty();
+  }
+}
+
 void HdCyclesSession::UntrackMaterialBinding(InstanceGroup *group)
 {
   if (!group) {
@@ -1076,6 +1125,29 @@ void HdCyclesSession::RefreshGlobalAttributesLocked(const Scene *scene)
             for (const Geometry *geom : geoms) {
               merge_onto_geom(geom);
             }
+          }
+        }
+      }
+    }
+
+    /* Merge AttributeRequestSets from flattened-fallback per-instance override shaders
+     * onto their prototype Geometry before Phase-2 Populate(). */
+    {
+      std::lock_guard<std::mutex> lock(_materialBindingsMutex);
+      for (const auto &kv : _geometryOverrideShaders) {
+        const Geometry *geom = kv.first;
+        if (!geom || kv.second.empty()) {
+          continue;
+        }
+        GlobalAttrSnapshot::ShaderAttrEntry &dst = snap->per_geom_overrides[geom];
+        for (const Shader *sh : kv.second) {
+          const auto it = snap->per_shader.find(sh);
+          if (it == snap->per_shader.end()) {
+            continue;
+          }
+          dst.std_attrs |= it->second.std_attrs;
+          for (const ustring &attr_name : it->second.named_attrs) {
+            dst.named_attrs.insert(attr_name);
           }
         }
       }

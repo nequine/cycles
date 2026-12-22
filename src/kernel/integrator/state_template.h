@@ -184,6 +184,14 @@ KERNEL_STRUCT_MEMBER(shadow_link, uint16_t, dedicated_light_weight, KERNEL_FEATU
 /* Copy of primitive and object from the last main path intersection. */
 KERNEL_STRUCT_MEMBER(shadow_link, int, last_isect_prim, KERNEL_FEATURE_SHADOW_LINKING)
 KERNEL_STRUCT_MEMBER(shadow_link, int, last_isect_object, KERNEL_FEATURE_SHADOW_LINKING)
-KERNEL_STRUCT_MEMBER(shadow_link, uint4, last_isect_inst_idx, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
-KERNEL_STRUCT_MEMBER(shadow_link, uint2, last_isect_inst_entries, KERNEL_FEATURE_MULTILEVEL_INSTANCING)
+KERNEL_STRUCT_MEMBER(shadow_link,
+                     uint4,
+                     last_isect_inst_idx,
+                     KernelFeatureRequest::all(KERNEL_FEATURE_MULTILEVEL_INSTANCING |
+                                               KERNEL_FEATURE_SHADOW_LINKING))
+KERNEL_STRUCT_MEMBER(shadow_link,
+                     uint2,
+                     last_isect_inst_entries,
+                     KernelFeatureRequest::all(KERNEL_FEATURE_MULTILEVEL_INSTANCING |
+                                               KERNEL_FEATURE_SHADOW_LINKING))
 KERNEL_STRUCT_END(shadow_link)

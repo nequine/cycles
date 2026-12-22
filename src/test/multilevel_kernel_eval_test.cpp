@@ -1033,6 +1033,63 @@ TEST(MultilevelShading, RandomIdUniqueDeterministicAndPassIdInherits)
   EXPECT_NEAR(object_pass_id_sd(&kg, &sd_d), 42.0f, 1e-6f);
 }
 
+TEST(MultilevelShadowLink, FeatureRequestRequiresBothFlags)
+{
+  const KernelFeatureRequest req = KernelFeatureRequest::all(KERNEL_FEATURE_MULTILEVEL_INSTANCING |
+                                                             KERNEL_FEATURE_SHADOW_LINKING);
+  EXPECT_FALSE(req.test(0ull));
+  EXPECT_FALSE(req.test(KERNEL_FEATURE_MULTILEVEL_INSTANCING));
+  EXPECT_FALSE(req.test(KERNEL_FEATURE_SHADOW_LINKING));
+  EXPECT_TRUE(req.test(KERNEL_FEATURE_MULTILEVEL_INSTANCING | KERNEL_FEATURE_SHADOW_LINKING));
+  EXPECT_TRUE(req.test(KERNEL_FEATURE_MULTILEVEL_INSTANCING | KERNEL_FEATURE_SHADOW_LINKING |
+                       KERNEL_FEATURE_PATH_TRACING));
+}
+
+TEST(MultilevelShadowLink, ResolveShaderFlagsOverridesEmissionAndTransparentShadow)
+{
+  KernelShader shaders[3] = {};
+  shaders[0].flags = 0;                         /* opaque non-emissive base */
+  shaders[1].flags = SD_HAS_EMISSION;           /* emissive override */
+  shaders[2].flags = SD_HAS_TRANSPARENT_SHADOW; /* transparent-shadow override */
+
+  KernelInstanceEntry kentries[2] = {};
+  kentries[0] = make_test_kentry();
+  kentries[0].shader_override_index = 1;
+  kentries[0].flags = INSTANCE_ENTRY_STRONGER_SHADER;
+  kentries[1] = make_test_kentry();
+  kentries[1].shader_override_index = 2;
+  kentries[1].flags = INSTANCE_ENTRY_STRONGER_SHADER;
+
+  uint object_flags[1] = {0};
+  uint tri_shaders[1] = {0u};
+
+  KernelGlobalsCPU kg_base = {};
+  kg_base.data.kernel_features = KERNEL_FEATURE_MULTILEVEL_INSTANCING |
+                                 KERNEL_FEATURE_SHADOW_LINKING;
+  kg_base.shaders.data = shaders;
+  kg_base.shaders.width = 3;
+  kg_base.instance_entries.data = kentries;
+  kg_base.instance_entries.width = 2;
+  kg_base.object_flag.data = object_flags;
+  kg_base.object_flag.width = 1;
+  kg_base.tri_shader.data = tri_shaders;
+  kg_base.tri_shader.width = 1;
+  Profiler profiler;
+  ThreadKernelGlobalsCPU kg_storage(kg_base, nullptr, profiler, 0);
+  KernelGlobals kg = &kg_storage;
+
+  const uint prim_shader = intersection_get_raw_shader_from_isect_prim(kg, 0, PRIMITIVE_TRIANGLE);
+  const uint resolved_em = multilevel_resolve_shader(
+      kg, prim_shader, 0, make_test_entries(0u), make_test_inst_idx(0u));
+  EXPECT_EQ(kernel_data_fetch(shaders, (resolved_em & uint(SHADER_MASK))).flags,
+            int(SD_HAS_EMISSION));
+
+  const uint resolved_tr = multilevel_resolve_shader(
+      kg, prim_shader, 0, make_test_entries(1u), make_test_inst_idx(0u));
+  EXPECT_EQ(kernel_data_fetch(shaders, (resolved_tr & uint(SHADER_MASK))).flags,
+            int(SD_HAS_TRANSPARENT_SHADOW));
+}
+
 CCL_NAMESPACE_END
 
 #ifdef CYCLES_MULTILEVEL_KERNEL_EVAL_STANDALONE_MAIN
