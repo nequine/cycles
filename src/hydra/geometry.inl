@@ -17,6 +17,8 @@
 #include "scene/pointcloud.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
+#include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
 #include "scene/volume.h"
 #include "session/session.h"
 #include "util/hash.h"
@@ -51,6 +53,84 @@ inline bool instance_packing_enabled()
     return !(env == "0" || env == "false");
   }();
   return enabled;
+}
+
+/* Inspect a Shader's compiled emission flag AND its ShaderGraph directly so
+ * emissive prototypes and emissive overrides are detected during Hydra sync,
+ * before Shader::estimate_emission() runs during device_update(). */
+inline bool shader_output_may_emit(const ShaderOutput *output, const int depth = 0)
+{
+  if (!output || !output->parent || depth > 32) {
+    return false;
+  }
+  ShaderNode *node = output->parent;
+  if (node->type == EmissionNode::get_node_type() ||
+      node->type == BackgroundNode::get_node_type() ||
+      node->type == PrincipledBsdfNode::get_node_type())
+  {
+    const bool isPrincipled = (node->type == PrincipledBsdfNode::get_node_type());
+    const ShaderInput *colorIn = node->input(isPrincipled ? "Emission Color" : "Color");
+    const ShaderInput *strengthIn = node->input(isPrincipled ? "Emission Strength" : "Strength");
+    const bool hasColor = colorIn && (colorIn->link != nullptr ||
+                                      !is_zero(node->get_float3(colorIn->socket_type)));
+    const bool hasStrength = strengthIn && (strengthIn->link != nullptr ||
+                                            node->get_float(strengthIn->socket_type) != 0.0f);
+    return hasColor && hasStrength;
+  }
+  if (node->type == AddClosureNode::get_node_type()) {
+    const ShaderInput *c1 = node->input("Closure1");
+    const ShaderInput *c2 = node->input("Closure2");
+    return (c1 && shader_output_may_emit(c1->link, depth + 1)) ||
+           (c2 && shader_output_may_emit(c2->link, depth + 1));
+  }
+  if (node->type == MixClosureNode::get_node_type()) {
+    const ShaderInput *facIn = node->input("Fac");
+    const ShaderInput *c1 = node->input("Closure1");
+    const ShaderInput *c2 = node->input("Closure2");
+    if (facIn && facIn->link == nullptr) {
+      const float fac = node->get_float(facIn->socket_type);
+      if (fac <= 0.0f) {
+        return c1 && shader_output_may_emit(c1->link, depth + 1);
+      }
+      if (fac >= 1.0f) {
+        return c2 && shader_output_may_emit(c2->link, depth + 1);
+      }
+    }
+    return (c1 && shader_output_may_emit(c1->link, depth + 1)) ||
+           (c2 && shader_output_may_emit(c2->link, depth + 1));
+  }
+  if (node->has_surface_emission()) {
+    return true;
+  }
+  if (output->type() == SocketType::CLOSURE) {
+    for (const ShaderInput *in : node->inputs) {
+      if (in->type() == SocketType::CLOSURE && in->link &&
+          shader_output_may_emit(in->link, depth + 1))
+      {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline bool shader_is_emissive(const Shader *shader)
+{
+  if (!shader) {
+    return false;
+  }
+  if (shader->emission_sampling != EMISSION_SAMPLING_NONE) {
+    return true;
+  }
+  if (!shader->graph) {
+    return false;
+  }
+  const OutputNode *out = shader->graph->output();
+  if (!out) {
+    return false;
+  }
+  const ShaderInput *surf = const_cast<OutputNode *>(out)->input("Surface");
+  return surf && shader_output_may_emit(surf->link);
 }
 
 /* Device & geometry capability gate for InstanceGroup multi-level instancing
@@ -488,6 +568,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   /* Determine whether a multilevel candidate must actually fall back (emissive /
    * device / BVH2 / MetalRT non-mesh). If so, compute flattened data outside SceneLock. */
   if (useMultilevelCandidate) {
+    std::vector<HdCyclesInstancer::FlattenedMaterialOverride> ancestorOverrides;
+    instancer->CollectAncestorOverrideMaterials(id, ancestorOverrides);
+
     bool supported = false;
     {
       const SceneLock lock(renderParam);
@@ -516,8 +599,16 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
                   (lock.scene->params.bvh_layout != BVH_LAYOUT_BVH2);
       if (supported) {
         for (const Node *shaderNode : _geom->get_used_shaders()) {
-          if (static_cast<const Shader *>(shaderNode)->emission_sampling !=
-              EMISSION_SAMPLING_NONE)
+          if (shader_is_emissive(static_cast<const Shader *>(shaderNode))) {
+            supported = false;
+            break;
+          }
+        }
+      }
+      if (supported) {
+        for (const auto &ov : ancestorOverrides) {
+          if ((ov.strength == 1 || !_hasExplicitMaterialBinding) && ov.material &&
+              shader_is_emissive(ov.material->GetCyclesShader()))
           {
             supported = false;
             break;
@@ -658,9 +749,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         }
         if (pack) {
           for (const Node *shaderNode : _geom->get_used_shaders()) {
-            if (static_cast<const Shader *>(shaderNode)->emission_sampling !=
-                EMISSION_SAMPLING_NONE)
-            {
+            if (shader_is_emissive(static_cast<const Shader *>(shaderNode))) {
               pack = false;
               break;
             }

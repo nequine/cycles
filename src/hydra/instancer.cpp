@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <unordered_set>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -280,6 +281,7 @@ void HdCyclesInstancer::Sync(HdSceneDelegate *sceneDelegate,
   const bool firstInit = !_initialized;
   const bool dirtyXform = HdChangeTracker::IsTransformDirty(*dirtyBits, id);
   const bool dirtyPrimvar = HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id);
+  const bool dirtyTopology = HdChangeTracker::IsInstanceIndexDirty(*dirtyBits, id);
   const bool dirtyAny = firstInit || motionChanged || !isClean;
 
   if (!dirtyAny) {
@@ -292,10 +294,11 @@ void HdCyclesInstancer::Sync(HdSceneDelegate *sceneDelegate,
                      shutter,
                      firstInit || motionChanged || dirtyXform,
                      firstInit || motionChanged || dirtyPrimvar,
+                     firstInit || motionChanged || dirtyTopology,
                      anyChanged,
                      parentId);
 
-  if (dirtyPrimvar || firstInit) {
+  if (dirtyPrimvar || dirtyTopology || firstInit) {
     sceneDelegate->GetRenderIndex().GetChangeTracker().MarkInstancerClean(id);
   }
 
@@ -310,6 +313,7 @@ void HdCyclesInstancer::GatherAndSwapState(HdSceneDelegate *sceneDelegate,
                                            const HdCyclesSession::ShutterConfig &shutter,
                                            bool readXform,
                                            bool readPrimvars,
+                                           bool readTopology,
                                            bool &outAnyChanged,
                                            SdfPath &outParentId)
 {
@@ -450,6 +454,30 @@ void HdCyclesInstancer::GatherAndSwapState(HdSceneDelegate *sceneDelegate,
     }
   }
 
+  if (readTopology) {
+    next.topologyPrototypes.clear();
+    next.topologyInstanceIndices.clear();
+    next.topologyMask.clear();
+    if (const HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(primDs))
+    {
+      if (auto protosDs = topology.GetPrototypes()) {
+        next.topologyPrototypes = protosDs->GetTypedValue(0.0f);
+      }
+      if (auto indicesDs = topology.GetInstanceIndices()) {
+        const size_t n = indicesDs.GetNumElements();
+        next.topologyInstanceIndices.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (auto elemDs = indicesDs.GetElement(i)) {
+            next.topologyInstanceIndices[i] = elemDs->GetTypedValue(0.0f);
+          }
+        }
+      }
+      if (auto maskDs = topology.GetMask()) {
+        next.topologyMask = maskDs->GetTypedValue(0.0f);
+      }
+    }
+  }
+
   /* Compute local motion step count across xform + transform primvar tracks. */
   uint16_t localSteps = 1;
   if (sampleMotion) {
@@ -552,7 +580,10 @@ void HdCyclesInstancer::GatherAndSwapState(HdSceneDelegate *sceneDelegate,
                          _state.receiverLightSet != next.receiverLightSet ||
                          _state.hasBlockerShadowSet != next.hasBlockerShadowSet ||
                          _state.blockerShadowSet != next.blockerShadowSet ||
-                         _state.parentId != next.parentId;
+                         _state.parentId != next.parentId ||
+                         _state.topologyPrototypes != next.topologyPrototypes ||
+                         _state.topologyInstanceIndices != next.topologyInstanceIndices ||
+                         _state.topologyMask != next.topologyMask;
     outAnyChanged = changed;
     _state = std::move(next);
     _initialized = true;
@@ -1014,13 +1045,7 @@ void HdCyclesInstancer::SyncInstanceGroup(HdSceneDelegate *sceneDelegate,
     children = _entryMeta;
   }
 
-  /* 2. Build updated entry data for all currently registered children UNLOCKED. */
-  std::vector<EntryBuildData> childEntryData(children.size());
-  for (size_t i = 0; i < children.size(); ++i) {
-    BuildEntryDataUnlocked(children[i].protoId, children[i].leafTransforms, session, childEntryData[i]);
-  }
-
-  /* 3. Resolve parent instancer (and build parent entry data) UNLOCKED. */
+  /* 2. Resolve parent instancer (and build parent entry data) UNLOCKED. */
   HdCyclesInstancer *parentInstancer = nullptr;
   EntryBuildData parentEntryData;
   if (hasParent) {
@@ -1035,50 +1060,92 @@ void HdCyclesInstancer::SyncInstanceGroup(HdSceneDelegate *sceneDelegate,
     }
   }
 
-  /* 4. Commit all updates under SceneLock (never holding _stateLock). */
-  {
-    const SceneLock lock(session);
-    for (size_t i = 0; i < children.size(); ++i) {
-      CommitChildEntryLocked(session,
-                             lock.scene,
-                             children[i].protoId,
-                             children[i].childType,
-                             children[i].child,
-                             children[i].leafTransforms,
-                             childEntryData[i]);
+  /* 3. Build & commit child entries while guarding against concurrent W6
+   *    unregistration or leafTransform updates between snapshot and commit. */
+  constexpr int kMaxCommitRetries = 4;
+  std::vector<RegisteredEntryMeta> pendingChildren = std::move(children);
+  std::vector<EntryBuildData> pendingEntryData;
+
+  for (int attempt = 0; attempt <= kMaxCommitRetries; ++attempt) {
+    pendingEntryData.resize(pendingChildren.size());
+    for (size_t i = 0; i < pendingChildren.size(); ++i) {
+      BuildEntryDataUnlocked(pendingChildren[i].protoId,
+                             pendingChildren[i].leafTransforms,
+                             session,
+                             pendingEntryData[i]);
     }
-    /* Refresh material tracking from current snapshot without nesting _stateLock under SceneLock:
-     * collect unique paths outside or inside? Read before locking! */
-    if (!oldParentId.IsEmpty() && oldParentId != parentId) {
-      if (auto *oldParent = static_cast<HdCyclesInstancer *>(
-              sceneDelegate->GetRenderIndex().GetInstancer(oldParentId)))
-      {
-        oldParent->UnregisterChildLocked(session, lock.scene, id, selfGroup);
+
+    std::vector<RegisteredEntryMeta> staleChildren;
+    {
+      const SceneLock lock(session);
+      for (size_t i = 0; i < pendingChildren.size(); ++i) {
+        const RegisteredEntryMeta &snapMeta = pendingChildren[i];
+        const RegisteredEntryMeta *curMeta = nullptr;
+        for (const RegisteredEntryMeta &m : _entryMeta) {
+          if (m.protoId == snapMeta.protoId) {
+            curMeta = &m;
+            break;
+          }
+        }
+        /* Child was unregistered or re-parented while unlocked: do not re-attach. */
+        if (!curMeta) {
+          continue;
+        }
+        /* Child registration or leafTransforms updated concurrently while unlocked:
+         * preserve the newer state and rebuild this entry unlocked on the next pass. */
+        if (curMeta->child != snapMeta.child || curMeta->childType != snapMeta.childType ||
+            curMeta->leafTransforms != snapMeta.leafTransforms)
+        {
+          staleChildren.push_back(*curMeta);
+          continue;
+        }
+        CommitChildEntryLocked(session,
+                               lock.scene,
+                               snapMeta.protoId,
+                               snapMeta.childType,
+                               snapMeta.child,
+                               snapMeta.leafTransforms,
+                               pendingEntryData[i]);
       }
-      _registeredParentId = SdfPath();
-    }
-    if (parentInstancer) {
-      const std::vector<GfMatrix4d> identityLeaf = {GfMatrix4d(1.0)};
-      parentInstancer->CommitChildEntryLocked(session,
-                                              lock.scene,
-                                              id,
-                                              InstanceEntry::CHILD_INSTANCE_GROUP,
-                                              selfGroup,
-                                              identityLeaf,
-                                              parentEntryData);
-      _registeredParentId = parentId;
-      if (selfGroup->is_root_attached) {
-        selfGroup->is_root_attached = false;
-        selfGroup->tag_update(lock.scene, TOPOLOGY_MODIFIED);
+
+      if (attempt == 0) {
+        if (!oldParentId.IsEmpty() && oldParentId != parentId) {
+          if (auto *oldParent = static_cast<HdCyclesInstancer *>(
+                  sceneDelegate->GetRenderIndex().GetInstancer(oldParentId)))
+          {
+            oldParent->UnregisterChildLocked(session, lock.scene, id, selfGroup);
+          }
+          _registeredParentId = SdfPath();
+        }
+        if (parentInstancer) {
+          const std::vector<GfMatrix4d> identityLeaf = {GfMatrix4d(1.0)};
+          parentInstancer->CommitChildEntryLocked(session,
+                                                  lock.scene,
+                                                  id,
+                                                  InstanceEntry::CHILD_INSTANCE_GROUP,
+                                                  selfGroup,
+                                                  identityLeaf,
+                                                  parentEntryData);
+          _registeredParentId = parentId;
+          if (selfGroup->is_root_attached) {
+            selfGroup->is_root_attached = false;
+            selfGroup->tag_update(lock.scene, TOPOLOGY_MODIFIED);
+          }
+        }
+        else {
+          _registeredParentId = SdfPath();
+          if (!selfGroup->is_root_attached) {
+            selfGroup->is_root_attached = true;
+            selfGroup->tag_update(lock.scene, TOPOLOGY_MODIFIED);
+          }
+        }
       }
     }
-    else {
-      _registeredParentId = SdfPath();
-      if (!selfGroup->is_root_attached) {
-        selfGroup->is_root_attached = true;
-        selfGroup->tag_update(lock.scene, TOPOLOGY_MODIFIED);
-      }
+
+    if (staleChildren.empty()) {
+      break;
     }
+    pendingChildren = std::move(staleChildren);
   }
 
   /* 5. Update tracked material paths cleanly (snapshot unlocked, commit under SceneLock). */
@@ -1346,6 +1413,59 @@ void HdCyclesInstancer::ComputeFlattenedRecursive(
   outHasBlocker.assign(localCount, snap.hasBlockerShadowSet);
   outBlocker.assign(localCount, snap.blockerShadowSet);
   outHasAnyOverrideOrPrimvar = localHasOverride;
+}
+
+void HdCyclesInstancer::CollectAncestorOverrideMaterials(
+    const SdfPath &protoId, std::vector<FlattenedMaterialOverride> &outOverrides)
+{
+  std::unordered_set<SdfPath, SdfPath::Hash> visited;
+  HdCyclesInstancer *cur = this;
+  SdfPath curProto = protoId;
+  while (cur && visited.insert(cur->GetId()).second) {
+    const StateSnapshot snap = cur->SnapshotState();
+    const HdSceneIndexPrim prim = GetPrim(cur->GetDelegate(), cur->GetId());
+    const HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(
+        prim.dataSource);
+    const VtIntArray indices = topology ? topology.ComputeInstanceIndicesForProto(curProto) :
+                                          VtIntArray();
+    HdRenderIndex &ri = cur->GetDelegate()->GetRenderIndex();
+    auto push_unique = [&](const SdfPath &matPath, const uint8_t strength) {
+      if (matPath.IsEmpty()) {
+        return;
+      }
+      const auto *mat = static_cast<const HdCyclesMaterial *>(
+          ri.GetSprim(HdPrimTypeTokens->material, matPath));
+      if (!mat) {
+        return;
+      }
+      for (const FlattenedMaterialOverride &existing : outOverrides) {
+        if (existing.material == mat && existing.strength == strength) {
+          return;
+        }
+      }
+      outOverrides.push_back(FlattenedMaterialOverride{mat, strength});
+    };
+
+    push_unique(snap.groupMaterial, snap.groupStrength);
+    if (!snap.perInstanceMaterials.empty() && !indices.empty()) {
+      const uint8_t perInstStrength = snap.hasPerInstanceStrength ? snap.perInstanceStrength :
+                                                                    snap.groupStrength;
+      for (const int rawIdx : indices) {
+        if (rawIdx >= 0 && static_cast<size_t>(rawIdx) < snap.perInstanceMaterials.size()) {
+          push_unique(snap.perInstanceMaterials[rawIdx], perInstStrength);
+        }
+      }
+    }
+
+    const SdfPath parentId = snap.parentId.IsEmpty() ?
+                                 resolve_parent_path(cur, prim.dataSource) :
+                                 snap.parentId;
+    if (parentId.IsEmpty() || parentId == cur->GetId()) {
+      break;
+    }
+    curProto = cur->GetId();
+    cur = static_cast<HdCyclesInstancer *>(ri.GetInstancer(parentId));
+  }
 }
 
 void HdCyclesInstancer::ComputeFlattenedInstanceData(const SdfPath &prototypeId,

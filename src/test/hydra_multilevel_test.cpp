@@ -11,8 +11,10 @@
 #  include <memory>
 #  include <sstream>
 #  include <string>
+#  include <thread>
 #  include <vector>
 #else
+#  include <thread>
 #  include <gtest/gtest.h>
 #endif
 
@@ -757,6 +759,43 @@ HdContainerDataSourceHandle make_points_ds(bool hasExplicitBinding,
   return HdRetainedContainerDataSource::New(4, names, values);
 }
 
+HdContainerDataSourceHandle make_emission_material_ds(const GfVec3f &color, float strength)
+{
+  const TfToken emName("em");
+  const TfToken pNames[] = {TfToken("Color"), TfToken("Strength")};
+  const HdDataSourceBaseHandle pVals[] = {
+      HdMaterialNodeParameterSchema::Builder()
+          .SetValue(HdRetainedTypedSampledDataSource<GfVec3f>::New(color))
+          .Build(),
+      HdMaterialNodeParameterSchema::Builder()
+          .SetValue(HdRetainedTypedSampledDataSource<float>::New(strength))
+          .Build()};
+  const TfToken nodeNames[] = {emName};
+  const HdDataSourceBaseHandle nodeVals[] = {
+      HdMaterialNodeSchema::Builder()
+          .SetNodeIdentifier(
+              HdRetainedTypedSampledDataSource<TfToken>::New(TfToken("cycles_emission")))
+          .SetParameters(HdMaterialNodeParameterContainerSchema::BuildRetained(2, pNames, pVals))
+          .Build()};
+  const TfToken termNames[] = {HdMaterialTerminalTokens->surface};
+  const HdDataSourceBaseHandle termVals[] = {
+      HdMaterialConnectionSchema::Builder()
+          .SetUpstreamNodePath(HdRetainedTypedSampledDataSource<TfToken>::New(emName))
+          .SetUpstreamNodeOutputName(
+              HdRetainedTypedSampledDataSource<TfToken>::New(TfToken("Emission")))
+          .Build()};
+  HdContainerDataSourceHandle network =
+      HdMaterialNetworkSchema::Builder()
+          .SetNodes(HdMaterialNodeContainerSchema::BuildRetained(1, nodeNames, nodeVals))
+          .SetTerminals(HdMaterialConnectionContainerSchema::BuildRetained(1, termNames, termVals))
+          .Build();
+  const TfToken ctxNames[] = {TfToken("cycles")};
+  const HdDataSourceBaseHandle ctxVals[] = {network};
+  return HdRetainedContainerDataSource::New(
+      HdMaterialSchema::GetSchemaToken(),
+      HdMaterialSchema::BuildRetained(1, ctxNames, ctxVals));
+}
+
 HdContainerDataSourceHandle make_instancer_ds_ex(
     const VtArray<SdfPath> &prototypes,
     const std::vector<VtIntArray> &protoIndices,
@@ -765,7 +804,8 @@ HdContainerDataSourceHandle make_instancer_ds_ex(
     const SdfPath &parentInstancer = SdfPath(),
     HdMatrixDataSourceHandle xformDs = nullptr,
     HdContainerDataSourceHandle materialOverridesDs = nullptr,
-    HdContainerDataSourceHandle lightLinkingDs = nullptr)
+    HdContainerDataSourceHandle lightLinkingDs = nullptr,
+    const VtBoolArray *mask = nullptr)
 {
   std::vector<HdDataSourceBaseHandle> protoIdxDs;
   protoIdxDs.reserve(protoIndices.size());
@@ -801,6 +841,7 @@ HdContainerDataSourceHandle make_instancer_ds_ex(
           .SetPrototypes(HdRetainedTypedSampledDataSource<VtArray<SdfPath>>::New(prototypes))
           .SetInstanceIndices(HdRetainedSmallVectorDataSource::New(
               protoIdxDs.size(), protoIdxDs.data()))
+          .SetMask(mask ? HdRetainedTypedSampledDataSource<VtBoolArray>::New(*mask) : nullptr)
           .Build());
 
   names.push_back(HdPrimvarsSchema::GetSchemaToken());
@@ -1325,6 +1366,417 @@ TEST(HdCyclesMultilevel, OverrideShaderTriggersPrototypeUVPopulation)
     }
   }
   EXPECT_TRUE(foundUvInMap);
+}
+
+TEST(HdCyclesMultilevel, FlushRemovedNodesHandlesDuplicateDeadChildEntries)
+{
+  ScopedEnvVar env("HD_CYCLES_MULTILEVEL_INSTANCES", "1");
+  MultilevelHydraHarness h(true);
+
+  /* Build an unowned InstanceGroup AND an owned HdCyclesInstancer group, each
+   * containing duplicate entries pointing to the same dead Object* at indices
+   * 0 and 2 with a surviving Object* at index 1. */
+  const SdfPath instPath("/World/DupInst");
+  const SdfPath protoPath("/World/DupProto");
+  const VtVec3fArray trans = {GfVec3f(0.0f, 0.0f, 0.0f)};
+  h.scene_index->AddPrims({
+      {instPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex({protoPath},
+                            {{0}},
+                            HdRetainedTypedSampledDataSource<VtVec3fArray>::New(trans))},
+      {protoPath,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(SdfPath(),
+                         false,
+                         instPath,
+                         HdRetainedTypedSampledDataSource<GfMatrix4d>::New(GfMatrix4d(1.0)))},
+  });
+  h.sync_all();
+
+  Scene *scene = h.scene();
+  InstanceGroup *ownedGroup = find_instance_group(scene, instPath);
+  EXPECT_NE(ownedGroup, nullptr);
+  if (!ownedGroup) {
+    return;
+  }
+
+  Object *deadObj = nullptr;
+  Object *aliveObj = nullptr;
+  InstanceGroup *unownedGroup = nullptr;
+  {
+    const HdCycles::SceneLock lock(h.hd_session());
+    Mesh *mesh = scene->create_node<Mesh>();
+    mesh->name = ustring("/World/DupTempMesh");
+    deadObj = scene->create_node<Object>();
+    deadObj->name = ustring("/World/DupDead");
+    deadObj->set_geometry(mesh);
+    aliveObj = scene->create_node<Object>();
+    aliveObj->name = ustring("/World/DupAlive");
+    aliveObj->set_geometry(mesh);
+
+    auto append_dup_entries = [&](InstanceGroup *g) {
+      g->entries.clear();
+      g->entries.emplace_back();
+      g->entries.back().child_type = InstanceEntry::CHILD_OBJECT;
+      g->entries.back().child = deadObj;
+      g->entries.back().transforms.resize(1);
+      g->entries.back().transforms[0] = transform_identity();
+      g->entries.emplace_back();
+      g->entries.back().child_type = InstanceEntry::CHILD_OBJECT;
+      g->entries.back().child = aliveObj;
+      g->entries.back().transforms.resize(1);
+      g->entries.back().transforms[0] = transform_identity();
+      g->entries.emplace_back();
+      g->entries.back().child_type = InstanceEntry::CHILD_OBJECT;
+      g->entries.back().child = deadObj;
+      g->entries.back().transforms.resize(1);
+      g->entries.back().transforms[0] = transform_identity();
+      g->update_flags = INSTANCE_GROUP_UPDATE_NONE;
+    };
+
+    append_dup_entries(ownedGroup);
+    unownedGroup = scene->create_node<InstanceGroup>();
+    unownedGroup->name = ustring("/World/DupUnowned");
+    append_dup_entries(unownedGroup);
+  }
+
+  h.hd_session()->DeferRemove(std::set<Object *>{deadObj}, std::set<Geometry *>{});
+  {
+    const HdCycles::SceneLock lock(h.hd_session());
+    h.hd_session()->FlushRemovedNodes();
+  }
+
+  EXPECT_EQ(ownedGroup->entries.size(), 1u);
+  if (ownedGroup->entries.size() == 1u) {
+    EXPECT_EQ(ownedGroup->entries[0].child, static_cast<Node *>(aliveObj));
+  }
+  EXPECT_TRUE((ownedGroup->update_flags & TOPOLOGY_MODIFIED) != 0);
+
+  EXPECT_EQ(unownedGroup->entries.size(), 1u);
+  if (unownedGroup->entries.size() == 1u) {
+    EXPECT_EQ(unownedGroup->entries[0].child, static_cast<Node *>(aliveObj));
+  }
+  EXPECT_TRUE((unownedGroup->update_flags & TOPOLOGY_MODIFIED) != 0);
+}
+
+TEST(HdCyclesMultilevel, ParentDirtyInstanceIndexUpdatesMaskAndTopology)
+{
+  ScopedEnvVar env("HD_CYCLES_MULTILEVEL_INSTANCES", "1");
+  MultilevelHydraHarness h(true);
+
+  const SdfPath parentPath("/World/MaskParent");
+  const SdfPath childPath("/World/MaskChild");
+  const SdfPath protoPath("/World/MaskProto");
+
+  const VtVec3fArray parentTrans = {GfVec3f(-1.0f, 0.0f, 0.0f), GfVec3f(1.0f, 0.0f, 0.0f)};
+  const VtVec3fArray childTrans = {GfVec3f(0.0f, 0.0f, 0.0f)};
+
+  h.scene_index->AddPrims({
+      {parentPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex(
+           {childPath},
+           {{0, 1}},
+           HdRetainedTypedSampledDataSource<VtVec3fArray>::New(parentTrans))},
+      {childPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex(
+           {protoPath},
+           {{0}},
+           HdRetainedTypedSampledDataSource<VtVec3fArray>::New(childTrans),
+           nullptr,
+           parentPath)},
+      {protoPath,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(SdfPath(),
+                         false,
+                         childPath,
+                         HdRetainedTypedSampledDataSource<GfMatrix4d>::New(GfMatrix4d(1.0)))},
+  });
+
+  h.sync_all();
+  Scene *scene = h.scene();
+  InstanceGroup *parentGroup = find_instance_group(scene, parentPath);
+  EXPECT_NE(parentGroup, nullptr);
+  if (!parentGroup || parentGroup->entries.empty()) {
+    return;
+  }
+  EXPECT_EQ(parentGroup->entries[0].instance_count(), 2u);
+  parentGroup->update_flags = INSTANCE_GROUP_UPDATE_NONE;
+
+  /* Change only the parent mask (no xform or primvar change), dirty topology only. */
+  const VtBoolArray halfMask = {true, false};
+  h.scene_index->AddPrims({
+      {parentPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex(
+           {childPath},
+           {{0, 1}},
+           HdRetainedTypedSampledDataSource<VtVec3fArray>::New(parentTrans),
+           nullptr,
+           SdfPath(),
+           nullptr,
+           nullptr,
+           nullptr,
+           &halfMask)},
+  });
+  h.scene_index->DirtyPrims(
+      {{parentPath, HdDataSourceLocatorSet(HdInstancerTopologySchema::GetDefaultLocator())}});
+  h.sync_all();
+
+  EXPECT_EQ(parentGroup->entries[0].instance_count(), 1u);
+  EXPECT_TRUE((parentGroup->update_flags & TOPOLOGY_MODIFIED) != 0);
+
+  /* Mask out all parent instances and verify visibility becomes NONE. */
+  parentGroup->update_flags = INSTANCE_GROUP_UPDATE_NONE;
+  const VtBoolArray zeroMask = {false, false};
+  h.scene_index->AddPrims({
+      {parentPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex(
+           {childPath},
+           {{0, 1}},
+           HdRetainedTypedSampledDataSource<VtVec3fArray>::New(parentTrans),
+           nullptr,
+           SdfPath(),
+           nullptr,
+           nullptr,
+           nullptr,
+           &zeroMask)},
+  });
+  h.scene_index->DirtyPrims(
+      {{parentPath, HdDataSourceLocatorSet(HdInstancerTopologySchema::GetDefaultLocator())}});
+  h.sync_all();
+
+  EXPECT_EQ(parentGroup->entries[0].visibility, uint(PATH_RAY_VISIBILITY_NONE));
+  EXPECT_TRUE((parentGroup->update_flags & TOPOLOGY_MODIFIED) != 0);
+}
+
+TEST(HdCyclesMultilevel, SyncInstanceGroupPreservesLeafUpdatesAndUnregistration)
+{
+  ScopedEnvVar env("HD_CYCLES_MULTILEVEL_INSTANCES", "1");
+  MultilevelHydraHarness h(true);
+
+  const SdfPath instAPath("/World/ReparentInstA");
+  const SdfPath instBPath("/World/ReparentInstB");
+  const SdfPath protoPath("/World/ReparentProto");
+  const VtVec3fArray trans = {GfVec3f(1.0f, 0.0f, 0.0f)};
+
+  GfMatrix4d leafM0(1.0);
+  GfMatrix4d leafM1(1.0);
+  leafM1.SetTranslate(GfVec3d(0.0, 3.0, 0.0));
+
+  h.scene_index->AddPrims({
+      {instAPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex(
+           {protoPath}, {{0}}, HdRetainedTypedSampledDataSource<VtVec3fArray>::New(trans))},
+      {instBPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex(
+           {protoPath}, {{0}}, HdRetainedTypedSampledDataSource<VtVec3fArray>::New(trans))},
+      {protoPath,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(SdfPath(),
+                         false,
+                         instAPath,
+                         HdRetainedTypedSampledDataSource<GfMatrix4d>::New(leafM0))},
+  });
+  h.sync_all();
+
+  Scene *scene = h.scene();
+  InstanceGroup *groupA = find_instance_group(scene, instAPath);
+  EXPECT_NE(groupA, nullptr);
+  if (!groupA) {
+    return;
+  }
+  EXPECT_EQ(groupA->entries.size(), 1u);
+
+  /* Update leaf transform, then drag instA and verify leaf offset is preserved. */
+  h.scene_index->AddPrims({
+      {protoPath,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(SdfPath(),
+                         false,
+                         instAPath,
+                         HdRetainedTypedSampledDataSource<GfMatrix4d>::New(leafM1))},
+  });
+  h.scene_index->DirtyPrims({{protoPath, HdDataSourceLocatorSet(HdXformSchema::GetDefaultLocator())}});
+  h.sync_all();
+
+  GfMatrix4d instAMoved(1.0);
+  instAMoved.SetTranslate(GfVec3d(5.0, 0.0, 0.0));
+  h.scene_index->AddPrims({
+      {instAPath,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex({protoPath},
+                            {{0}},
+                            HdRetainedTypedSampledDataSource<VtVec3fArray>::New(trans),
+                            nullptr,
+                            SdfPath(),
+                            HdRetainedTypedSampledDataSource<GfMatrix4d>::New(instAMoved))},
+  });
+  h.scene_index->DirtyPrims({{instAPath, HdDataSourceLocatorSet(HdXformSchema::GetDefaultLocator())}});
+  h.sync_all();
+
+  EXPECT_EQ(groupA->entries.size(), 1u);
+  if (groupA->entries.size() == 1u && !groupA->entries[0].transforms.empty()) {
+    EXPECT_NEAR(groupA->entries[0].transforms[0].x.w, 6.0f, 1e-5f);
+    EXPECT_NEAR(groupA->entries[0].transforms[0].y.w, 3.0f, 1e-5f);
+  }
+
+  /* Re-parent prototype from instA to instB and re-sync instA: must stay detached from instA. */
+  h.scene_index->AddPrims({
+      {protoPath,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(SdfPath(),
+                         false,
+                         instBPath,
+                         HdRetainedTypedSampledDataSource<GfMatrix4d>::New(leafM1))},
+  });
+  h.scene_index->DirtyPrims(
+      {{protoPath, HdDataSourceLocatorSet(HdInstancedBySchema::GetDefaultLocator())}});
+  h.sync_all();
+
+  InstanceGroup *groupB = find_instance_group(scene, instBPath);
+  EXPECT_EQ(groupA->entries.size(), 0u);
+  EXPECT_NE(groupB, nullptr);
+  if (groupB) {
+    EXPECT_EQ(groupB->entries.size(), 1u);
+  }
+
+  /* Stress concurrent SyncInstanceGroup vs CommitChildEntryLocked/UnregisterChildLocked. */
+  auto *instB = static_cast<HdCycles::HdCyclesInstancer *>(h.render_index->GetInstancer(instBPath));
+  EXPECT_NE(instB, nullptr);
+  if (instB && groupB && !groupB->entries.empty()) {
+    Node *leafNode = groupB->entries[0].child;
+    std::atomic<bool> stop{false};
+    std::thread updater([&]() {
+      for (int i = 0; i < 40; ++i) {
+        GfMatrix4d m(1.0);
+        m.SetTranslate(GfVec3d(0.0, double(i), 0.0));
+        const std::vector<GfMatrix4d> leafTfms = {m};
+        HdCycles::HdCyclesInstancer::EntryBuildData data;
+        instB->BuildEntryDataUnlocked(protoPath, leafTfms, h.hd_session(), data);
+        const HdCycles::SceneLock lock(h.hd_session());
+        instB->CommitChildEntryLocked(h.hd_session(),
+                                      lock.scene,
+                                      protoPath,
+                                      InstanceEntry::CHILD_OBJECT,
+                                      leafNode,
+                                      leafTfms,
+                                      data);
+      }
+      stop.store(true, std::memory_order_release);
+    });
+    while (!stop.load(std::memory_order_acquire)) {
+      HdDirtyBits dirty = HdChangeTracker::DirtyTransform;
+      instB->Sync(h.render_index->GetSceneDelegateForRprim(protoPath), h.hd_session(), &dirty);
+    }
+    updater.join();
+    EXPECT_EQ(groupB->entries.size(), 1u);
+    if (groupB->entries.size() == 1u && !groupB->entries[0].transforms.empty()) {
+      EXPECT_NEAR(groupB->entries[0].transforms[0].y.w, 39.0f, 1e-4f);
+    }
+  }
+}
+
+TEST(HdCyclesMultilevel, EmissivePrototypeAndEmissiveOverrideFallBackToFlattened)
+{
+  ScopedEnvVar env("HD_CYCLES_MULTILEVEL_INSTANCES", "1");
+  MultilevelHydraHarness h(true);
+
+  const SdfPath matEmission("/World/MatEmission");
+  const SdfPath matDiffuse("/World/MatDiffuse");
+  const SdfPath instEmissive("/World/InstEmissive");
+  const SdfPath instStrongEmissiveOv("/World/InstStrongEmissiveOv");
+  const SdfPath instWeakEmissiveOv("/World/InstWeakEmissiveOv");
+  const SdfPath protoEmissive("/World/ProtoEmissive");
+  const SdfPath protoStrongOv("/World/ProtoStrongOv");
+  const SdfPath protoWeakOvExplicit("/World/ProtoWeakOvExplicit");
+
+  const VtVec3fArray twoTrans = {GfVec3f(-1.0f, 0.0f, 0.0f), GfVec3f(1.0f, 0.0f, 0.0f)};
+  auto idXform = HdRetainedTypedSampledDataSource<GfMatrix4d>::New(GfMatrix4d(1.0));
+
+  h.scene_index->AddPrims({
+      {matEmission,
+       HdPrimTypeTokens->material,
+       make_emission_material_ds(GfVec3f(1.0f, 0.8f, 0.4f), 5.0f)},
+      {matDiffuse,
+       HdPrimTypeTokens->material,
+       make_diffuse_material_ds(GfVec3f(0.2f, 0.4f, 0.8f))},
+
+      {instEmissive,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex(
+           {protoEmissive}, {{0, 1}}, HdRetainedTypedSampledDataSource<VtVec3fArray>::New(twoTrans))},
+      {instStrongEmissiveOv,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex({protoStrongOv},
+                            {{0, 1}},
+                            HdRetainedTypedSampledDataSource<VtVec3fArray>::New(twoTrans),
+                            nullptr,
+                            SdfPath(),
+                            nullptr,
+                            make_material_overrides_instancer_ds(matEmission, 1))},
+      {instWeakEmissiveOv,
+       HdPrimTypeTokens->instancer,
+       make_instancer_ds_ex({protoWeakOvExplicit},
+                            {{0, 1}},
+                            HdRetainedTypedSampledDataSource<VtVec3fArray>::New(twoTrans),
+                            nullptr,
+                            SdfPath(),
+                            nullptr,
+                            make_material_overrides_instancer_ds(matEmission, 0))},
+
+      {protoEmissive,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(matEmission, true, instEmissive, idXform)},
+      {protoStrongOv,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(matDiffuse, true, instStrongEmissiveOv, idXform)},
+      {protoWeakOvExplicit,
+       HdPrimTypeTokens->mesh,
+       make_quad_mesh_ds(matDiffuse, true, instWeakEmissiveOv, idXform)},
+  });
+
+  /* Sync ONLY (no device_update yet, so Shader::emission_sampling is still NONE). */
+  h.sync_all();
+
+  Scene *scene = h.scene();
+  auto count_objects = [&](const SdfPath &p, size_t &outRoot, size_t &outLeaf) {
+    outRoot = 0;
+    outLeaf = 0;
+    const ustring name(p.GetString());
+    for (Object *ob : scene->objects) {
+      if (ob && ob->name == name) {
+        if (ob->attach_to_root) {
+          outRoot++;
+        }
+        else {
+          outLeaf++;
+        }
+      }
+    }
+  };
+
+  size_t emRoot = 0, emLeaf = 0;
+  size_t stRoot = 0, stLeaf = 0;
+  size_t wkRoot = 0, wkLeaf = 0;
+  count_objects(protoEmissive, emRoot, emLeaf);
+  count_objects(protoStrongOv, stRoot, stLeaf);
+  count_objects(protoWeakOvExplicit, wkRoot, wkLeaf);
+
+  /* Emissive prototype and strong emissive override must flatten to 2 root objects. */
+  EXPECT_EQ(emRoot, 2u);
+  EXPECT_EQ(emLeaf, 0u);
+  EXPECT_EQ(stRoot, 2u);
+  EXPECT_EQ(stLeaf, 0u);
+
+  /* Weak emissive override on explicitly bound diffuse prototype stays multi-level. */
+  EXPECT_EQ(wkRoot, 0u);
+  EXPECT_EQ(wkLeaf, 1u);
 }
 
 #endif  // CYCLES_HAS_HYDRA_SESSION

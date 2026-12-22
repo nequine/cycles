@@ -112,6 +112,11 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
                               const HdCyclesSession *session,
                               EntryBuildData &outData);
 
+  /* Collect material overrides from this instancer and all ancestors without
+   * computing instance transforms (used by the emissive fallback gate). */
+  void CollectAncestorOverrideMaterials(const PXR_NS::SdfPath &protoId,
+                                        std::vector<FlattenedMaterialOverride> &outOverrides);
+
   /* Commit a direct child entry (leaf Object or child InstanceGroup) into this
    * instancer's InstanceGroup. Caller MUST hold SceneLock and MUST NOT hold _stateLock. */
   CCL_NS::InstanceGroup *CommitChildEntryLocked(HdCyclesSession *session,
@@ -168,6 +173,10 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
     int blockerShadowSet = 0;
 
     PXR_NS::SdfPath parentId;
+
+    PXR_NS::VtArray<PXR_NS::SdfPath> topologyPrototypes;
+    std::vector<PXR_NS::VtIntArray> topologyInstanceIndices;
+    PXR_NS::VtBoolArray topologyMask;
   };
 
   struct RegisteredEntryMeta {
@@ -181,6 +190,7 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
                           const HdCyclesSession::ShutterConfig &shutter,
                           bool readXform,
                           bool readPrimvars,
+                          bool readTopology,
                           bool &outAnyChanged,
                           PXR_NS::SdfPath &outParentId);
 

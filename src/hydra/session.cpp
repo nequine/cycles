@@ -314,34 +314,34 @@ void HdCyclesSession::FlushRemovedNodes()
       if (!group || instanceGroups.count(group) != 0) {
         continue;
       }
-      bool modified = false;
-      for (size_t i = group->entries.size(); i-- > 0;) {
-        const InstanceEntry &entry = group->entries[i];
+      std::unordered_set<Node *> dead_children;
+      for (const InstanceEntry &entry : group->entries) {
         const bool dead_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP &&
                                  instanceGroups.count(static_cast<InstanceGroup *>(entry.child)) !=
                                      0);
         const bool dead_object = (entry.child_type == InstanceEntry::CHILD_OBJECT &&
                                   objects.count(static_cast<Object *>(entry.child)) != 0);
         if (dead_group || dead_object) {
-          Node *dead_child = entry.child;
-          auto owner_it = owners.find(group);
-          if (owner_it != owners.end() && owner_it->second) {
-            owner_it->second->RemoveStaleEntryLocked(dead_child);
-          }
-          else {
-            vector<InstanceEntry> kept;
-            kept.reserve(group->entries.size() - 1);
-            for (size_t k = 0; k < group->entries.size(); ++k) {
-              if (k != i) {
-                kept.push_back(std::move(group->entries[k]));
-              }
-            }
-            group->entries.swap(kept);
-          }
-          modified = true;
+          dead_children.insert(entry.child);
         }
       }
-      if (modified) {
+      if (!dead_children.empty()) {
+        auto owner_it = owners.find(group);
+        if (owner_it != owners.end() && owner_it->second) {
+          for (Node *dead_child : dead_children) {
+            owner_it->second->RemoveStaleEntryLocked(dead_child);
+          }
+        }
+        else {
+          vector<InstanceEntry> kept;
+          kept.reserve(group->entries.size());
+          for (InstanceEntry &entry : group->entries) {
+            if (dead_children.count(entry.child) == 0) {
+              kept.push_back(std::move(entry));
+            }
+          }
+          group->entries.swap(kept);
+        }
         group->tag_update(scene, TOPOLOGY_MODIFIED);
         _globalAttrsDirty.store(true, std::memory_order_release);
       }
