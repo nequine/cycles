@@ -458,6 +458,7 @@ ccl_device_forceinline void integrator_state_write_mnee(IntegratorState state,
   INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_isect, 0, object) = ls->shader;
   INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_isect, 0, prim) = ls->group + 1;
   INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_isect, 0, type) = (int)ls->type;
+  INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_isect, 2, type) = (int)ls->vis_cluster_code;
 
   /* Ray. */
   INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_isect, 1, prim) = mnee_vertex_count;
@@ -495,6 +496,7 @@ ccl_device_forceinline void integrator_state_read_mnee(ConstIntegratorState stat
   ls->shader = INTEGRATOR_STATE_ARRAY(shadow_state, shadow_isect, 0, object);
   ls->group = INTEGRATOR_STATE_ARRAY(shadow_state, shadow_isect, 0, prim) - 1;
   ls->type = (LightType)INTEGRATOR_STATE_ARRAY(shadow_state, shadow_isect, 0, type);
+  ls->vis_cluster_code = (uint8_t)INTEGRATOR_STATE_ARRAY(shadow_state, shadow_isect, 2, type);
   ls->pdf_selection = 0.0f;
   ls->emitter_id = EMITTER_NONE;
 

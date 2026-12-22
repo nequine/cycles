@@ -713,17 +713,24 @@ ccl_device
       mnee_vertex_count,
       is_constant_light_shader);
 
-  if (mnee_vertex_count == 0 && INTEGRATOR_STATE(state, path, bounce) == 0) {
+  if (INTEGRATOR_STATE(state, path, bounce) == 0) {
+    /* Record light-tree visibility for both direct NEE and MNEE shadow rays so caustic lights
+     * delivering energy through a caustic caster are not pruned as occluded by VIS. */
     guiding_record_light_tree_attempt(
         kg, state, shadow_state, ls.vis_cluster_code, is_constant_light_shader);
 #if defined(__KERNEL_GUIDING__)
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
         kernel_data.integrator.use_guiding && kernel_data.integrator.train_guiding)
     {
-      const float surf_albedo = adrrs_surface_albedo_estimate(sd);
-      const float unlit_avg = average(fabs(INTEGRATOR_STATE(state, path, throughput)));
-      const float denom = fmaxf(surf_albedo, 0.04f) * fmaxf(unlit_avg, 0.04f);
-      INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f / denom;
+      if (mnee_vertex_count == 0) {
+        const float surf_albedo = adrrs_surface_albedo_estimate(sd);
+        const float unlit_avg = average(fabs(INTEGRATOR_STATE(state, path, throughput)));
+        const float denom = fmaxf(surf_albedo, 0.04f) * fmaxf(unlit_avg, 0.04f);
+        INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 1.0f / denom;
+      }
+      else {
+        INTEGRATOR_STATE_WRITE(shadow_state, shadow_guiding, bounce0_inv_albedo) = 0.0f;
+      }
     }
 #endif
   }
