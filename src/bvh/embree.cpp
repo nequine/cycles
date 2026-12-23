@@ -210,7 +210,6 @@ bool BVHEmbree::entry_matches_recorded(const CompiledInstanceEntry &entry,
     return false;
   }
   const uint8_t is_group = (entry.child_type == InstanceEntry::CHILD_INSTANCE_GROUP) ? 1 : 0;
-  const size_t src_steps = max<size_t>(1, size_t(entry.num_motion_steps));
   const uint16_t steps = effective_entry_motion_steps(entry);
   const RTCScene child_scene = resolve_entry_child_scene(entry);
   const uint8_t should_attach = (entry.instance_count > 0 && entry.visibility != 0 &&
