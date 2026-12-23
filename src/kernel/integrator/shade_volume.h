@@ -2134,6 +2134,23 @@ ccl_device_noinline float volume_control_residual_prob_s(
   return volume_scatter_probability_spectral(sigma_s_r_ratio, sigma_n_r_ratio, throughput);
 }
 
+/* Effective collision majorant shared across distance/control-residual/equiangular paths.
+ * On progressive octrees, keep the sampling rate sigma_max on every sampled channel so
+ * null-scattering weights remain unbiased; only unsampled zero channels fall back to sigma_t. */
+ccl_device_forceinline Spectrum volume_actual_majorant(const bool is_progressive,
+                                                       const bool is_scalar,
+                                                       const Spectrum sigma_max,
+                                                       const float sigma_max_s,
+                                                       const Spectrum sigma_t)
+{
+  if (is_progressive) {
+    return is_scalar ? make_spectrum(sigma_max_s) :
+                       select(sigma_max > 0.0f, sigma_max, max(sigma_t, sigma_max));
+  }
+  return is_scalar ? make_spectrum(fmaxf(reduce_max(sigma_t), sigma_max_s)) :
+                     max(sigma_t, sigma_max);
+}
+
 /**
  * Integrate volume based on weighted delta tracking and Control / Residual Decomposition Tracking,
  * from [Spectral and Decomposition Tracking for Rendering Heterogeneous Volumes]
@@ -2245,12 +2262,8 @@ ccl_device void volume_integrate_step_scattering(
 
     float prob_s_b = 0.0f;
     if (branch_a_eval_mis && reduce_add(control_sigma_s) > 0.0f) {
-      const Spectrum actual_majorant_a =
-          is_progressive ?
-              (is_scalar ? make_spectrum(sigma_max_s) :
-                           select(sigma_max > 0.0f, sigma_max, max(coeff.sigma_t, sigma_max))) :
-              (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
-                           max(coeff.sigma_t, sigma_max));
+      const Spectrum actual_majorant_a = volume_actual_majorant(
+          is_progressive, is_scalar, sigma_max, sigma_max_s, coeff.sigma_t);
       prob_s_b = volume_control_residual_prob_s(is_scalar,
                                                 sigma_max,
                                                 actual_majorant_a,
@@ -2425,12 +2438,8 @@ ccl_device void volume_integrate_step_scattering(
    * null ratio (sigma_max - sigma_t) / sigma_max when sigma_t > sigma_max) is the unique
    * unbiased null-scattering estimator. Only channels with sigma_max == 0 (never sampled) fall
    * back to coeff.sigma_t. Subsequent steps immediately see the refined octree.sigma.max. */
-  const Spectrum actual_majorant =
-      is_progressive ?
-          (is_scalar ? make_spectrum(sigma_max_s) :
-                       select(sigma_max > 0.0f, sigma_max, max(coeff.sigma_t, sigma_max))) :
-          (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), sigma_max_s)) :
-                       max(coeff.sigma_t, sigma_max));
+  const Spectrum actual_majorant = volume_actual_majorant(
+      is_progressive, is_scalar, sigma_max, sigma_max_s, coeff.sigma_t);
   float sigma_mis = is_scalar ? sigma_max_s : 1.0f;
   if (is_scalar) {
     const float am = reduce_max(actual_majorant);
@@ -2641,14 +2650,8 @@ ccl_device_inline void volume_equiangular_direct_scatter(
       const Spectrum v_sigma_max = vstate.sigma_max;
       const bool is_scalar = volume_majorant_is_scalar(v_sigma_max);
       const bool is_progressive = (vstate.decomp_flags & VOLUME_DECOMP_PROGRESSIVE) != 0u;
-      const Spectrum actual_majorant =
-          is_progressive ?
-              (is_scalar ? make_spectrum(reduce_max(v_sigma_max)) :
-                           select(v_sigma_max > 0.0f,
-                                  v_sigma_max,
-                                  max(coeff.sigma_t, v_sigma_max))) :
-              (is_scalar ? make_spectrum(fmaxf(reduce_max(coeff.sigma_t), reduce_max(v_sigma_max))) :
-                           max(coeff.sigma_t, v_sigma_max));
+      const Spectrum actual_majorant = volume_actual_majorant(
+          is_progressive, is_scalar, v_sigma_max, reduce_max(v_sigma_max), coeff.sigma_t);
       const Spectrum sigma_n = actual_majorant - coeff.sigma_t;
       if ((vstate.sample_dt != FLT_MAX) && !is_zero(actual_majorant - v_sigma_max)) {
         result.direct_throughput *= exp((v_sigma_max - actual_majorant) * vstate.sample_dt);

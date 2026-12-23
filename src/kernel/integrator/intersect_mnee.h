@@ -33,7 +33,7 @@ integrate_surface_mnee(KernelGlobals kg,
     const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
     const uint bounce = INTEGRATOR_STATE(state, path, bounce);
     const float3 rand_light = path_state_rng_3D(kg, rng_state, PRNG_LIGHT);
-#if defined(__KERNEL_GUIDING__)
+#  if defined(__KERNEL_GUIDING__)
     uint32_t vis_mask_cell = 0xFFFFFFFFu;
     GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
     if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
@@ -47,10 +47,10 @@ integrate_surface_mnee(KernelGlobals kg,
         vis_q_cell = guiding_get_light_tree_vis_nibbles(kg, vis_cell_handle, vis_mask_cell);
       }
     }
-#else
+#  else
     const uint32_t vis_mask_cell = 0xFFFFFFFFu;
     const GuidingVisRead vis_q_cell = {{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
-#endif
+#  endif
 
     if (!light_sample_from_position(kg,
                                     rand_light,

@@ -1221,10 +1221,34 @@ ccl_device void bsdf_microfacet_blur(ccl_private ShaderClosure *sc, const float 
   bsdf->alpha_y = fmaxf(roughness, bsdf->alpha_y);
 }
 
+ccl_device_inline void bsdf_microfacet_lookup_3d_E_pair(KernelGlobals kg,
+                                                        const float ior_in,
+                                                        const float rough_old,
+                                                        const float rough_new,
+                                                        const float y,
+                                                        const int table_E,
+                                                        const int table_inv_E,
+                                                        const int res_rough,
+                                                        const int res_mu,
+                                                        const int res_ior,
+                                                        ccl_private float *E_old,
+                                                        ccl_private float *E_new)
+{
+  int ofs = table_E;
+  float ior = ior_in;
+  if (ior < 1.0f) {
+    ior = 1.0f / ior;
+    ofs = table_inv_E;
+  }
+  const float z = ior_to_z_index(ior);
+  *E_old = lookup_table_read_3D(kg, rough_old, y, z, ofs, res_rough, res_mu, res_ior);
+  *E_new = lookup_table_read_3D(kg, rough_new, y, z, ofs, res_rough, res_mu, res_ior);
+}
+
 /* Energy-preserving quadrature roughness regularization for consistent path-space
- * regularization: alpha_eff = min(1, sqrt(alpha^2 + reg_alpha_sq)), rescaling GGX
+ * regularization: alpha_eff = min(1, sqrt(alpha^2 + reg_alpha_sq)), rescaling microfacet
  * energy_scale by E(alpha_old, mu) / E(alpha_eff, mu) so mollification does not
- * artificially darken regularized glossy/glass bounces. */
+ * artificially darken regularized glossy/glass/refraction bounces. */
 ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
                                                   const ccl_private ShaderData *sd,
                                                   ccl_private ShaderClosure *sc,
@@ -1284,105 +1308,61 @@ ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
       }
       else if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) {
         is_pure_refraction = true;
-        int ofs = kernel_data.tables.ggx_refraction_E;
-        float ior = bsdf->ior;
-        if (ior < 1.0f) {
-          ior = 1.0f / ior;
-          ofs = kernel_data.tables.ggx_refraction_inv_E;
-        }
-        const float z = ior_to_z_index(ior);
-        E_old = lookup_table_read_3D(kg,
-                                     rough_old,
-                                     y,
-                                     z,
-                                     ofs,
-                                     GGX_REFRACTION_E_RES_ROUGH,
-                                     GGX_REFRACTION_E_RES_MU,
-                                     GGX_REFRACTION_E_RES_IOR);
-        E_new = lookup_table_read_3D(kg,
-                                     rough_new,
-                                     y,
-                                     z,
-                                     ofs,
-                                     GGX_REFRACTION_E_RES_ROUGH,
-                                     GGX_REFRACTION_E_RES_MU,
-                                     GGX_REFRACTION_E_RES_IOR);
+        bsdf_microfacet_lookup_3d_E_pair(kg,
+                                         bsdf->ior,
+                                         rough_old,
+                                         rough_new,
+                                         y,
+                                         kernel_data.tables.ggx_refraction_E,
+                                         kernel_data.tables.ggx_refraction_inv_E,
+                                         GGX_REFRACTION_E_RES_ROUGH,
+                                         GGX_REFRACTION_E_RES_MU,
+                                         GGX_REFRACTION_E_RES_IOR,
+                                         &E_old,
+                                         &E_new);
       }
       else if (bsdf->type == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) {
         is_pure_refraction = true;
-        int ofs = kernel_data.tables.beckmann_refraction_E;
-        float ior = bsdf->ior;
-        if (ior < 1.0f) {
-          ior = 1.0f / ior;
-          ofs = kernel_data.tables.beckmann_refraction_inv_E;
-        }
-        const float z = ior_to_z_index(ior);
-        E_old = lookup_table_read_3D(kg,
-                                     rough_old,
-                                     y,
-                                     z,
-                                     ofs,
-                                     BECKMANN_REFRACTION_E_RES_ROUGH,
-                                     BECKMANN_REFRACTION_E_RES_MU,
-                                     BECKMANN_REFRACTION_E_RES_IOR);
-        E_new = lookup_table_read_3D(kg,
-                                     rough_new,
-                                     y,
-                                     z,
-                                     ofs,
-                                     BECKMANN_REFRACTION_E_RES_ROUGH,
-                                     BECKMANN_REFRACTION_E_RES_MU,
-                                     BECKMANN_REFRACTION_E_RES_IOR);
+        bsdf_microfacet_lookup_3d_E_pair(kg,
+                                         bsdf->ior,
+                                         rough_old,
+                                         rough_new,
+                                         y,
+                                         kernel_data.tables.beckmann_refraction_E,
+                                         kernel_data.tables.beckmann_refraction_inv_E,
+                                         BECKMANN_REFRACTION_E_RES_ROUGH,
+                                         BECKMANN_REFRACTION_E_RES_MU,
+                                         BECKMANN_REFRACTION_E_RES_IOR,
+                                         &E_old,
+                                         &E_new);
       }
       else if (bsdf->type == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID) {
-        int ofs = kernel_data.tables.beckmann_glass_E;
-        float ior = bsdf->ior;
-        if (ior < 1.0f) {
-          ior = 1.0f / ior;
-          ofs = kernel_data.tables.beckmann_glass_inv_E;
-        }
-        const float z = ior_to_z_index(ior);
-        E_old = lookup_table_read_3D(kg,
-                                     rough_old,
-                                     y,
-                                     z,
-                                     ofs,
-                                     BECKMANN_GLASS_E_RES_ROUGH,
-                                     BECKMANN_GLASS_E_RES_MU,
-                                     BECKMANN_GLASS_E_RES_IOR);
-        E_new = lookup_table_read_3D(kg,
-                                     rough_new,
-                                     y,
-                                     z,
-                                     ofs,
-                                     BECKMANN_GLASS_E_RES_ROUGH,
-                                     BECKMANN_GLASS_E_RES_MU,
-                                     BECKMANN_GLASS_E_RES_IOR);
+        bsdf_microfacet_lookup_3d_E_pair(kg,
+                                         bsdf->ior,
+                                         rough_old,
+                                         rough_new,
+                                         y,
+                                         kernel_data.tables.beckmann_glass_E,
+                                         kernel_data.tables.beckmann_glass_inv_E,
+                                         BECKMANN_GLASS_E_RES_ROUGH,
+                                         BECKMANN_GLASS_E_RES_MU,
+                                         BECKMANN_GLASS_E_RES_IOR,
+                                         &E_old,
+                                         &E_new);
       }
       else {
-        int ofs = kernel_data.tables.ggx_glass_E;
-        float ior = bsdf->ior;
-        if (ior < 1.0f) {
-          ior = 1.0f / ior;
-          ofs = kernel_data.tables.ggx_glass_inv_E;
-        }
-        const float z = ior_to_z_index(ior);
-        E_old = lookup_table_read_3D(kg,
-                                     rough_old,
-                                     y,
-                                     z,
-                                     ofs,
-                                     GGX_GLASS_E_RES_ROUGH,
-                                     GGX_GLASS_E_RES_MU,
-                                     GGX_GLASS_E_RES_IOR);
-        E_new = lookup_table_read_3D(kg,
-                                     rough_new,
-                                     y,
-                                     z,
-                                     ofs,
-                                     GGX_GLASS_E_RES_ROUGH,
-                                     GGX_GLASS_E_RES_MU,
-                                     GGX_GLASS_E_RES_IOR);
+        bsdf_microfacet_lookup_3d_E_pair(kg,
+                                         bsdf->ior,
+                                         rough_old,
+                                         rough_new,
+                                         y,
+                                         kernel_data.tables.ggx_glass_E,
+                                         kernel_data.tables.ggx_glass_inv_E,
+                                         GGX_GLASS_E_RES_ROUGH,
+                                         GGX_GLASS_E_RES_MU,
+                                         GGX_GLASS_E_RES_IOR,
+                                         &E_old,
+                                         &E_new);
       }
 
       if (is_pure_refraction) {
@@ -1423,7 +1403,9 @@ ccl_device int bsdf_microfacet_ggx_sample(KernelGlobals kg,
 {
   const int label = bsdf_microfacet_sample<MicrofacetType::GGX>(
       kg, sc, Ng, wi, rand, eval, wo, pdf, sampled_roughness, eta);
-  *eval *= ((const ccl_private MicrofacetBsdf *)sc)->energy_scale;
+  if (label != LABEL_NONE) {
+    *eval *= ((const ccl_private MicrofacetBsdf *)sc)->energy_scale;
+  }
   return label;
 }
 
@@ -1491,7 +1473,9 @@ ccl_device int bsdf_microfacet_beckmann_sample(KernelGlobals kg,
 {
   const int label = bsdf_microfacet_sample<MicrofacetType::BECKMANN>(
       kg, sc, Ng, wi, rand, eval, wo, pdf, sampled_roughness, eta);
-  *eval *= ((const ccl_private MicrofacetBsdf *)sc)->energy_scale;
+  if (label != LABEL_NONE) {
+    *eval *= ((const ccl_private MicrofacetBsdf *)sc)->energy_scale;
+  }
   return label;
 }
 

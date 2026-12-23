@@ -75,7 +75,7 @@ ccl_device_inline void bsdf_ashikhmin_shirley_regularize(KernelGlobals kg,
                                              ASHIKHMIN_SHIRLEY_E_RES_ROUGH,
                                              ASHIKHMIN_SHIRLEY_E_RES_MU);
     if (E_new > 1e-3f && E_old > 1e-3f) {
-      bsdf->energy_scale *= clamp(E_old / E_new, 0.5f, 4.0f);
+      bsdf->energy_scale *= clamp(E_old / E_new, 0.5f, 8.0f);
     }
   }
 

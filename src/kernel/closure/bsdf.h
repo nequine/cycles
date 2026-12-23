@@ -736,9 +736,11 @@ ccl_device_inline bool bsdf_regularize(KernelGlobals kg,
       const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
       return !alpha_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y);
     }
-    case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+    case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID: {
       bsdf_ashikhmin_shirley_regularize(kg, sd, sc, reg_alpha_sq);
-      return true;
+      const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+      return fmaxf(bsdf->alpha_x, bsdf->alpha_y) > 1e-4f;
+    }
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
       bsdf_hair_chiang_blur(sc, sqrtf(reg_alpha_sq));
