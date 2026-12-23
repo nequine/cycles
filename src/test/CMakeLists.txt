@@ -95,12 +95,28 @@ if(WITH_GTESTS)
 endif()
 
 if(NOT WITH_GTESTS)
+  # Always resolve libembree4 from the exact Embree prefix configured at CMake time
+  # so runtime dylib ABI (RTC_MAX_INSTANCE_LEVEL_COUNT) matches compile-time headers.
+  set(_cycles_test_rpath "")
+  if(EMBREE_LIBRARIES)
+    list(GET EMBREE_LIBRARIES 0 _embree_first_lib)
+    get_filename_component(_embree_lib_dir "${_embree_first_lib}" DIRECTORY)
+    if(_embree_lib_dir)
+      list(APPEND _cycles_test_rpath "${_embree_lib_dir}")
+    endif()
+  endif()
+  list(APPEND _cycles_test_rpath
+    "${CMAKE_BINARY_DIR}/../deps-install/lib"
+    "${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+  )
+  list(REMOVE_DUPLICATES _cycles_test_rpath)
+
   add_executable(cycles_integrator_guiding_test integrator_guiding_test.cpp)
   target_compile_definitions(cycles_integrator_guiding_test PRIVATE CYCLES_GUIDING_STANDALONE_MAIN)
   target_link_libraries(cycles_integrator_guiding_test PRIVATE cycles_kernel_cpu cycles_util ${TBB_LIBRARIES})
   set_target_properties(cycles_integrator_guiding_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_integrator_guiding_test COMMAND cycles_integrator_guiding_test)
 
@@ -112,7 +128,7 @@ if(NOT WITH_GTESTS)
   target_link_libraries(cycles_integrator_adaptive_sampling_test PRIVATE cycles_util ${TBB_LIBRARIES})
   set_target_properties(cycles_integrator_adaptive_sampling_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_integrator_adaptive_sampling_test COMMAND cycles_integrator_adaptive_sampling_test)
 
@@ -121,7 +137,7 @@ if(NOT WITH_GTESTS)
   target_link_libraries(cycles_bvh_metal_policy_test PRIVATE ${LIB})
   set_target_properties(cycles_bvh_metal_policy_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_bvh_metal_policy_test COMMAND cycles_bvh_metal_policy_test)
 
@@ -138,7 +154,7 @@ if(NOT WITH_GTESTS)
   endif()
   set_target_properties(cycles_bvh_embree_refit_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_bvh_embree_refit_test COMMAND cycles_bvh_embree_refit_test)
 
@@ -151,7 +167,7 @@ if(NOT WITH_GTESTS)
   target_link_libraries(cycles_bvh_embree_multilevel_test PRIVATE ${LIB})
   set_target_properties(cycles_bvh_embree_multilevel_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../embree4-ml/lib;${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_bvh_embree_multilevel_test COMMAND cycles_bvh_embree_multilevel_test)
 
@@ -168,7 +184,7 @@ if(NOT WITH_GTESTS)
   endif()
   set_target_properties(cycles_hydra_determinism_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_hydra_determinism_test COMMAND cycles_hydra_determinism_test)
 
@@ -185,7 +201,7 @@ if(NOT WITH_GTESTS)
   endif()
   set_target_properties(cycles_hydra_multilevel_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../embree4-ml/lib;${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_hydra_multilevel_test COMMAND cycles_hydra_multilevel_test)
 
@@ -198,7 +214,7 @@ if(NOT WITH_GTESTS)
   target_link_libraries(cycles_scene_determinism_test PRIVATE ${LIB})
   set_target_properties(cycles_scene_determinism_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_scene_determinism_test COMMAND cycles_scene_determinism_test)
 
@@ -211,7 +227,7 @@ if(NOT WITH_GTESTS)
   target_link_libraries(cycles_multilevel_instance_group_test PRIVATE ${LIB})
   set_target_properties(cycles_multilevel_instance_group_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_multilevel_instance_group_test COMMAND cycles_multilevel_instance_group_test)
 
@@ -224,7 +240,7 @@ if(NOT WITH_GTESTS)
   target_link_libraries(cycles_multilevel_kernel_eval_test PRIVATE cycles_kernel_cpu cycles_util ${TBB_LIBRARIES})
   set_target_properties(cycles_multilevel_kernel_eval_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    BUILD_RPATH "${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+    BUILD_RPATH "${_cycles_test_rpath}"
   )
   add_test(NAME cycles_multilevel_kernel_eval_test COMMAND cycles_multilevel_kernel_eval_test)
 
@@ -243,7 +259,7 @@ if(NOT WITH_GTESTS)
     endif()
     set_target_properties(cycles_bvh_metal_multilevel_test PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-      BUILD_RPATH "${CMAKE_BINARY_DIR}/../embree4-ml/lib;${CMAKE_BINARY_DIR}/../deps-install/lib;${CMAKE_BINARY_DIR}/../vcpkg/arm64-osx-atelier/lib"
+      BUILD_RPATH "${_cycles_test_rpath}"
     )
     add_test(NAME cycles_bvh_metal_multilevel_test COMMAND cycles_bvh_metal_multilevel_test)
     set_tests_properties(cycles_bvh_metal_multilevel_test PROPERTIES

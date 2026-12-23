@@ -156,6 +156,7 @@ unique_ptr<Mesh> make_quad_mesh(RTCDevice rtc_device, const float half_extent = 
   return mesh;
 }
 
+#if RTC_MAX_INSTANCE_LEVEL_COUNT >= MAX_INSTANCE_LEVELS
 unique_ptr<Hair> make_hair_strand(RTCDevice rtc_device, const float x_center)
 {
   auto hair = make_unique<Hair>();
@@ -195,6 +196,7 @@ unique_ptr<PointCloud> make_single_point(RTCDevice rtc_device, const float x_cen
   build_geometry_blas(pc.get(), rtc_device);
   return pc;
 }
+#endif /* RTC_MAX_INSTANCE_LEVEL_COUNT >= MAX_INSTANCE_LEVELS */
 
 struct TestKernelEnv {
   vector<KernelObject> objects;
@@ -316,6 +318,7 @@ Ray make_ray(const float3 origin, const float3 dir, const float time = 0.0f)
   return ray;
 }
 
+#if RTC_MAX_INSTANCE_LEVEL_COUNT >= MAX_INSTANCE_LEVELS
 const CompiledInstanceEntry *find_entry_for_child(const CompiledInstanceGroup &cg,
                                                   const Node *child)
 {
@@ -337,6 +340,7 @@ const CompiledInstanceGroup *find_group(const CompiledInstancePlan &plan,
   }
   return nullptr;
 }
+#endif /* RTC_MAX_INSTANCE_LEVEL_COUNT >= MAX_INSTANCE_LEVELS */
 
 BVHParams make_group_bvh_params()
 {
@@ -348,6 +352,8 @@ BVHParams make_group_bvh_params()
 }
 
 }  // namespace
+
+#if RTC_MAX_INSTANCE_LEVEL_COUNT >= MAX_INSTANCE_LEVELS
 
 TEST(BVHEmbreeMultilevel, NestedThreeLevelMeshHairPointCloudRayHit)
 {
@@ -1272,6 +1278,8 @@ TEST(BVHEmbreeMultilevel, LocalIntersectionHitsMultilevelLeafViaComposedItfm)
   }
   rtcReleaseDevice(rtc_device);
 }
+
+#endif /* RTC_MAX_INSTANCE_LEVEL_COUNT >= MAX_INSTANCE_LEVELS */
 
 TEST(BVHEmbreeMultilevel, DepthClampedPlanResolvesRootInstanceGroupEntrySafely)
 {

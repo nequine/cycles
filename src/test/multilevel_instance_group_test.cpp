@@ -665,6 +665,7 @@ TEST(InstanceGroupDeviceUpload, PacksStaticMotionAttributesAndOverrides)
   SceneParams params;
   params.background = true;
   params.bvh_type = BVH_TYPE_DYNAMIC;
+  params.bvh_layout = BVH_LAYOUT_BVH2;
   Scene scene(params, device.get());
   scene.integrator->set_motion_blur(true);
 
@@ -827,6 +828,7 @@ TEST(InstanceGroupDeviceUpload, CoexistenceOverridesAttributesAndInteractiveSwap
   SceneParams params;
   params.background = true;
   params.bvh_type = BVH_TYPE_DYNAMIC;
+  params.bvh_layout = BVH_LAYOUT_BVH2;
   Scene scene(params, device.get());
 
   auto make_diffuse_shader = [&](const char *name) -> Shader * {

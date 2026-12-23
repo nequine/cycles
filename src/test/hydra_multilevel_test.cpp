@@ -19,6 +19,9 @@
 #endif
 
 #include "bvh/bvh.h"
+#ifdef WITH_EMBREE
+#  include <embree4/rtcore_config.h>
+#endif
 #include "device/device.h"
 #include "scene/attribute.h"
 #include "scene/shader.h"
@@ -1155,9 +1158,15 @@ TEST(HdCyclesMultilevel, NestedPointInstancerRenderMatchesFlattenedReference)
   const std::vector<float> flatPixels = render_scene_cpu(
       false, flatGroups, flatFeatures, flatDepth, flatEntries, flatMotion);
 
+  const int expectedMlDepth =
+#ifdef WITH_EMBREE
+      std::min(3, int(RTC_MAX_INSTANCE_LEVEL_COUNT));
+#else
+      3;
+#endif
   EXPECT_EQ(mlGroups, 3u);
   EXPECT_TRUE((mlFeatures & KERNEL_FEATURE_MULTILEVEL_INSTANCING) != 0);
-  EXPECT_EQ(mlDepth, 3);
+  EXPECT_EQ(mlDepth, expectedMlDepth);
   EXPECT_GT(mlEntries, 0u);
   EXPECT_GT(mlMotion, 0u);
 
@@ -1261,7 +1270,17 @@ TEST(HdCyclesMultilevel, ParentTransformDragTriggersPartialRefitOnly)
     return;
   }
   const BVH *childBvhBefore = childGroup->bvh.get();
-  EXPECT_NE(childBvhBefore, nullptr);
+#ifdef WITH_EMBREE
+  const bool expectNestedChildBvh = (RTC_MAX_INSTANCE_LEVEL_COUNT >= 2);
+#else
+  const bool expectNestedChildBvh = true;
+#endif
+  if (expectNestedChildBvh) {
+    EXPECT_NE(childBvhBefore, nullptr);
+  }
+  else {
+    EXPECT_EQ(childBvhBefore, nullptr);
+  }
   EXPECT_EQ(parentGroup->update_flags, INSTANCE_GROUP_UPDATE_NONE);
   EXPECT_EQ(childGroup->update_flags, INSTANCE_GROUP_UPDATE_NONE);
 

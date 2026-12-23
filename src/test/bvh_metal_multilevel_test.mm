@@ -21,6 +21,9 @@
 #include <mach/mach.h>
 
 #include "bvh/bvh.h"
+#ifdef WITH_EMBREE
+#  include <embree4/rtcore_config.h>
+#endif
 #include "device/device.h"
 #include "scene/attribute.h"
 #include "scene/shader.h"
@@ -1533,7 +1536,13 @@ TEST(BVHMetalMultilevel, MatchesEmbreeOnNestedStaticPrimvarsOverridesAndShadowLi
   EXPECT_TRUE(metal.used_metalrt);
   EXPECT_TRUE((cpu.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) != 0);
   EXPECT_TRUE((metal.kernel_features & KERNEL_FEATURE_MULTILEVEL_INSTANCING) != 0);
-  EXPECT_EQ(cpu.max_depth, 3);
+  const int expected_cpu_depth =
+#ifdef WITH_EMBREE
+      std::min(3, int(RTC_MAX_INSTANCE_LEVEL_COUNT));
+#else
+      3;
+#endif
+  EXPECT_EQ(cpu.max_depth, expected_cpu_depth);
   EXPECT_EQ(metal.max_depth, 3);
   EXPECT_GT(metal.instance_entries, 0u);
 
