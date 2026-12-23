@@ -1494,8 +1494,13 @@ void PathTrace::guiding_reset_state(const bool zero_read_tables)
       device_scene_->guiding_coarse_read.zero_to_device();
       device_scene_->guiding_cells_read.zero_to_device();
       device_scene_->guiding_vis_stats.zero_to_device();
-      if (device_scene_->guiding_vis_read.size() > 0) {
-        device_scene_->guiding_vis_read.zero_to_device();
+      if (device_scene_->guiding_vis_read.size() > 0 &&
+          device_scene_->guiding_vis_read.data() != nullptr)
+      {
+        memset(device_scene_->guiding_vis_read.data(),
+               0xFF,
+               device_scene_->guiding_vis_read.size() * sizeof(GuidingVisRead));
+        device_scene_->guiding_vis_read.copy_to_device();
       }
       if (device_scene_->guiding_active_counts.size() > 0) {
         device_scene_->guiding_active_counts.zero_to_device();

@@ -260,16 +260,6 @@ ccl_device_forceinline float3 guiding_vmf_sample(const float3 mu, const float ka
   return safe_normalize(T * (sin_theta * cos_phi) + B * (sin_theta * sin_phi) + mu * cos_theta);
 }
 
-/* Smooth closed-form estimate of E_{w ~ vMF(mu, kappa)}[max(dot(w, N), 0)].
- * Exact at kappa -> 0 (0.25) and kappa -> inf (max(dot(mu, N), 0)), strictly positive for finite
- * kappa, used to normalize product-guided density ratio u = pi * p_rad / c_bar in 1D Newton alpha. */
-ccl_device_forceinline float guiding_vmf_hemi_cos_mean(const float kappa, const float cos_mu_n)
-{
-  const float a = guiding_vmf_A3(kappa);
-  const float m = a * cos_mu_n;
-  return 0.5f * (m + safe_sqrtf(m * m + 0.25f * fmaxf(1.0f - a * a, 0.0f)));
-}
-
 /* Overflow-free log-space integral of product of two normalized vMF lobes:
  *   I = integral_{S^2} v(w; mu1, k1) * v(w; mu2, k2) dw
  *     = [k1 * k2 / (2*pi * kp)] * exp(kp - k1 - k2) * (1 - exp(-2*kp)) / ((1-exp(-2*k1))*(1-exp(-2*k2)))
@@ -294,7 +284,7 @@ ccl_device_forceinline float guiding_vmf_product_integral(const float k1,
 }
 
 /* --------------------------------------------------------------------------
- * 61-Bit Collision-Free Spatial-Hash Key & Spin-Free Two-Phase CAS Probing
+ * 60-Bit Collision-Free Spatial-Hash Key & Spin-Free Two-Phase CAS Probing
  * -------------------------------------------------------------------------- */
 
 ccl_device_forceinline void guiding_pack_key(const int32_t ix,
@@ -307,13 +297,15 @@ ccl_device_forceinline void guiding_pack_key(const int32_t ix,
                                              ccl_private uint32_t *out_lo,
                                              ccl_private uint32_t *out_hi)
 {
-  const uint32_t ux = (uint32_t)(ix + 65536) & 0x1FFFFu; /* 17 bits */
-  const uint32_t uy = (uint32_t)(iy + 65536) & 0x1FFFFu; /* 17 bits */
-  const uint32_t uz = (uint32_t)(iz + 16384) & 0x7FFFu;  /* 15 bits */
+  const uint32_t ux = (uint32_t)(ix + 32768) & 0xFFFFu; /* 16 bits */
+  const uint32_t uy = (uint32_t)(iy + 32768) & 0xFFFFu; /* 16 bits */
+  const uint32_t uz = (uint32_t)(iz + 32768) & 0xFFFFu; /* 16 bits */
   /* bit31=0, bit30=1 => key_lo is strictly in [0x40000000, 0x7FFFFFFF], never EMPTY or LOCKED. */
-  *out_lo = 0x40000000u | ux | ((uy & 0x1FFFu) << 17u);
-  /* bit31=1 => key_hi is strictly non-zero (distinguishes relaxed visibility races on Metal). */
-  *out_hi = 0x80000000u | ((uy >> 13u) & 0xFu) | (uz << 4u) | ((lod & 0xFu) << 19u) |
+  *out_lo = 0x40000000u | ux | ((uy & 0x3FFFu) << 16u);
+  /* bit31=1 => key_hi is strictly non-zero (distinguishes relaxed visibility races on Metal).
+   * Bits [0..1]=uy[15:14], [2..17]=uz[15:0], [18]=spare, [19..22]=lod, [23..28]=n_oct6,
+   * [29]=is_vol, [30]=is_fine, [31]=1. */
+  *out_hi = 0x80000000u | ((uy >> 14u) & 0x3u) | (uz << 2u) | ((lod & 0xFu) << 19u) |
             ((n_oct6 & 0x3Fu) << 23u) | ((is_vol ? 1u : 0u) << 29u) |
             ((is_fine ? 1u : 0u) << 30u);
 }
@@ -365,6 +357,7 @@ ccl_device_inline uint32_t guiding_probe_coarse(KernelGlobals kg,
   }
   const uint32_t mask = cap - 1u;
   const uint32_t base = guiding_hash_key(kl, kh) & mask;
+  const bool need_acq = (kernel_data.integrator.train_guiding != 0) || allow_insert;
   ccl_global GuidingCoarseCell *table = kernel_data_array(guiding_coarse_read);
 
   for (uint32_t step = 0u; step < GUIDING_MAX_PROBE_STEPS; ++step) {
@@ -376,6 +369,9 @@ ccl_device_inline uint32_t guiding_probe_coarse(KernelGlobals kg,
       return GUIDING_CELL_INVALID;
     }
     if (cur_lo == kl) {
+      if (need_acq) {
+        atomic_thread_fence_acquire();
+      }
       const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
       if (cur_hi == kh) {
         return idx;
@@ -408,6 +404,7 @@ ccl_device_inline uint32_t guiding_probe_coarse(KernelGlobals kg,
         return GUIDING_CELL_INVALID;
       }
       if (prev == kl) {
+        atomic_thread_fence_acquire();
         const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
         if (cur_hi == kh) {
           return idx;
@@ -436,6 +433,7 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
   }
   const uint32_t mask = cap - 1u;
   const uint32_t base = guiding_hash_key(kl, kh) & mask;
+  const bool need_acq = (kernel_data.integrator.train_guiding != 0) || allow_insert;
   ccl_global GuidingReadCell *table = kernel_data_array(guiding_cells_read);
 
   for (uint32_t step = 0u; step < GUIDING_MAX_PROBE_STEPS; ++step) {
@@ -447,6 +445,9 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
       return GUIDING_CELL_INVALID;
     }
     if (cur_lo == kl) {
+      if (need_acq) {
+        atomic_thread_fence_acquire();
+      }
       const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
       if (cur_hi == kh) {
         return idx;
@@ -485,6 +486,7 @@ ccl_device_inline uint32_t guiding_probe_fine(KernelGlobals kg,
         return GUIDING_CELL_INVALID;
       }
       if (prev == kl) {
+        atomic_thread_fence_acquire();
         const uint32_t cur_hi = atomic_load_uint32(&cell->key_hi);
         if (cur_hi == kh) {
           return idx;
@@ -564,12 +566,16 @@ ccl_device_guiding_cold uint32_t guiding_resolve_cell(KernelGlobals kg,
   uint32_t fb_plus1 = atomic_load_uint32(&coarse->fine_fallback_plus1);
   uint32_t fb_idx = GUIDING_CELL_INVALID;
   if (fb_plus1 != 0u) {
+    if ((kernel_data.integrator.train_guiding != 0) || allow_insert) {
+      atomic_thread_fence_acquire();
+    }
     fb_idx = fb_plus1 - 1u;
   }
   else {
     const uint32_t init_flags = GUIDING_FLAGS_PACK(is_volume, false, lod, coarse_idx);
     fb_idx = guiding_probe_fine(kg, c_lo, c_hi, init_flags, allow_insert);
     if (fb_idx != GUIDING_CELL_INVALID) {
+      atomic_thread_fence_release();
       atomic_compare_and_swap_uint32(&coarse->fine_fallback_plus1, 0u, fb_idx + 1u);
     }
   }
@@ -650,6 +656,9 @@ ccl_device_forceinline const ccl_global GuidingReadCell *guiding_resolve_trained
       const uint32_t fb_plus1 = atomic_load_uint32(
           &kernel_data_array(guiding_coarse_read)[coarse_idx].fine_fallback_plus1);
       if (fb_plus1 != 0u) {
+        if (kernel_data.integrator.train_guiding != 0) {
+          atomic_thread_fence_acquire();
+        }
         const uint32_t fb_idx = fb_plus1 - 1u;
         if (fb_idx < kernel_data.integrator.guiding_fine_capacity && fb_idx != fine_idx) {
           cell = &kernel_data_array(guiding_cells_read)[fb_idx];

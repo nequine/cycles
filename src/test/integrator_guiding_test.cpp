@@ -3225,12 +3225,7 @@ static void run_test_tier2_precision_and_coherence()
   TEST_EXPECT_TRUE(sizeof(GuidingVisRead) == 16);
   TEST_EXPECT_TRUE(sizeof(GuidingWriteStats) == 160);
 
-  /* 2. Hemispherical cosine mean boundary checks (Tier 2.1). */
-  TEST_EXPECT_NEAR(guiding_vmf_hemi_cos_mean(0.0f, 0.5f), 0.25f, 1.0e-5f);
-  TEST_EXPECT_NEAR(guiding_vmf_hemi_cos_mean(512.0f, 0.8f), 0.8f, 5.0e-3f);
-  TEST_EXPECT_TRUE(guiding_vmf_hemi_cos_mean(512.0f, -0.8f) < 0.01f);
-
-  /* 3. Variance-optimal 1D Newton per-cell alpha:
+  /* 2. Variance-optimal 1D Newton per-cell alpha:
    *    (a) Narrow bright doorway splats drive alpha UP toward GUIDING_ALPHA_MAX.
    *    (b) Mismatched/off-lobe bright splats (where guiding hurts variance) drive alpha DOWN
    *        and trigger variance-based auto-gating. */
@@ -3351,7 +3346,7 @@ static void run_test_tier2_precision_and_coherence()
   TEST_EXPECT_TRUE(fread[idx_bad].guiding_alpha < 0.01f);
   TEST_EXPECT_TRUE((fread[idx_bad].flags & GUIDING_CELL_FLAG_GATED_OFF) != 0u);
 
-  /* 4. Stratified ADRRS Splitting (Tier 2.2):
+  /* 3. Stratified ADRRS Splitting (Tier 2.2):
    *    - Bijection & uniformity across k in {2, 3, 4}
    *    - 2x2 grid coverage at K=4
    *    - Exact zero-bias & >3x variance reduction on smooth 2D integral. */
@@ -3412,7 +3407,7 @@ static void run_test_tier2_precision_and_coherence()
   TEST_EXPECT_TRUE(std::abs(mean_s - exact_I) < 3.5 * se_s);
   TEST_EXPECT_TRUE(var_i > 3.0 * var_s);
 
-  /* 5. 4-Bit Fractional Light-Tree Visibility (Tier 2.3):
+  /* 4. 4-Bit Fractional Light-Tree Visibility (Tier 2.3):
    *    Verify monotonic quantization (0/15 < 3/15 < 8/15 < 15/15) AND exact sample/PDF symmetry
    *    on a partial-occlusion cluster (20% visible) vs a 100%-visible cluster. */
   const uint32_t h_vis = guiding_resolve_cell(
@@ -6796,6 +6791,196 @@ static void run_test_review_correctness_and_spec_reconciliation()
   }
 }
 
+static void run_test_symmetric_key_packing_and_concurrent_publish_visibility()
+{
+  /* 1. Symmetric 16/16/16 coordinate packing: full [-32768, +32767] range on X, Y, Z with zero
+   *    bit-field overlap against lod, n_oct6, is_vol, is_fine, and non-zero/non-locked invariants. */
+  const int32_t coords[] = {-32768, -20000, -16385, -16384, -1, 0, 1, 12768, 16384, 20000, 32767};
+  {
+    std::unordered_set<uint64_t> z_keys;
+    for (int32_t z : coords) {
+      uint32_t kl = 0u, kh = 0u;
+      guiding_pack_key(0, 0, z, 5u, 37u, false, true, &kl, &kh);
+      TEST_EXPECT_TRUE(kl >= 0x40000000u && kl <= 0x7FFFFFFFu);
+      TEST_EXPECT_TRUE((kh & 0x80000000u) != 0u);
+      TEST_EXPECT_TRUE(guiding_key_get_oct6(kh) == 37u);
+      TEST_EXPECT_TRUE(((kh >> 29u) & 1u) == 0u);
+      TEST_EXPECT_TRUE(((kh >> 30u) & 1u) == 1u);
+      const uint64_t full = ((uint64_t)kh << 32u) | kl;
+      TEST_EXPECT_TRUE(z_keys.insert(full).second);
+    }
+
+    std::unordered_set<uint64_t> y_keys;
+    for (int32_t y : coords) {
+      uint32_t kl = 0u, kh = 0u;
+      guiding_pack_key(-32768, y, 32767, 15u, 63u, true, false, &kl, &kh);
+      TEST_EXPECT_TRUE(kl >= 0x40000000u && kl <= 0x7FFFFFFFu);
+      TEST_EXPECT_TRUE((kh & 0x80000000u) != 0u);
+      TEST_EXPECT_TRUE(guiding_key_get_oct6(kh) == 63u);
+      TEST_EXPECT_TRUE(((kh >> 29u) & 1u) == 1u);
+      TEST_EXPECT_TRUE(((kh >> 30u) & 1u) == 0u);
+      const uint64_t full = ((uint64_t)kh << 32u) | kl;
+      TEST_EXPECT_TRUE(y_keys.insert(full).second);
+    }
+
+    std::unordered_set<uint64_t> x_keys;
+    for (int32_t x : coords) {
+      uint32_t kl = 0u, kh = 0u;
+      guiding_pack_key(x, 32767, -32768, 0u, 0u, false, false, &kl, &kh);
+      TEST_EXPECT_TRUE(kl >= 0x40000000u && kl <= 0x7FFFFFFFu);
+      TEST_EXPECT_TRUE((kh & 0x80000000u) != 0u);
+      TEST_EXPECT_TRUE(guiding_key_get_oct6(kh) == 0u);
+      const uint64_t full = ((uint64_t)kh << 32u) | kl;
+      TEST_EXPECT_TRUE(x_keys.insert(full).second);
+    }
+
+    /* Distinct (lod, n_oct6, is_vol, is_fine) never collide at extreme coordinates. */
+    std::unordered_set<uint64_t> meta_keys;
+    for (uint32_t lod : {0u, 7u, 15u}) {
+      for (uint32_t oct6 : {0u, 21u, 63u}) {
+        for (bool is_vol : {false, true}) {
+          for (bool is_fine : {false, true}) {
+            uint32_t kl = 0u, kh = 0u;
+            guiding_pack_key(32767, 32767, 32767, lod, oct6, is_vol, is_fine, &kl, &kh);
+            TEST_EXPECT_TRUE(guiding_key_get_oct6(kh) == oct6);
+            TEST_EXPECT_TRUE((((kh >> 29u) & 1u) != 0u) == is_vol);
+            TEST_EXPECT_TRUE((((kh >> 30u) & 1u) != 0u) == is_fine);
+            const uint64_t full = ((uint64_t)kh << 32u) | kl;
+            TEST_EXPECT_TRUE(meta_keys.insert(full).second);
+          }
+        }
+      }
+    }
+  }
+
+  /* 2. Concurrent insertion + immediate payload visibility across probe & fallback paths. */
+  {
+    constexpr uint32_t kCoarseCap = 2048u;
+    constexpr uint32_t kFineCap = 4096u;
+    std::vector<GuidingCoarseCell> cread(kCoarseCap);
+    std::vector<GuidingCoarseStats> cwrite(kCoarseCap);
+    std::vector<GuidingReadCell> fread(kFineCap);
+    std::vector<GuidingWriteStats> fwrite(kFineCap);
+    std::vector<GuidingVisStats> vstats(kFineCap);
+    memset(cread.data(), 0, cread.size() * sizeof(GuidingCoarseCell));
+    memset(cwrite.data(), 0, cwrite.size() * sizeof(GuidingCoarseStats));
+    memset(fread.data(), 0, fread.size() * sizeof(GuidingReadCell));
+    memset(fwrite.data(), 0, fwrite.size() * sizeof(GuidingWriteStats));
+    memset(vstats.data(), 0, vstats.size() * sizeof(GuidingVisStats));
+
+    KernelGlobalsCPU base_kg{};
+    base_kg.data.kernel_features = KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_LIGHT_TREE;
+    base_kg.data.integrator.use_guiding = 1;
+    base_kg.data.integrator.train_guiding = 1;
+    base_kg.data.integrator.use_light_tree = 1;
+    base_kg.data.integrator.guiding_runtime_flags = GUIDING_RUNTIME_ALL;
+    base_kg.data.integrator.guiding_grid_min_cell = make_float4(-100.0f, -100.0f, -100.0f, 1.0f);
+    base_kg.data.integrator.guiding_cam_pos_tan = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    base_kg.data.integrator.guiding_coarse_capacity = kCoarseCap;
+    base_kg.data.integrator.guiding_fine_capacity = kFineCap;
+    base_kg.guiding_coarse_read.data = cread.data();
+    base_kg.guiding_coarse_read.width = (int)cread.size();
+    base_kg.guiding_coarse_write.data = cwrite.data();
+    base_kg.guiding_coarse_write.width = (int)cwrite.size();
+    base_kg.guiding_cells_read.data = fread.data();
+    base_kg.guiding_cells_read.width = (int)fread.size();
+    base_kg.guiding_cells_write.data = fwrite.data();
+    base_kg.guiding_cells_write.width = (int)fwrite.size();
+    base_kg.guiding_vis_stats.data = vstats.data();
+    base_kg.guiding_vis_stats.width = (int)vstats.size();
+
+    std::atomic<int> bad_reads{0};
+    std::atomic<int> resolved_reads{0};
+    std::atomic<int> reader_hits{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+      threads.emplace_back([&, t]() {
+        Profiler prof;
+        ThreadKernelGlobalsCPU kg(base_kg, nullptr, prof, t);
+        const bool inserter = (t < 4);
+        for (int iter = 0; iter < 512; ++iter) {
+          const int cell_id = (iter + t * 13) % 128;
+          const float px = (float)(cell_id % 16) * 2.5f + 0.3f;
+          const float py = (float)(cell_id / 16) * 2.5f + 0.3f;
+          const bool is_vol = (cell_id & 1) != 0;
+          const float3 N = is_vol ? zero_float3() : make_float3(0.0f, 1.0f, 0.0f);
+          const uint32_t h = guiding_resolve_cell(
+              &kg, make_float3(px, py, 0.5f), N, is_vol, inserter, nullptr);
+          if (h != GUIDING_CELL_INVALID) {
+            resolved_reads.fetch_add(1, std::memory_order_relaxed);
+            if (!inserter) {
+              reader_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint32_t idx = GUIDING_HANDLE_GET_INDEX(h);
+            const GuidingReadCell &rc = fread[idx];
+            if (rc.key_lo == GUIDING_KEY_EMPTY || rc.key_lo == GUIDING_KEY_LOCKED ||
+                rc.key_hi == 0u || rc.light_tree_vis_mask != 0xFFFFFFFFu ||
+                GUIDING_FLAGS_GET_COARSE(rc.flags) >= kCoarseCap ||
+                (((rc.flags & GUIDING_CELL_FLAG_VOLUME) != 0u) != is_vol))
+            {
+              bad_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        }
+      });
+    }
+    for (auto &th : threads) {
+      th.join();
+    }
+    TEST_EXPECT_TRUE(bad_reads.load() == 0);
+    TEST_EXPECT_TRUE(resolved_reads.load() >= 128);
+    TEST_EXPECT_TRUE(reader_hits.load() > 0);
+
+    /* Phase 2: mark inserted coarse cells split (0xFF) and stress direct split-fine insertion +
+     * guiding_resolve_trained_cell parent fallback concurrently. */
+    for (auto &c : cread) {
+      if (c.key_lo != GUIDING_KEY_EMPTY) {
+        c.fine_subdiv_mask = 0xFFu;
+      }
+    }
+    std::atomic<int> split_hits{0};
+    threads.clear();
+    for (int t = 0; t < 8; ++t) {
+      threads.emplace_back([&, t]() {
+        Profiler prof;
+        ThreadKernelGlobalsCPU kg(base_kg, nullptr, prof, t);
+        const bool inserter = (t < 4);
+        for (int iter = 0; iter < 512; ++iter) {
+          const int cell_id = (iter + t * 17) % 128;
+          const float px = (float)(cell_id % 16) * 2.5f + 0.3f;
+          const float py = (float)(cell_id / 16) * 2.5f + 0.3f;
+          const bool is_vol = (cell_id & 1) != 0;
+          const float3 N = is_vol ? zero_float3() : make_float3(0.0f, 1.0f, 0.0f);
+          const float3 P = make_float3(px, py, 0.5f);
+          float3 center = zero_float3();
+          const uint32_t h = guiding_resolve_cell(&kg, P, N, is_vol, inserter, &center);
+          if (h != GUIDING_CELL_INVALID) {
+            const uint32_t idx = GUIDING_HANDLE_GET_INDEX(h);
+            const GuidingReadCell &rc = fread[idx];
+            if (!GUIDING_HANDLE_IS_UNSPLIT(h)) {
+              split_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+            const GuidingReadCell *resolved = guiding_resolve_trained_cell(&kg, idx, P, &center);
+            if (rc.key_lo == GUIDING_KEY_EMPTY || rc.key_lo == GUIDING_KEY_LOCKED ||
+                rc.key_hi == 0u || rc.light_tree_vis_mask != 0xFFFFFFFFu ||
+                GUIDING_FLAGS_GET_COARSE(rc.flags) >= kCoarseCap ||
+                (((rc.flags & GUIDING_CELL_FLAG_VOLUME) != 0u) != is_vol) ||
+                resolved == nullptr || resolved->light_tree_vis_mask != 0xFFFFFFFFu)
+            {
+              bad_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        }
+      });
+    }
+    for (auto &th : threads) {
+      th.join();
+    }
+    TEST_EXPECT_TRUE(bad_reads.load() == 0);
+    TEST_EXPECT_TRUE(split_hits.load() >= 128);
+  }
+}
+
 #ifndef CYCLES_GUIDING_STANDALONE_MAIN
 TEST(IntegratorGuidingStandalone, VMFMomentsAndNormalization)
 {
@@ -6951,6 +7136,11 @@ TEST(IntegratorGuidingStandalone, ReviewCorrectnessAndSpecReconciliation)
 {
   run_test_review_correctness_and_spec_reconciliation();
 }
+
+TEST(IntegratorGuidingStandalone, SymmetricKeyPackingAndConcurrentPublishVisibility)
+{
+  run_test_symmetric_key_packing_and_concurrent_publish_visibility();
+}
 #endif
 
 CCL_NAMESPACE_END
@@ -6989,6 +7179,7 @@ int main()
   ccl::run_test_cpu_integrator_state_compact_without_inline_split_stack();
   ccl::run_test_cpu_adrrs_split_stack_null_safety_and_move_ownership();
   ccl::run_test_review_correctness_and_spec_reconciliation();
+  ccl::run_test_symmetric_key_packing_and_concurrent_publish_visibility();
   if (ccl::g_failures == 0) {
     printf("integrator_guiding_test: all tests passed\n");
     return 0;

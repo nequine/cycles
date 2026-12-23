@@ -564,7 +564,12 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       dscene->guiding_cells_read.zero_to_device();
       dscene->guiding_cells_write.zero_to_device();
       dscene->guiding_vis_stats.zero_to_device();
-      dscene->guiding_vis_read.zero_to_device();
+      if (dscene->guiding_vis_read.size() > 0 && dscene->guiding_vis_read.data() != nullptr) {
+        memset(dscene->guiding_vis_read.data(),
+               0xFF,
+               dscene->guiding_vis_read.size() * sizeof(GuidingVisRead));
+        dscene->guiding_vis_read.copy_to_device();
+      }
       dscene->guiding_em_summary.zero_to_device();
       dscene->guiding_active_counts.zero_to_device();
     }

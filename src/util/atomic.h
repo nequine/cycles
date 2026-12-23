@@ -215,8 +215,25 @@ ccl_device_inline void atomic_store_uint32(device uint32_t *p, const uint32_t va
   atomic_store_explicit((device metal::atomic_uint *)p, val, metal::memory_order_relaxed);
 }
 
-ccl_device_inline void atomic_thread_fence_release() {}
-ccl_device_inline void atomic_thread_fence_acquire() {}
+/* MSL 3.2+ provides per-thread device-scope atomic_thread_fence safe in divergent control flow.
+ * MSL 3.x-4.0 only defines metal::memory_order_relaxed; the mem_device + thread_scope_device
+ * fence itself supplies cross-threadgroup device-memory ordering. Earlier MSL (< 3.2) lacks a
+ * divergence-safe device fence (threadgroup_barrier would deadlock in divergent control flow). */
+ccl_device_inline void atomic_thread_fence_release()
+{
+#    if __METAL_VERSION__ >= 320
+  metal::atomic_thread_fence(
+      metal::mem_flags::mem_device, metal::memory_order_relaxed, metal::thread_scope_device);
+#    endif
+}
+
+ccl_device_inline void atomic_thread_fence_acquire()
+{
+#    if __METAL_VERSION__ >= 320
+  metal::atomic_thread_fence(
+      metal::mem_flags::mem_device, metal::memory_order_relaxed, metal::thread_scope_device);
+#    endif
+}
 
 template<class T>
 ccl_device_inline uint32_t atomic_fetch_and_add_uint32(threadgroup T *p, const int x)
