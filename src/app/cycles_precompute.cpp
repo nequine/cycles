@@ -141,8 +141,7 @@ static float precompute_ggx_gen_schlick_s(
  * single-scatter VNDF distribution and single-sample efficiency.
  * \{ */
 
-static float precompute_mu_smith(
-    const float3 w, const float alpha_x, const float alpha_y)
+static float precompute_mu_smith(const float3 w, const float alpha_x, const float alpha_y)
 {
   const float amax = max(alpha_x, alpha_y);
   if (amax <= 1e-7f) {
@@ -390,38 +389,43 @@ static AnisoPrecomputeResult compute_ggx_aniso_tables()
     for (int s = 0; s < samples_per_slice; s++) {
       const float4 rand = sobol_burley_sample_4D(s, 0, seed, 0xffffffff);
 
-      /* Importance-sample (y_smith, c_smith) smoothly so every bin is densely populated,
+      /* Importance-sample directions smoothly so every bin is densely populated,
        * including extreme anisotropy near kappa -> 0 and grazing y_smith -> 0. */
       const float ys = clamp(rand.z, 1e-4f, 1.0f);
-      const double u = double(ys) * double(ys);
-      const double u2 = u * u;
-
-      double phi, j_phi;
+      double phi;
+      float mu;
+      double jac;
       if (ik == 0) {
-        /* 1D groove limit: uniform phi in (0, pi/2]. */
-        phi = std::max(1e-5, double(M_PI_2_F) * double(rand.w));
-        j_phi = 1.0;
+        /* 1D groove limit (kappa = 0): sample (y_mu = sqrt(mu), phi) directly with bounded
+         * Jacobian 4 * y_mu^3 (avoids the 1/sin^2(phi) singularity at phi -> 0, ys -> 1). */
+        phi = double(M_PI_2_F) * double(rand.w);
+        mu = clamp(ys * ys, 1e-6f, 1.0f);
+        jac = 4.0 * double(ys) * double(ys) * double(ys) * inv_n;
       }
       else {
         /* Stretched azimuth: tan(phi) = kappa * tan(psi) maps cos^2(psi) == c_smith uniformly. */
+        const double u = double(ys) * double(ys);
+        const double u2 = u * u;
         const double psi = double(M_PI_2_F) * double(rand.w);
         const double cpsi = std::cos(psi);
         const double spsi = std::sin(psi);
         const double denom_psi = cpsi * cpsi + double(kappa) * double(kappa) * spsi * spsi;
         phi = std::atan2(double(kappa) * spsi, cpsi);
-        j_phi = double(kappa) / std::max(denom_psi, 1e-18);
+        const double j_phi = double(kappa) / std::max(denom_psi, 1e-18);
+
+        const double cphi = std::cos(phi);
+        const double sphi = std::sin(phi);
+        const double s_phi2 = double(kappa) * double(kappa) * cphi * cphi + sphi * sphi;
+        const double denom_u = std::max(1.0 - u2 + s_phi2 * u2, 1e-18);
+        const double mu2 = (s_phi2 * u2) / denom_u;
+        mu = clamp(float(std::sqrt(mu2)), 1e-6f, 1.0f);
+        const double j_mu2 = (4.0 * double(ys) * double(ys) * double(ys) * s_phi2) /
+                             (denom_u * denom_u);
+        jac = j_mu2 * j_phi * inv_n;
       }
 
       const double cphi = std::cos(phi);
       const double sphi = std::sin(phi);
-      const double s_phi2 = double(kappa) * double(kappa) * cphi * cphi + sphi * sphi;
-      const double denom_u = std::max(1.0 - u2 + s_phi2 * u2, 1e-18);
-      const double mu2 = (s_phi2 * u2) / denom_u;
-      const float mu = clamp(float(std::sqrt(mu2)), 1e-6f, 1.0f);
-      const double j_mu2 = (4.0 * double(ys) * double(ys) * double(ys) * s_phi2) /
-                           (denom_u * denom_u);
-      const double jac = j_mu2 * j_phi * inv_n;
-
       const float sin_i = safe_sqrtf(1.0f - mu * mu);
       const float3 wi = make_float3(sin_i * float(cphi), sin_i * float(sphi), mu);
 
@@ -474,11 +478,10 @@ static AnisoPrecomputeResult compute_ggx_aniso_tables()
       total_S += S_sym[a * n_bins + a];
       for (int b = a + 1; b < n_bins; b++) {
         const double denom = inv_var[a] + inv_var[b];
-        const double val = (denom > 1e-30) ?
-                               (inv_var[a] * S_raw[a * n_bins + b] +
-                                inv_var[b] * S_raw[b * n_bins + a]) /
-                                   denom :
-                               0.0;
+        const double val = (denom > 1e-30) ? (inv_var[a] * S_raw[a * n_bins + b] +
+                                              inv_var[b] * S_raw[b * n_bins + a]) /
+                                                 denom :
+                                             0.0;
         S_sym[a * n_bins + b] = S_sym[b * n_bins + a] = val;
         total_S += 2.0 * val;
       }

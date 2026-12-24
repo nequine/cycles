@@ -59,12 +59,8 @@ ccl_device_inline Spectrum bsdf_dielectric_layer_albedo_y(KernelGlobals kg,
                                        GGX_GEN_SCHLICK_IOR_S_RES_IOR);
   Spectrum refl = mix(f0, one_spectrum(), s);
   if (is_multi) {
-    const float E = lookup_table_read_2D(kg,
-                                         rough_idx,
-                                         y,
-                                         kernel_data.tables.ggx_E,
-                                         GGX_E_RES_ROUGH,
-                                         GGX_E_RES_MU);
+    const float E = lookup_table_read_2D(
+        kg, rough_idx, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
     refl = refl * E + F_ms * (1.0f - E);
   }
   return clamp(refl, zero_spectrum(), one_spectrum());

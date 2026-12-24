@@ -136,8 +136,16 @@ struct MicrofacetBsdf {
 };
 
 static_assert(sizeof(ShaderClosure) >= sizeof(MicrofacetBsdf), "MicrofacetBsdf is too large!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelConstant),
+              "FresnelConstant exceeds single ShaderClosure slot!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelDielectricTint),
+              "FresnelDielectricTint exceeds single ShaderClosure slot!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelConductor),
+              "FresnelConductor exceeds single ShaderClosure slot!");
 static_assert(sizeof(ShaderClosure) >= sizeof(FresnelGeneralizedSchlick),
               "FresnelGeneralizedSchlick exceeds single ShaderClosure slot!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelF82Tint),
+              "FresnelF82Tint exceeds single ShaderClosure slot!");
 
 struct Coat {
   PackedSpectrum tint;
@@ -224,24 +232,35 @@ ccl_device float lookup_ggx_aniso_4D(KernelGlobals kg,
                               GGX_ANISO_RES_PHI);
 }
 
-ccl_device float lookup_ggx_m(KernelGlobals kg,
-                              const ccl_private MicrofacetBsdf *bsdf,
-                              const float3 w)
+ccl_device_forceinline float lookup_ggx_m_local(KernelGlobals kg,
+                                                const float alpha_x,
+                                                const float alpha_y,
+                                                const float cos_Nw,
+                                                const float3 local_w)
 {
-  const float cos_Nw = dot(bsdf->N, w);
-  if (bsdf->alpha_x == bsdf->alpha_y) {
+  if (alpha_x == alpha_y) {
     return lookup_table_read_2D(kg,
-                                safe_sqrtf(bsdf->alpha_x),
+                                safe_sqrtf(alpha_x),
                                 mu_to_y_index(cos_Nw),
                                 kernel_data.tables.ggx_m,
                                 GGX_M_RES_ROUGH,
                                 GGX_M_RES_MU);
   }
-  float3 X, Y;
-  make_orthonormals_tangent(bsdf->N, bsdf->T, &X, &Y);
-  const float3 local_w = make_float3(dot(X, w), dot(Y, w), cos_Nw);
-  return lookup_ggx_aniso_4D(
-      kg, bsdf->alpha_x, bsdf->alpha_y, local_w, kernel_data.tables.ggx_aniso_m);
+  return lookup_ggx_aniso_4D(kg, alpha_x, alpha_y, local_w, kernel_data.tables.ggx_aniso_m);
+}
+
+ccl_device float lookup_ggx_m(KernelGlobals kg,
+                              const ccl_private MicrofacetBsdf *bsdf,
+                              const float3 w)
+{
+  const float cos_Nw = dot(bsdf->N, w);
+  float3 local_w = zero_float3();
+  if (bsdf->alpha_x != bsdf->alpha_y) {
+    float3 X, Y;
+    make_orthonormals_tangent(bsdf->N, bsdf->T, &X, &Y);
+    local_w = make_float3(dot(X, w), dot(Y, w), cos_Nw);
+  }
+  return lookup_ggx_m_local(kg, bsdf->alpha_x, bsdf->alpha_y, cos_Nw, local_w);
 }
 
 ccl_device float lookup_ggx_E_for_alphas(KernelGlobals kg,
@@ -1080,15 +1099,7 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
 
   if (use_sinkhorn) {
     *pdf = common / (1.0f + lambdaI);
-    const float m_o = (alpha_x == alpha_y) ?
-                          lookup_table_read_2D(kg,
-                                               safe_sqrtf(alpha_x),
-                                               mu_to_y_index(cos_NO),
-                                               kernel_data.tables.ggx_m,
-                                               GGX_M_RES_ROUGH,
-                                               GGX_M_RES_MU) :
-                          lookup_ggx_aniso_4D(
-                              kg, alpha_x, alpha_y, local_O, kernel_data.tables.ggx_aniso_m);
+    const float m_o = lookup_ggx_m_local(kg, alpha_x, alpha_y, cos_NO, local_O);
     return (coeff.reflectance + F_ms * (bsdf->ms_i * m_o)) * common / (1.0f + lambdaO + lambdaI);
   }
 
@@ -1231,15 +1242,7 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
     }
 
     if (use_sinkhorn) {
-      const float m_o = (alpha_x == alpha_y) ?
-                            lookup_table_read_2D(kg,
-                                                 safe_sqrtf(alpha_x),
-                                                 mu_to_y_index(cos_NO),
-                                                 kernel_data.tables.ggx_m,
-                                                 GGX_M_RES_ROUGH,
-                                                 GGX_M_RES_MU) :
-                            lookup_ggx_aniso_4D(
-                                kg, alpha_x, alpha_y, local_O, kernel_data.tables.ggx_aniso_m);
+      const float m_o = lookup_ggx_m_local(kg, alpha_x, alpha_y, cos_NO, local_O);
       *eval += F_ms * (bsdf->ms_i * m_o);
     }
 
@@ -1366,7 +1369,9 @@ ccl_device void bsdf_microfacet_setup_fresnel_constant(KernelGlobals kg,
 
   const Spectrum F_ms = microfacet_ggx_preserve_energy_reflective(kg, bsdf, wi, color);
   const float avg = average(F_ms);
-  if (sd != nullptr && sd->num_closure_left > 0 && !isequal(F_ms, make_spectrum(avg))) {
+  if (bsdf->fresnel_type == MicrofacetFresnel::NONE && sd != nullptr && sd->num_closure_left > 0 &&
+      !isequal(F_ms, make_spectrum(avg)))
+  {
     ccl_private FresnelConstant *fc = (ccl_private FresnelConstant *)closure_alloc_extra(
         sd, sizeof(FresnelConstant));
     if (fc != nullptr) {
