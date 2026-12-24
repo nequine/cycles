@@ -131,6 +131,380 @@ static float precompute_ggx_gen_schlick_s(
   return 0.0f;
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Symmetric Additive Sinkhorn Multi-GGX Precomputation
+ *
+ * Precomputes the symmetric Sinkhorn factors `m` (and anisotropic `E`, `Eavg`)
+ * such that the reciprocal multi-scattering BRDF
+ *   f(wi, wo) = (F + F_ms * m(wi) * m(wo)) * f_1(wi, wo)
+ * conserves energy exactly across all angles while preserving the sharp
+ * single-scatter VNDF distribution and single-sample efficiency.
+ * \{ */
+
+static float precompute_mu_smith(
+    const float3 w, const float alpha_x, const float alpha_y)
+{
+  const float amax = max(alpha_x, alpha_y);
+  if (amax <= 1e-7f) {
+    return clamp(w.z, 1e-5f, 1.0f);
+  }
+  const float d = sqrtf(sqr(alpha_x * w.x) + sqr(alpha_y * w.y) + sqr(amax * w.z));
+  return (d > 1e-12f) ? clamp((amax * w.z) / d, 1e-5f, 1.0f) : 1.0f;
+}
+
+static float precompute_c_smith_minor_x(const float3 w, const float alpha_x, const float alpha_y)
+{
+  const float ax2 = sqr(alpha_x * w.x);
+  const float ay2 = sqr(alpha_y * w.y);
+  const float denom = ax2 + ay2;
+  return (denom > 1e-18f) ? saturatef(ax2 / denom) : 0.5f;
+}
+
+/* Solve m[a] * sum_b(S[a][b] * m[b]) = max(0, W[a] - sum_b(S[a][b]))
+ * for a symmetric non-negative transition matrix S. */
+static void solve_sinkhorn_system(const int n,
+                                  const std::vector<double> &W,
+                                  const std::vector<double> &S,
+                                  std::vector<double> &E_out,
+                                  std::vector<double> &m_out)
+{
+  E_out.assign(n, 1.0);
+  m_out.assign(n, 0.0);
+  std::vector<double> target(n, 0.0);
+
+  for (int a = 0; a < n; a++) {
+    double row_sum = 0.0;
+    for (int b = 0; b < n; b++) {
+      row_sum += S[a * n + b];
+    }
+    if (W[a] > 1e-18) {
+      E_out[a] = std::clamp(row_sum / W[a], 0.0, 1.0);
+      target[a] = std::max(W[a] - row_sum, 0.0);
+    }
+    else {
+      E_out[a] = 1.0;
+      target[a] = 0.0;
+    }
+    m_out[a] = (target[a] > 1e-18) ?
+                   std::sqrt(std::max(1.0 - E_out[a], 0.0) / std::max(E_out[a], 1e-4)) :
+                   0.0;
+  }
+
+  std::vector<double> m_new(n, 0.0);
+  for (int iter = 0; iter < 2000; iter++) {
+    double max_rel = 0.0;
+    for (int a = 0; a < n; a++) {
+      if (target[a] <= 1e-18) {
+        m_new[a] = 0.0;
+        continue;
+      }
+      double acc = 0.0;
+      for (int b = 0; b < n; b++) {
+        acc += S[a * n + b] * m_out[b];
+      }
+      if (acc <= 1e-24) {
+        m_new[a] = 0.0;
+        continue;
+      }
+      const double mn = std::sqrt(m_out[a] * target[a] / acc);
+      if (m_out[a] > 1e-12) {
+        max_rel = std::max(max_rel, std::fabs(mn - m_out[a]) / m_out[a]);
+      }
+      m_new[a] = mn;
+    }
+    m_out.swap(m_new);
+    if (max_rel < 1e-11) {
+      break;
+    }
+  }
+}
+
+static void print_cpp_table(const std::string &name,
+                            const std::vector<float> &data,
+                            const int nx,
+                            const int ny,
+                            const int nz_total)
+{
+  std::cout << "static const float table_" << name << "[" << data.size() << "] = {" << std::endl;
+  for (int z = 0; z < nz_total; z++) {
+    for (int y = 0; y < ny; y++) {
+      std::cout << "  ";
+      for (int x = 0; x < nx; x++) {
+        const size_t idx = (size_t(z) * ny + y) * nx + x;
+        std::cout << std::to_string(data[idx]);
+        if (x + 1 < nx) {
+          std::cout << "f, ";
+        }
+        else if (y + 1 < ny || z + 1 < nz_total) {
+          std::cout << "f,";
+        }
+        else {
+          std::cout << "f";
+        }
+      }
+      std::cout << std::endl;
+    }
+    if (ny > 1 && z + 1 < nz_total) {
+      std::cout << std::endl;
+    }
+  }
+  std::cout << "};" << std::endl;
+}
+
+static bool precompute_ggx_m_table()
+{
+  const int NR = GGX_M_RES_ROUGH;
+  const int NY = GGX_M_RES_MU;
+  const int samples_per_bin = 1 << 18;
+
+  std::vector<float> table(NR * NY, 0.0f);
+
+  parallel_for(0, NR, [&](int64_t ir) {
+    if (ir == 0) {
+      for (int iy = 0; iy < NY; iy++) {
+        table[iy * NR + ir] = 0.0f;
+      }
+      return;
+    }
+
+    const float rough = float(ir) / float(NR - 1);
+    const float alpha = sqr(rough);
+    const float alpha2 = sqr(alpha);
+
+    std::vector<double> W(NY, 0.0);
+    std::vector<double> S_raw(NY * NY, 0.0);
+
+    for (int iy = 0; iy < NY; iy++) {
+      const float y_lo = (iy == 0) ? 0.0f : (float(iy) - 0.5f) / float(NY - 1);
+      const float y_hi = (iy == NY - 1) ? 1.0f : (float(iy) + 0.5f) / float(NY - 1);
+      const float dy = y_hi - y_lo;
+      const uint seed = hash_uint2(uint(ir), uint(iy));
+
+      for (int s = 0; s < samples_per_bin; s++) {
+        const float4 rand = sobol_burley_sample_4D(s, 0, seed, 0xffffffff);
+        const float yi = y_lo + dy * rand.z;
+        const float mu = max(1e-5f, yi * yi);
+        const double jac = 4.0 * double(yi) * double(yi) * double(yi) * double(dy) /
+                           double(samples_per_bin);
+        W[iy] += jac;
+
+        const float sin_i = safe_sqrtf(1.0f - mu * mu);
+        const float3 wi = make_float3(sin_i, 0.0f, mu);
+        const float lambdaI = bsdf_lambda<MicrofacetType::GGX>(alpha2, mu);
+
+        const float3 H = microfacet_ggx_sample_vndf(wi, alpha, alpha, make_float2(rand.x, rand.y));
+        const float cos_HI = dot(wi, H);
+        if (cos_HI <= 0.0f) {
+          continue;
+        }
+        const float3 wo = 2.0f * cos_HI * H - wi;
+        if (wo.z <= 0.0f) {
+          continue;
+        }
+        const float lambdaO = bsdf_lambda<MicrofacetType::GGX>(alpha2, wo.z);
+        const double w1 = double(1.0f + lambdaI) / double(1.0f + lambdaI + lambdaO);
+
+        const float yo = safe_sqrtf(wo.z);
+        const int jy = clamp(int(yo * float(NY - 1) + 0.5f), 0, NY - 1);
+        S_raw[iy * NY + jy] += jac * w1;
+      }
+    }
+
+    /* Inverse-variance weighted symmetrization (exact unbiased estimator of S_ij = S_ji). */
+    std::vector<double> S_sym(NY * NY, 0.0);
+    for (int a = 0; a < NY; a++) {
+      S_sym[a * NY + a] = S_raw[a * NY + a];
+      for (int b = a + 1; b < NY; b++) {
+        const double denom = W[a] + W[b];
+        const double val = (denom > 1e-30) ?
+                               (W[b] * S_raw[a * NY + b] + W[a] * S_raw[b * NY + a]) / denom :
+                               0.0;
+        S_sym[a * NY + b] = S_sym[b * NY + a] = val;
+      }
+    }
+
+    std::vector<double> E, m;
+    solve_sinkhorn_system(NY, W, S_sym, E, m);
+    for (int iy = 0; iy < NY; iy++) {
+      table[iy * NR + ir] = max(0.0f, float(m[iy]));
+    }
+  });
+
+  print_cpp_table("ggx_m", table, NR, NY, 1);
+  return true;
+}
+
+struct AnisoPrecomputeResult {
+  std::vector<float> table_m;
+  std::vector<float> table_E;
+  std::vector<float> table_Eavg;
+};
+
+static AnisoPrecomputeResult compute_ggx_aniso_tables()
+{
+  const int NR = GGX_ANISO_RES_ROUGH;
+  const int NY = GGX_ANISO_RES_MU;
+  const int NK = GGX_ANISO_RES_KAPPA;
+  const int NP = GGX_ANISO_RES_PHI;
+  const int NS = NY * NP;
+  const int samples_per_slice = 1 << 21;
+
+  AnisoPrecomputeResult res;
+  res.table_m.assign(NR * NY * NK * NP, 0.0f);
+  res.table_E.assign(NR * NY * NK * NP, 1.0f);
+  res.table_Eavg.assign(NR * NK, 1.0f);
+
+  parallel_for(0, NR * NK, [&](int64_t slice_idx) {
+    const int ir = int(slice_idx % NR);
+    const int ik = int(slice_idx / NR);
+
+    if (ir == 0) {
+      res.table_Eavg[ik * NR + ir] = 1.0f;
+      for (int ip = 0; ip < NP; ip++) {
+        for (int iy = 0; iy < NY; iy++) {
+          const size_t idx = (((size_t(ip) * NK + ik) * NY) + iy) * NR + ir;
+          res.table_E[idx] = 1.0f;
+          res.table_m[idx] = 0.0f;
+        }
+      }
+      return;
+    }
+
+    const float rmax = float(ir) / float(NR - 1);
+    const float amax = sqr(rmax);
+    const float zk = float(ik) / float(NK - 1);
+    const float kappa = sqr(zk);
+    const bool collapse_phi = (ik == 0 || ik == NK - 1);
+    const int n_bins = collapse_phi ? NY : NS;
+
+    const float ax = (ik == 0) ? 1e-6f : max(1e-6f, amax * kappa);
+    const float ay = amax;
+
+    std::vector<double> W(n_bins, 0.0);
+    std::vector<int64_t> cnt(n_bins, 0);
+    std::vector<double> S_raw(n_bins * n_bins, 0.0);
+
+    const uint seed = hash_uint2(uint(ir), uint(ik) + 1024u);
+    const double inv_n = 1.0 / double(samples_per_slice);
+
+    for (int s = 0; s < samples_per_slice; s++) {
+      const float4 rand = sobol_burley_sample_4D(s, 0, seed, 0xffffffff);
+
+      /* Importance-sample (y_smith, c_smith) smoothly so every bin is densely populated,
+       * including extreme anisotropy near kappa -> 0 and grazing y_smith -> 0. */
+      const float ys = clamp(rand.z, 1e-4f, 1.0f);
+      const double u = double(ys) * double(ys);
+      const double u2 = u * u;
+
+      double phi, j_phi;
+      if (ik == 0) {
+        /* 1D groove limit: uniform phi in (0, pi/2]. */
+        phi = std::max(1e-5, double(M_PI_2_F) * double(rand.w));
+        j_phi = 1.0;
+      }
+      else {
+        /* Stretched azimuth: tan(phi) = kappa * tan(psi) maps cos^2(psi) == c_smith uniformly. */
+        const double psi = double(M_PI_2_F) * double(rand.w);
+        const double cpsi = std::cos(psi);
+        const double spsi = std::sin(psi);
+        const double denom_psi = cpsi * cpsi + double(kappa) * double(kappa) * spsi * spsi;
+        phi = std::atan2(double(kappa) * spsi, cpsi);
+        j_phi = double(kappa) / std::max(denom_psi, 1e-18);
+      }
+
+      const double cphi = std::cos(phi);
+      const double sphi = std::sin(phi);
+      const double s_phi2 = double(kappa) * double(kappa) * cphi * cphi + sphi * sphi;
+      const double denom_u = std::max(1.0 - u2 + s_phi2 * u2, 1e-18);
+      const double mu2 = (s_phi2 * u2) / denom_u;
+      const float mu = clamp(float(std::sqrt(mu2)), 1e-6f, 1.0f);
+      const double j_mu2 = (4.0 * double(ys) * double(ys) * double(ys) * s_phi2) /
+                           (denom_u * denom_u);
+      const double jac = j_mu2 * j_phi * inv_n;
+
+      const float sin_i = safe_sqrtf(1.0f - mu * mu);
+      const float3 wi = make_float3(sin_i * float(cphi), sin_i * float(sphi), mu);
+
+      const float yi = safe_sqrtf(precompute_mu_smith(wi, ax, ay));
+      const int iy = clamp(int(yi * float(NY - 1) + 0.5f), 0, NY - 1);
+      const int ip = collapse_phi ?
+                         0 :
+                         clamp(int(precompute_c_smith_minor_x(wi, ax, ay) * float(NP - 1) + 0.5f),
+                               0,
+                               NP - 1);
+      const int a = ip * NY + iy;
+      W[a] += jac;
+      cnt[a]++;
+
+      const float lambdaI = bsdf_aniso_lambda<MicrofacetType::GGX>(ax, ay, wi);
+      const float3 H = microfacet_ggx_sample_vndf(wi, ax, ay, make_float2(rand.x, rand.y));
+      const float cos_HI = dot(wi, H);
+      if (cos_HI <= 0.0f) {
+        continue;
+      }
+      const float3 wo = 2.0f * cos_HI * H - wi;
+      if (wo.z <= 0.0f) {
+        continue;
+      }
+      const float lambdaO = bsdf_aniso_lambda<MicrofacetType::GGX>(ax, ay, wo);
+      const double w1 = double(1.0f + lambdaI) / double(1.0f + lambdaI + lambdaO);
+
+      const float yo = safe_sqrtf(precompute_mu_smith(wo, ax, ay));
+      const int jy = clamp(int(yo * float(NY - 1) + 0.5f), 0, NY - 1);
+      const int jp = collapse_phi ?
+                         0 :
+                         clamp(int(precompute_c_smith_minor_x(wo, ax, ay) * float(NP - 1) + 0.5f),
+                               0,
+                               NP - 1);
+      const int b = jp * NY + jy;
+      S_raw[a * n_bins + b] += jac * w1;
+    }
+
+    /* Inverse-variance weighted symmetrization. */
+    std::vector<double> inv_var(n_bins, 0.0);
+    for (int a = 0; a < n_bins; a++) {
+      inv_var[a] = (W[a] > 1e-24 && cnt[a] > 0) ? (double(cnt[a]) / W[a]) : 0.0;
+    }
+    std::vector<double> S_sym(n_bins * n_bins, 0.0);
+    double total_S = 0.0;
+    double total_W = 0.0;
+    for (int a = 0; a < n_bins; a++) {
+      total_W += W[a];
+      S_sym[a * n_bins + a] = S_raw[a * n_bins + a];
+      total_S += S_sym[a * n_bins + a];
+      for (int b = a + 1; b < n_bins; b++) {
+        const double denom = inv_var[a] + inv_var[b];
+        const double val = (denom > 1e-30) ?
+                               (inv_var[a] * S_raw[a * n_bins + b] +
+                                inv_var[b] * S_raw[b * n_bins + a]) /
+                                   denom :
+                               0.0;
+        S_sym[a * n_bins + b] = S_sym[b * n_bins + a] = val;
+        total_S += 2.0 * val;
+      }
+    }
+
+    res.table_Eavg[ik * NR + ir] = (total_W > 1e-18) ? saturatef(float(total_S / total_W)) : 1.0f;
+
+    std::vector<double> E, m;
+    solve_sinkhorn_system(n_bins, W, S_sym, E, m);
+
+    for (int ip = 0; ip < NP; ip++) {
+      const int src_p = collapse_phi ? 0 : ip;
+      for (int iy = 0; iy < NY; iy++) {
+        const int src = src_p * NY + iy;
+        const size_t idx = (((size_t(ip) * NK + ik) * NY) + iy) * NR + ir;
+        res.table_E[idx] = saturatef(float(E[src]));
+        res.table_m[idx] = max(0.0f, float(m[src]));
+      }
+    }
+  });
+
+  return res;
+}
+
+/** \} */
+
 inline float ior_parametrization(const float z)
 {
   /* This parametrization ensures that the entire [1..inf] range of IORs is covered
@@ -153,6 +527,28 @@ struct PrecomputeTerm {
 
 static bool cycles_precompute(std::string name)
 {
+  if (name == "ggx_m") {
+    return precompute_ggx_m_table();
+  }
+  if (name == "ggx_aniso") {
+    const AnisoPrecomputeResult res = compute_ggx_aniso_tables();
+    print_cpp_table("ggx_aniso_m",
+                    res.table_m,
+                    GGX_ANISO_RES_ROUGH,
+                    GGX_ANISO_RES_MU,
+                    GGX_ANISO_RES_KAPPA * GGX_ANISO_RES_PHI);
+    std::cout << std::endl;
+    print_cpp_table("ggx_aniso_E",
+                    res.table_E,
+                    GGX_ANISO_RES_ROUGH,
+                    GGX_ANISO_RES_MU,
+                    GGX_ANISO_RES_KAPPA * GGX_ANISO_RES_PHI);
+    std::cout << std::endl;
+    print_cpp_table(
+        "ggx_aniso_Eavg", res.table_Eavg, GGX_ANISO_RES_ROUGH, GGX_ANISO_RES_KAPPA, 1);
+    return true;
+  }
+
   std::map<string, PrecomputeTerm> precompute_terms;
   /* Overall albedo of the GGX microfacet BRDF, depending on cosI and roughness. */
   precompute_terms["ggx_E"] = {1 << 23,

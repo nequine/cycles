@@ -652,7 +652,7 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
 
     if (closure->distribution == make_string("multi_ggx", 16842698693386468366ull)) {
       /* Since there's no dedicated color input, the weight is the best we got. */
-      bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(weight));
+      bsdf_microfacet_setup_fresnel_constant(kg, sd, bsdf, sd->wi, rgb_to_spectrum(weight));
     }
   }
 
@@ -751,7 +751,7 @@ ccl_device void osl_closure_microfacet_multi_ggx_glass_setup(
   bsdf->T = zero_float3();
 
   sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf);
-  bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(closure->color));
+  bsdf_microfacet_setup_fresnel_constant(kg, sd, bsdf, sd->wi, rgb_to_spectrum(closure->color));
 }
 
 ccl_device void osl_closure_microfacet_multi_ggx_aniso_setup(
@@ -783,7 +783,7 @@ ccl_device void osl_closure_microfacet_multi_ggx_aniso_setup(
   bsdf->T = closure->T;
 
   sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
-  bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, rgb_to_spectrum(closure->color));
+  bsdf_microfacet_setup_fresnel_constant(kg, sd, bsdf, sd->wi, rgb_to_spectrum(closure->color));
 
   if (layer_albedo != nullptr) {
     *layer_albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);

@@ -74,24 +74,33 @@ ccl_device_inline bool iszero(ccl_private const FresnelCoeff &coeff)
   return is_zero(coeff.reflectance) && is_zero(coeff.transmittance);
 }
 
+struct FresnelConstant {
+  /* Multi-scattering color factor relative to bsdf->weight (F_ms / F_ss). */
+  Spectrum F_ms;
+};
+
 struct FresnelDielectricTint {
   FresnelThinFilm thin_film;
   FresnelCoeff tint;
+  Spectrum F_ms;
 };
 
 struct FresnelConductor {
   FresnelThinFilm thin_film;
   complex<Spectrum> ior;
+  Spectrum F_ms;
 };
 
 struct FresnelGeneralizedSchlick {
   FresnelThinFilm thin_film;
+  /* Negative exponent signals a special case where the real Fresnel is remapped to F0...F90. */
+  float exponent;
 
   FresnelCoeff tint;
   /* Reflectivity at perpendicular (F0) and glancing (F90) angles. */
   Spectrum f0, f90;
-  /* Negative exponent signals a special case where the real Fresnel is remapped to F0...F90. */
-  float exponent;
+  /* Multi-scattering color factor for Additive Sinkhorn GGX. */
+  Spectrum F_ms;
 };
 
 struct FresnelF82Tint {
@@ -101,6 +110,8 @@ struct FresnelF82Tint {
   Spectrum f0;
   /* Precomputed (1-cos)^6 factor for edge tint. */
   Spectrum b;
+  /* Multi-scattering color factor for Additive Sinkhorn GGX. */
+  Spectrum F_ms;
 };
 
 struct MicrofacetBsdf {
@@ -108,20 +119,25 @@ struct MicrofacetBsdf {
 
   float alpha_x, alpha_y, ior;
 
-  /* Used to account for missing energy due to the single-scattering microfacet model
-   * and consistent path-space roughness regularization across GGX, Beckmann, and
-   * Ashikhmin-Shirley closures. */
+  /* For single-scatter / Beckmann / Ashikhmin-Shirley / Glass Turquin: multiplicative energy
+   * scale factor. For reflective Additive Sinkhorn Multi-GGX (ms_i >= 0) with achromatic NONE
+   * or DIELECTRIC Fresnel (fresnel == nullptr): scalar F_ms factor. */
   float energy_scale;
 
   /* Fresnel model to apply, as well as the extra data for it.
-   * For NONE and DIELECTRIC, no extra storage is needed, so the pointer is nullptr for them. */
+   * For NONE (achromatic) and DIELECTRIC, no extra storage is needed, so the pointer is nullptr. */
   int fresnel_type;
+  /* Cached Additive Sinkhorn factor m(wi) for reflective Multi-GGX; < 0.0f disables
+   * Additive Sinkhorn (single-scatter, Beckmann, or Turquin dielectric glass). */
+  float ms_i;
   ccl_private void *fresnel;
 
   float3 T;
 };
 
 static_assert(sizeof(ShaderClosure) >= sizeof(MicrofacetBsdf), "MicrofacetBsdf is too large!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelGeneralizedSchlick),
+              "FresnelGeneralizedSchlick exceeds single ShaderClosure slot!");
 
 struct Coat {
   PackedSpectrum tint;
@@ -151,6 +167,120 @@ ccl_device_forceinline float ior_to_z_index(const float ior)
 ccl_device_forceinline float mu_to_y_index(const float mu)
 {
   return safe_sqrtf(mu);
+}
+
+/* Smith-invariant elevation cosine: maps anisotropic (alpha_x, alpha_y, local_w) onto the
+ * canonical elevation where Lambda_aniso(alpha_x, alpha_y, local_w) == Lambda_iso(amax, mu_smith).
+ * Exact at both the isotropic limit (kappa = 1) and the 1D groove limit (kappa = 0). */
+ccl_device_forceinline float ggx_aniso_mu_smith(const float alpha_x,
+                                                const float alpha_y,
+                                                const float3 local_w)
+{
+  const float amax = fmaxf(alpha_x, alpha_y);
+  if (amax <= 1e-7f) {
+    return saturatef(local_w.z);
+  }
+  const float denom_sq = sqr(alpha_x * local_w.x) + sqr(alpha_y * local_w.y) +
+                         sqr(amax * local_w.z);
+  return (denom_sq > 1e-24f) ? saturatef((amax * local_w.z) * inversesqrtf(denom_sq)) : 1.0f;
+}
+
+/* Stretched-Smith azimuth coordinate: resolves the tan(phi) ~ kappa boundary layer along the
+ * smooth axis symmetrically with respect to alpha_x <-> alpha_y. */
+ccl_device_forceinline float ggx_aniso_c_smith(const float alpha_x,
+                                               const float alpha_y,
+                                               const float3 local_w)
+{
+  const float ax2 = sqr(alpha_x * local_w.x);
+  const float ay2 = sqr(alpha_y * local_w.y);
+  const float denom = ax2 + ay2;
+  if (denom <= 1e-18f) {
+    return 0.5f;
+  }
+  return saturatef(((alpha_x <= alpha_y) ? ax2 : ay2) / denom);
+}
+
+ccl_device float lookup_ggx_aniso_4D(KernelGlobals kg,
+                                     const float alpha_x,
+                                     const float alpha_y,
+                                     const float3 local_w,
+                                     const int table_offset)
+{
+  const float amax = fmaxf(alpha_x, alpha_y);
+  const float amin = fminf(alpha_x, alpha_y);
+  const float r_max = safe_sqrtf(amax);
+  const float y_smith = mu_to_y_index(ggx_aniso_mu_smith(alpha_x, alpha_y, local_w));
+  const float z_kappa = (amax > 1e-7f) ? safe_sqrtf(amin / amax) : 1.0f;
+  const float c_smith = ggx_aniso_c_smith(alpha_x, alpha_y, local_w);
+  return lookup_table_read_4D(kg,
+                              r_max,
+                              y_smith,
+                              z_kappa,
+                              c_smith,
+                              table_offset,
+                              GGX_ANISO_RES_ROUGH,
+                              GGX_ANISO_RES_MU,
+                              GGX_ANISO_RES_KAPPA,
+                              GGX_ANISO_RES_PHI);
+}
+
+ccl_device float lookup_ggx_m(KernelGlobals kg,
+                              const ccl_private MicrofacetBsdf *bsdf,
+                              const float3 w)
+{
+  const float cos_Nw = dot(bsdf->N, w);
+  if (bsdf->alpha_x == bsdf->alpha_y) {
+    return lookup_table_read_2D(kg,
+                                safe_sqrtf(bsdf->alpha_x),
+                                mu_to_y_index(cos_Nw),
+                                kernel_data.tables.ggx_m,
+                                GGX_M_RES_ROUGH,
+                                GGX_M_RES_MU);
+  }
+  float3 X, Y;
+  make_orthonormals_tangent(bsdf->N, bsdf->T, &X, &Y);
+  const float3 local_w = make_float3(dot(X, w), dot(Y, w), cos_Nw);
+  return lookup_ggx_aniso_4D(
+      kg, bsdf->alpha_x, bsdf->alpha_y, local_w, kernel_data.tables.ggx_aniso_m);
+}
+
+ccl_device float lookup_ggx_E_for_alphas(KernelGlobals kg,
+                                         const ccl_private MicrofacetBsdf *bsdf,
+                                         const float alpha_x,
+                                         const float alpha_y,
+                                         const float3 w)
+{
+  const float cos_Nw = dot(bsdf->N, w);
+  if (alpha_x == alpha_y) {
+    return lookup_table_read_2D(kg,
+                                safe_sqrtf(alpha_x),
+                                mu_to_y_index(cos_Nw),
+                                kernel_data.tables.ggx_E,
+                                GGX_E_RES_ROUGH,
+                                GGX_E_RES_MU);
+  }
+  float3 X, Y;
+  make_orthonormals_tangent(bsdf->N, bsdf->T, &X, &Y);
+  const float3 local_w = make_float3(dot(X, w), dot(Y, w), cos_Nw);
+  return lookup_ggx_aniso_4D(kg, alpha_x, alpha_y, local_w, kernel_data.tables.ggx_aniso_E);
+}
+
+ccl_device float lookup_ggx_Eavg(KernelGlobals kg, const float alpha_x, const float alpha_y)
+{
+  if (alpha_x == alpha_y) {
+    return lookup_table_read(
+        kg, safe_sqrtf(alpha_x), kernel_data.tables.ggx_Eavg, GGX_E_RES_ROUGH);
+  }
+  const float amax = fmaxf(alpha_x, alpha_y);
+  const float amin = fminf(alpha_x, alpha_y);
+  const float r_max = safe_sqrtf(amax);
+  const float z_kappa = (amax > 1e-7f) ? safe_sqrtf(amin / amax) : 1.0f;
+  return lookup_table_read_2D(kg,
+                              r_max,
+                              z_kappa,
+                              kernel_data.tables.ggx_aniso_Eavg,
+                              GGX_ANISO_RES_ROUGH,
+                              GGX_ANISO_RES_KAPPA);
 }
 
 /** \} */
@@ -190,10 +320,11 @@ generalized_schlick_setup(const float ior,
   FresnelCoeff tint(reflective_caustics, refractive_caustics);
   tint.transmittance *= transmission_tint;
   return {/* .thin_film = */ thinfilm,
+          /* .exponent = */ -ior,
           /* .tint = */ tint,
           /* .f0 = */ F0_from_ior(ior) * reflection_tint,
           /* .f90 = */ one_spectrum(),
-          /* .exponent = */ -ior};
+          /* .F_ms = */ zero_spectrum()};
 }
 
 /* Beckmann VNDF importance sampling algorithm from:
@@ -441,19 +572,26 @@ generalized_schlick_fresnel(KernelGlobals kg,
 ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
                                                        const ccl_private MicrofacetBsdf *bsdf,
                                                        const float cos_theta_i,
-                                                       ccl_private float *r_cos_theta_t)
+                                                       ccl_private float *r_cos_theta_t,
+                                                       ccl_private Spectrum *r_F_ms = nullptr)
 {
   /* Whether the closure has reflective or transmissive lobes. */
   const bool has_reflection = !CLOSURE_IS_REFRACTION(bsdf->type);
   const bool has_transmission = CLOSURE_IS_GLASS(bsdf->type) || !has_reflection;
 
   FresnelCoeff coeff(has_reflection, has_transmission);
+  if (r_F_ms) {
+    *r_F_ms = zero_spectrum();
+  }
 
   if (bsdf->fresnel_type == MicrofacetFresnel::CONDUCTOR) {
     if (!has_reflection) {
       return {zero_spectrum(), zero_spectrum()};
     }
     ccl_private FresnelConductor *fresnel = (ccl_private FresnelConductor *)bsdf->fresnel;
+    if (r_F_ms) {
+      *r_F_ms = fresnel->F_ms;
+    }
     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
       /* One channel at a time to reduce GPU register pressure. */
       FOREACH_SPECTRUM_CHANNEL (i) {
@@ -481,6 +619,9 @@ ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
      * Essentially, this is the usual Schlick Fresnel with an additional cosI*(1-cosI)^6
      * term which modulates the reflectivity around acos(1/7) degrees (ca. 82°). */
     ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
+    if (r_F_ms) {
+      *r_F_ms = fresnel->F_ms;
+    }
 
     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
       /* Estimate n and k by reinterpreting F0 and F82 as r and g from "Artist Friendly Metallic
@@ -506,10 +647,18 @@ ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
   else if (bsdf->fresnel_type == MicrofacetFresnel::GENERALIZED_SCHLICK) {
     ccl_private FresnelGeneralizedSchlick *fresnel = (ccl_private FresnelGeneralizedSchlick *)
                                                          bsdf->fresnel;
+    if (r_F_ms) {
+      *r_F_ms = fresnel->F_ms;
+    }
     coeff *= generalized_schlick_fresnel(kg, fresnel, bsdf->ior, cos_theta_i, r_cos_theta_t);
   }
   else if (bsdf->fresnel_type == MicrofacetFresnel::NONE) {
     /* No Fresnel used, this is either purely reflective or purely refractive closure. */
+    if (r_F_ms) {
+      *r_F_ms = (bsdf->fresnel != nullptr) ?
+                    ((const ccl_private FresnelConstant *)bsdf->fresnel)->F_ms :
+                    make_spectrum(bsdf->energy_scale);
+    }
     /* Exclude total internal reflection. */
     if (has_transmission && fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t) == 1.0f) {
       coeff.transmittance = zero_spectrum();
@@ -519,6 +668,9 @@ ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
     Spectrum F;
     ccl_private FresnelDielectricTint *fresnel = (ccl_private FresnelDielectricTint *)
                                                      bsdf->fresnel;
+    if (r_F_ms) {
+      *r_F_ms = fresnel->F_ms;
+    }
     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
       FOREACH_SPECTRUM_CHANNEL (i) {
         GET_SPECTRUM_CHANNEL(F, i) = fresnel_iridescence_channel<false>(
@@ -529,10 +681,13 @@ ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
       F = make_spectrum(fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t));
     }
     coeff *= F;
-    coeff *= ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->tint;
+    coeff *= fresnel->tint;
   }
   else {
-    /* Transmissive dielectric. */
+    /* Transmissive dielectric or reflective dielectric coat. */
+    if (r_F_ms) {
+      *r_F_ms = make_spectrum(bsdf->energy_scale);
+    }
     coeff *= fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t);
     kernel_assert(bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC);
   }
@@ -540,10 +695,30 @@ ccl_device_forceinline FresnelCoeff microfacet_fresnel(KernelGlobals kg,
   return coeff;
 }
 
-ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
-                                                      ccl_private MicrofacetBsdf *bsdf,
-                                                      const float3 wi,
-                                                      const Spectrum Fss)
+/* Reciprocal Additive Sinkhorn multi-scattering compensation for reflective GGX:
+ *   f(wi, wo) = (F + F_ms * m(wi) * m(wo)) * f_1(wi, wo)
+ * Sets bsdf->ms_i = m(wi) and returns the multi-scattering color factor F_ms. */
+ccl_device Spectrum microfacet_ggx_preserve_energy_reflective(KernelGlobals kg,
+                                                              ccl_private MicrofacetBsdf *bsdf,
+                                                              const float3 wi,
+                                                              const Spectrum Fss)
+{
+  const float E_avg = lookup_ggx_Eavg(kg, bsdf->alpha_x, bsdf->alpha_y);
+  bsdf->ms_i = lookup_ggx_m(kg, bsdf, wi);
+
+  const Spectrum Fss_clamped = saturate(Fss);
+  const Spectrum denom = max(one_spectrum() - Fss_clamped * (1.0f - E_avg), make_spectrum(1e-5f));
+  /* For MicrofacetFresnel::NONE, one factor of Fss (surface color) is already baked into
+   * bsdf->weight while microfacet_fresnel() returns 1. For all other Fresnel models,
+   * microfacet_fresnel() evaluates F(cos_HI) directly, so F_ms carries Fss^2. */
+  return (bsdf->fresnel_type == MicrofacetFresnel::NONE) ? (Fss * E_avg / denom) :
+                                                           (Fss * Fss * E_avg / denom);
+}
+
+ccl_device void microfacet_ggx_preserve_energy_glass(KernelGlobals kg,
+                                                     ccl_private MicrofacetBsdf *bsdf,
+                                                     const float3 wi,
+                                                     const Spectrum Fss)
 {
   const float mu = dot(wi, bsdf->N);
   const float y = mu_to_y_index(mu);
@@ -551,14 +726,7 @@ ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
 
   float E;
   float E_avg;
-  if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
-      bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
-  {
-    E = lookup_table_read_2D(
-        kg, rough, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
-    E_avg = lookup_table_read(kg, rough, kernel_data.tables.ggx_Eavg, GGX_E_RES_ROUGH);
-  }
-  else if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) {
+  if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) {
     int ofs = kernel_data.tables.ggx_glass_E;
     int avg_ofs = kernel_data.tables.ggx_glass_Eavg;
     float ior = bsdf->ior;
@@ -584,14 +752,7 @@ ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
 
   /* Check if we need to account for extra darkening/saturation due to multi-bounce Fresnel. */
   if (!isequal(Fss, one_spectrum())) {
-    /* Fms here is based on the appendix of "Revisiting Physically Based Shading at Imageworks"
-     * by Christopher Kulla and Alejandro Conty,
-     * with one Fss cancelled out since this is just a multiplier on top of
-     * the single-scattering BSDF, which already contains one bounce of Fresnel. */
     const Spectrum Fms = Fss * E_avg / (one_spectrum() - Fss * (1.0f - E_avg));
-    /* Since we already include the energy compensation in bsdf->energy_scale,
-     * this term is what's needed to make the full BSDF * weight * energy_scale
-     * computation work out to the correct value. */
     const Spectrum darkening = (one_spectrum() + Fms * missing_factor) / bsdf->energy_scale;
     bsdf->weight *= darkening;
     bsdf->sample_weight *= average(darkening);
@@ -615,8 +776,14 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
                                                     const bool eval_reflection,
                                                     const bool eval_transmission)
 {
+  if (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) {
+    return eval_transmission ? one_spectrum() : zero_spectrum();
+  }
+
   const float cos_NI = dot(wi, bsdf->N);
   FresnelCoeff coeff(eval_reflection, eval_transmission);
+  Spectrum F_ms = zero_spectrum();
+  bool computed = false;
 
   /* Use lookup tables for generalized Schlick reflection, otherwise assume smooth surface.
    * Note that even if the reflectance or transmittance would evaluate to zero for
@@ -625,11 +792,7 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
     ccl_private FresnelGeneralizedSchlick *fresnel = (ccl_private FresnelGeneralizedSchlick *)
                                                          bsdf->fresnel;
 
-    if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
-      /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
-       * reflection approximation from the microfacet_fresnel call above in that case. */
-    }
-    else {
+    if (fresnel->thin_film.thickness <= THINFILM_THICKNESS_CUTOFF) {
       const float rough = alpha_to_roughness_index(bsdf->alpha_x, bsdf->alpha_y);
       float s;
       if (fresnel->exponent < 0.0f) {
@@ -657,17 +820,14 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
                                  GGX_GEN_SCHLICK_S_RES_IOR);
       }
       coeff *= fresnel->tint * mix(fresnel->f0, fresnel->f90, s);
-      return coeff.sum();
+      F_ms = fresnel->F_ms;
+      computed = true;
     }
   }
   else if (bsdf->fresnel_type == MicrofacetFresnel::F82_TINT) {
     ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
 
-    if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
-      /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
-       * reflection approximation from the microfacet_fresnel call above in that case. */
-    }
-    else {
+    if (fresnel->thin_film.thickness <= THINFILM_THICKNESS_CUTOFF) {
       const float rough = alpha_to_roughness_index(bsdf->alpha_x, bsdf->alpha_y);
       const float y = mu_to_y_index(cos_NI);
       const float s = lookup_table_read_3D(kg,
@@ -679,19 +839,16 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
                                            GGX_GEN_SCHLICK_S_RES_MU,
                                            GGX_GEN_SCHLICK_S_RES_IOR);
       /* TODO: Precompute B factor term and account for it here. */
-      const Spectrum reflectance = mix(fresnel->f0, one_spectrum(), s) * float(eval_reflection);
-      return reflectance;
+      coeff.reflectance = mix(fresnel->f0, one_spectrum(), s) * float(eval_reflection);
+      coeff.transmittance = zero_spectrum();
+      F_ms = fresnel->F_ms;
+      computed = true;
     }
   }
-  if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT &&
-      ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->thin_film.thickness >
-          THINFILM_THICKNESS_CUTOFF)
-  {
-    /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
-     * reflection approximation from the microfacet_fresnel call above in that case. */
-  }
   else if ((bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC ||
-            bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) &&
+            (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT &&
+             ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->thin_film.thickness <=
+                 THINFILM_THICKNESS_CUTOFF)) &&
            bsdf->ior > 1.0f)
   {
     /* We can re-use the ggx_gen_schlick_ior_s table here, since it's already precomputed for our
@@ -709,8 +866,6 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
                                          GGX_GEN_SCHLICK_IOR_S_RES_IOR);
 
 #if defined(__KERNEL_HIP__)
-    /* Temporary workaround for a HIP compiler bug under Windows in combination with AMD 6800 XT
-     * GPUs */
     const float F = mix(F0_from_ior(bsdf->ior), 1.0f, s);
     coeff.reflectance = make_spectrum(F) * float(eval_reflection);
     coeff.transmittance = make_spectrum(1.0f - F) * float(eval_transmission);
@@ -718,24 +873,30 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
     coeff *= mix(F0_from_ior(bsdf->ior), 1.0f, s);
 #endif
 
-    /* Tinted dielectric. */
     if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) {
-      coeff *= ((ccl_private FresnelDielectricTint *)bsdf->fresnel)->tint;
-      return coeff.sum();
+      ccl_private FresnelDielectricTint *fresnel = (ccl_private FresnelDielectricTint *)
+                                                       bsdf->fresnel;
+      coeff *= fresnel->tint;
+      F_ms = fresnel->F_ms;
     }
-
-    /* Untinted dielectric. */
-    if (CLOSURE_IS_GLASS(bsdf->type)) {
-      return coeff.sum();
+    else {
+      if (!CLOSURE_IS_GLASS(bsdf->type)) {
+        coeff.transmittance = zero_spectrum();
+      }
+      F_ms = make_spectrum(bsdf->energy_scale);
     }
-    return coeff.reflectance;
-  }
-  else if (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) {
-    return eval_transmission ? one_spectrum() : zero_spectrum();
+    computed = true;
   }
 
-  /* Simpler case without the lookup tables. */
-  coeff *= microfacet_fresnel(kg, bsdf, cos_NI, nullptr);
+  if (!computed) {
+    /* Simpler case without the lookup tables (or thin-film fallback). */
+    coeff *= microfacet_fresnel(kg, bsdf, cos_NI, nullptr, &F_ms);
+  }
+
+  if (bsdf->ms_i >= 0.0f && eval_reflection && bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID) {
+    const float E = lookup_ggx_E_for_alphas(kg, bsdf, bsdf->alpha_x, bsdf->alpha_y, wi);
+    coeff.reflectance = coeff.reflectance * E + F_ms * (1.0f - E);
+  }
 
   return coeff.sum();
 }
@@ -875,9 +1036,12 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
 
   /* Compute Fresnel coefficients. */
   const float cos_HI = dot(H, wi);
-  const FresnelCoeff coeff = microfacet_fresnel(kg, bsdf, cos_HI, nullptr);
+  const bool use_sinkhorn = (m_type == MicrofacetType::GGX) && (bsdf->ms_i >= 0.0f);
+  Spectrum F_ms = zero_spectrum();
+  const FresnelCoeff coeff = microfacet_fresnel(
+      kg, bsdf, cos_HI, nullptr, use_sinkhorn ? &F_ms : nullptr);
 
-  if (iszero(coeff)) {
+  if (iszero(coeff) && (!use_sinkhorn || is_zero(F_ms))) {
     return zero_spectrum();
   }
 
@@ -885,6 +1049,7 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
   float D;
   float lambdaI;
   float lambdaO;
+  float3 local_O = zero_float3();
 
   if (alpha_x == alpha_y) {
     /* Isotropic. */
@@ -901,7 +1066,7 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
 
     const float3 local_H = make_float3(dot(X, H), dot(Y, H), cos_NH);
     const float3 local_I = make_float3(dot(X, wi), dot(Y, wi), cos_NI);
-    const float3 local_O = make_float3(dot(X, wo), dot(Y, wo), cos_NO);
+    local_O = make_float3(dot(X, wo), dot(Y, wo), cos_NO);
 
     D = bsdf_aniso_D<m_type>(alpha_x, alpha_y, local_H);
 
@@ -912,6 +1077,20 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
   const float common = D / cos_NI *
                        (is_transmission ? sqr(bsdf->ior * inv_len_H) * fabsf(cos_HI * dot(H, wo)) :
                                           0.25f);
+
+  if (use_sinkhorn) {
+    *pdf = common / (1.0f + lambdaI);
+    const float m_o = (alpha_x == alpha_y) ?
+                          lookup_table_read_2D(kg,
+                                               safe_sqrtf(alpha_x),
+                                               mu_to_y_index(cos_NO),
+                                               kernel_data.tables.ggx_m,
+                                               GGX_M_RES_ROUGH,
+                                               GGX_M_RES_MU) :
+                          lookup_ggx_aniso_4D(
+                              kg, alpha_x, alpha_y, local_O, kernel_data.tables.ggx_aniso_m);
+    return (coeff.reflectance + F_ms * (bsdf->ms_i * m_o)) * common / (1.0f + lambdaO + lambdaI);
+  }
 
   const float pdf_reflect = average(coeff.reflectance) / average(coeff.sum());
   const float lobe_pdf = is_transmission ? 1.0f - pdf_reflect : pdf_reflect;
@@ -981,15 +1160,19 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
   /* The angle between the half vector and the refracted ray. Not used when sampling reflection. */
   float cos_HO;
   /* Compute Fresnel coefficients. */
-  const FresnelCoeff coeff = microfacet_fresnel(kg, bsdf, cos_HI, &cos_HO);
+  const bool use_sinkhorn = (m_type == MicrofacetType::GGX) && (bsdf->ms_i >= 0.0f);
+  Spectrum F_ms = zero_spectrum();
+  const FresnelCoeff coeff = microfacet_fresnel(
+      kg, bsdf, cos_HI, &cos_HO, use_sinkhorn ? &F_ms : nullptr);
 
-  if (iszero(coeff)) {
+  if (iszero(coeff) && (!use_sinkhorn || is_zero(F_ms))) {
     return LABEL_NONE;
   }
 
   /* Decide between refraction and reflection based on the energy. */
-  const float pdf_reflect = average(coeff.reflectance) / average(coeff.sum());
-  const bool do_refract = (rand.z >= pdf_reflect);
+  const float pdf_reflect = use_sinkhorn ? 1.0f :
+                                           (average(coeff.reflectance) / average(coeff.sum()));
+  const bool do_refract = (!use_sinkhorn) && (rand.z >= pdf_reflect);
 
   /* Compute actual reflected or refracted direction. */
   *wo = do_refract ? refract_angle(wi, H, cos_HO, m_inv_eta) : 2.0f * cos_HI * H - wi;
@@ -1026,12 +1209,12 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
     float D;
     float lambdaI;
     float lambdaO;
+    float3 local_O = zero_float3();
 
     if (alpha_x == alpha_y) {
       /* Isotropic. */
       const float alpha2 = alpha_x * alpha_y;
       const float cos_NH = local_H.z;
-      const float cos_NO = dot(N, *wo);
 
       D = bsdf_D<m_type>(alpha2, cos_NH);
       lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
@@ -1039,12 +1222,25 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
     }
     else {
       /* Anisotropic. */
-      const float3 local_O = make_float3(dot(X, *wo), dot(Y, *wo), cos_NO);
+      local_O = make_float3(dot(X, *wo), dot(Y, *wo), cos_NO);
 
       D = bsdf_aniso_D<m_type>(alpha_x, alpha_y, local_H);
 
       lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
       lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
+    }
+
+    if (use_sinkhorn) {
+      const float m_o = (alpha_x == alpha_y) ?
+                            lookup_table_read_2D(kg,
+                                                 safe_sqrtf(alpha_x),
+                                                 mu_to_y_index(cos_NO),
+                                                 kernel_data.tables.ggx_m,
+                                                 GGX_M_RES_ROUGH,
+                                                 GGX_M_RES_MU) :
+                            lookup_ggx_aniso_4D(
+                                kg, alpha_x, alpha_y, local_O, kernel_data.tables.ggx_aniso_m);
+      *eval += F_ms * (bsdf->ms_i * m_o);
     }
 
     const float common = D / cos_NI *
@@ -1071,13 +1267,15 @@ ccl_device void bsdf_microfacet_setup_fresnel_conductor(KernelGlobals kg,
                                                         ccl_private FresnelConductor *fresnel,
                                                         const bool preserve_energy)
 {
+  fresnel->F_ms = zero_spectrum();
   bsdf->fresnel_type = MicrofacetFresnel::CONDUCTOR;
   bsdf->fresnel = fresnel;
-  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 
   if (preserve_energy) {
-    microfacet_ggx_preserve_energy(kg, bsdf, wi, fresnel_conductor_Fss(fresnel->ior));
+    fresnel->F_ms = microfacet_ggx_preserve_energy_reflective(
+        kg, bsdf, wi, fresnel_conductor_Fss(fresnel->ior));
   }
+  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 }
 
 ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
@@ -1088,9 +1286,9 @@ ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
     const bool preserve_energy)
 {
   fresnel->f0 = saturate(fresnel->f0);
+  fresnel->F_ms = zero_spectrum();
   bsdf->fresnel_type = MicrofacetFresnel::GENERALIZED_SCHLICK;
   bsdf->fresnel = fresnel;
-  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 
   if (preserve_energy) {
     Spectrum Fss = one_spectrum();
@@ -1099,8 +1297,8 @@ ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
       float s;
       if (fresnel->exponent < 0.0f) {
         const float F0 = F0_from_ior(bsdf->ior);
-        const float Fss = fresnel_dielectric_Fss(bsdf->ior);
-        s = saturatef(inverse_lerp(F0, 1.0f, Fss));
+        const float Fss_d = fresnel_dielectric_Fss(bsdf->ior);
+        s = saturatef(inverse_lerp(F0, 1.0f, Fss_d));
       }
       else {
         /* Integral of 2*cosI * (1 - cosI)^exponent over 0...1. */
@@ -1115,8 +1313,14 @@ ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
       Fss = fresnel->tint.transmittance;
     }
 
-    microfacet_ggx_preserve_energy(kg, bsdf, wi, Fss);
+    if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID) {
+      fresnel->F_ms = microfacet_ggx_preserve_energy_reflective(kg, bsdf, wi, Fss);
+    }
+    else {
+      microfacet_ggx_preserve_energy_glass(kg, bsdf, wi, Fss);
+    }
   }
+  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 }
 
 ccl_device void bsdf_microfacet_setup_fresnel_f82_tint(KernelGlobals kg,
@@ -1132,17 +1336,20 @@ ccl_device void bsdf_microfacet_setup_fresnel_f82_tint(KernelGlobals kg,
   else {
     fresnel->b = fresnel_f82tint_B(fresnel->f0, f82_tint);
   }
+  fresnel->F_ms = zero_spectrum();
 
   bsdf->fresnel_type = MicrofacetFresnel::F82_TINT;
   bsdf->fresnel = fresnel;
-  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 
   if (preserve_energy) {
-    microfacet_ggx_preserve_energy(kg, bsdf, wi, fresnel_f82_Fss(fresnel->f0, fresnel->b));
+    fresnel->F_ms = microfacet_ggx_preserve_energy_reflective(
+        kg, bsdf, wi, fresnel_f82_Fss(fresnel->f0, fresnel->b));
   }
+  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 }
 
 ccl_device void bsdf_microfacet_setup_fresnel_constant(KernelGlobals kg,
+                                                       ccl_private ShaderData *sd,
                                                        ccl_private MicrofacetBsdf *bsdf,
                                                        const float3 wi,
                                                        const Spectrum color)
@@ -1152,7 +1359,35 @@ ccl_device void bsdf_microfacet_setup_fresnel_constant(KernelGlobals kg,
   kernel_assert(bsdf->fresnel_type == MicrofacetFresnel::NONE ||
                 bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC);
 
-  microfacet_ggx_preserve_energy(kg, bsdf, wi, color);
+  if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) {
+    microfacet_ggx_preserve_energy_glass(kg, bsdf, wi, color);
+    return;
+  }
+
+  const Spectrum F_ms = microfacet_ggx_preserve_energy_reflective(kg, bsdf, wi, color);
+  const float avg = average(F_ms);
+  if (sd != nullptr && sd->num_closure_left > 0 && !isequal(F_ms, make_spectrum(avg))) {
+    ccl_private FresnelConstant *fc = (ccl_private FresnelConstant *)closure_alloc_extra(
+        sd, sizeof(FresnelConstant));
+    if (fc != nullptr) {
+      fc->F_ms = F_ms;
+      bsdf->fresnel = fc;
+      bsdf->energy_scale = 1.0f;
+    }
+    else {
+      bsdf->fresnel = nullptr;
+      bsdf->energy_scale = avg;
+    }
+  }
+  else {
+    bsdf->fresnel = nullptr;
+    bsdf->energy_scale = avg;
+  }
+
+  if (!isequal(color, one_spectrum())) {
+    const float E = lookup_ggx_E_for_alphas(kg, bsdf, bsdf->alpha_x, bsdf->alpha_y, wi);
+    bsdf->sample_weight *= average(make_spectrum(E) + F_ms * (1.0f - E));
+  }
 }
 
 ccl_device void bsdf_microfacet_setup_fresnel_dielectric(KernelGlobals kg,
@@ -1160,10 +1395,17 @@ ccl_device void bsdf_microfacet_setup_fresnel_dielectric(KernelGlobals kg,
                                                          const float3 wi)
 {
   bsdf->fresnel_type = MicrofacetFresnel::DIELECTRIC;
-  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 
   const float Fss = fresnel_dielectric_Fss(bsdf->ior);
-  microfacet_ggx_preserve_energy(kg, bsdf, wi, make_spectrum(Fss));
+  if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID) {
+    const Spectrum F_ms = microfacet_ggx_preserve_energy_reflective(
+        kg, bsdf, wi, make_spectrum(Fss));
+    bsdf->energy_scale = average(F_ms);
+  }
+  else {
+    microfacet_ggx_preserve_energy_glass(kg, bsdf, wi, make_spectrum(Fss));
+  }
+  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
 }
 
 /* GGX microfacet with Smith shadow-masking from:
@@ -1183,7 +1425,9 @@ ccl_device int bsdf_microfacet_ggx_setup(ccl_private MicrofacetBsdf *bsdf)
   bsdf->alpha_y = saturatef(bsdf->alpha_y);
 
   bsdf->fresnel_type = MicrofacetFresnel::NONE;
+  bsdf->fresnel = nullptr;
   bsdf->energy_scale = 1.0f;
+  bsdf->ms_i = -1.0f;
   bsdf->type = CLOSURE_BSDF_MICROFACET_GGX_ID;
 
   return SR_BSDF | bsdf_microfacet_eval_flag(bsdf);
@@ -1195,7 +1439,9 @@ ccl_device int bsdf_microfacet_ggx_refraction_setup(ccl_private MicrofacetBsdf *
   bsdf->alpha_y = saturatef(bsdf->alpha_y);
 
   bsdf->fresnel_type = MicrofacetFresnel::NONE;
+  bsdf->fresnel = nullptr;
   bsdf->energy_scale = 1.0f;
+  bsdf->ms_i = -1.0f;
   bsdf->type = CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID;
 
   return SR_BSDF | SR_BSDF_HAS_TRANSMISSION | bsdf_microfacet_eval_flag(bsdf);
@@ -1207,7 +1453,9 @@ ccl_device int bsdf_microfacet_ggx_glass_setup(ccl_private MicrofacetBsdf *bsdf)
   bsdf->alpha_y = saturatef(bsdf->alpha_y);
 
   bsdf->fresnel_type = MicrofacetFresnel::DIELECTRIC;
+  bsdf->fresnel = nullptr;
   bsdf->energy_scale = 1.0f;
+  bsdf->ms_i = -1.0f;
   bsdf->type = CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID;
 
   return SR_BSDF | SR_BSDF_HAS_TRANSMISSION | bsdf_microfacet_eval_flag(bsdf);
@@ -1249,10 +1497,10 @@ ccl_device_inline void bsdf_microfacet_lookup_3d_E_pair(KernelGlobals kg,
  * regularization: alpha_eff = min(1, sqrt(alpha^2 + reg_alpha_sq)), rescaling microfacet
  * energy_scale by E(alpha_old, mu) / E(alpha_eff, mu) so mollification does not
  * artificially darken regularized glossy/glass/refraction bounces. */
-ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
-                                                  const ccl_private ShaderData *sd,
-                                                  ccl_private ShaderClosure *sc,
-                                                  const float reg_alpha_sq)
+ccl_device void bsdf_microfacet_regularize(KernelGlobals kg,
+                                           const ccl_private ShaderData *sd,
+                                           ccl_private ShaderClosure *sc,
+                                           const float reg_alpha_sq)
 {
   ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)sc;
 
@@ -1265,6 +1513,23 @@ ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
     return;
   }
 
+  if ((bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
+       bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) &&
+      bsdf->ms_i >= 0.0f)
+  {
+    /* Additive Sinkhorn Multi-GGX conserves energy at every (alpha_x, alpha_y),
+     * so simply update the alphas and recompute the cached m(wi) factor. */
+    bsdf->alpha_x = new_ax;
+    bsdf->alpha_y = new_ay;
+    const float3 reg_wi = (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) ?
+                              reflect(sd->wi, bsdf->N) :
+                              sd->wi;
+    if (dot(reg_wi, bsdf->N) > 0.0f) {
+      bsdf->ms_i = lookup_ggx_m(kg, bsdf, reg_wi);
+    }
+    return;
+  }
+
   if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
       bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
       bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
@@ -1273,9 +1538,10 @@ ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
       bsdf->type == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
       bsdf->type == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID)
   {
-    const float mu = (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) ?
-                         dot(sd->wi, -bsdf->N) :
-                         dot(sd->wi, bsdf->N);
+    const float3 reg_wi = (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) ?
+                              reflect(sd->wi, bsdf->N) :
+                              sd->wi;
+    const float mu = dot(reg_wi, bsdf->N);
     if (mu > 0.0f) {
       const float y = mu_to_y_index(mu);
       const float rough_old = alpha_to_roughness_index(old_ax, old_ay);
@@ -1287,10 +1553,8 @@ ccl_device_inline void bsdf_microfacet_regularize(KernelGlobals kg,
       if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
           bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
       {
-        E_old = lookup_table_read_2D(
-            kg, rough_old, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
-        E_new = lookup_table_read_2D(
-            kg, rough_new, y, kernel_data.tables.ggx_E, GGX_E_RES_ROUGH, GGX_E_RES_MU);
+        E_old = lookup_ggx_E_for_alphas(kg, bsdf, old_ax, old_ay, reg_wi);
+        E_new = lookup_ggx_E_for_alphas(kg, bsdf, new_ax, new_ay, reg_wi);
       }
       else if (bsdf->type == CLOSURE_BSDF_MICROFACET_BECKMANN_ID) {
         E_old = lookup_table_read_2D(kg,
@@ -1387,7 +1651,8 @@ ccl_device Spectrum bsdf_microfacet_ggx_eval(KernelGlobals kg,
                                              ccl_private float *pdf)
 {
   const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
-  return bsdf->energy_scale * bsdf_microfacet_eval<MicrofacetType::GGX>(kg, sc, wi, wo, pdf);
+  const Spectrum eval = bsdf_microfacet_eval<MicrofacetType::GGX>(kg, sc, wi, wo, pdf);
+  return (bsdf->ms_i >= 0.0f) ? eval : (bsdf->energy_scale * eval);
 }
 
 ccl_device int bsdf_microfacet_ggx_sample(KernelGlobals kg,
@@ -1403,8 +1668,9 @@ ccl_device int bsdf_microfacet_ggx_sample(KernelGlobals kg,
 {
   const int label = bsdf_microfacet_sample<MicrofacetType::GGX>(
       kg, sc, Ng, wi, rand, eval, wo, pdf, sampled_roughness, eta);
-  if (label != LABEL_NONE) {
-    *eval *= ((const ccl_private MicrofacetBsdf *)sc)->energy_scale;
+  const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+  if (label != LABEL_NONE && bsdf->ms_i < 0.0f) {
+    *eval *= bsdf->energy_scale;
   }
   return label;
 }
@@ -1420,7 +1686,9 @@ ccl_device int bsdf_microfacet_beckmann_setup(ccl_private MicrofacetBsdf *bsdf)
   bsdf->alpha_y = saturatef(bsdf->alpha_y);
 
   bsdf->fresnel_type = MicrofacetFresnel::NONE;
+  bsdf->fresnel = nullptr;
   bsdf->energy_scale = 1.0f;
+  bsdf->ms_i = -1.0f;
   bsdf->type = CLOSURE_BSDF_MICROFACET_BECKMANN_ID;
 
   return SR_BSDF | bsdf_microfacet_eval_flag(bsdf);
@@ -1432,7 +1700,9 @@ ccl_device int bsdf_microfacet_beckmann_refraction_setup(ccl_private MicrofacetB
   bsdf->alpha_y = saturatef(bsdf->alpha_y);
 
   bsdf->fresnel_type = MicrofacetFresnel::NONE;
+  bsdf->fresnel = nullptr;
   bsdf->energy_scale = 1.0f;
+  bsdf->ms_i = -1.0f;
   bsdf->type = CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID;
 
   return SR_BSDF | SR_BSDF_HAS_TRANSMISSION | bsdf_microfacet_eval_flag(bsdf);
@@ -1444,7 +1714,9 @@ ccl_device int bsdf_microfacet_beckmann_glass_setup(ccl_private MicrofacetBsdf *
   bsdf->alpha_y = saturatef(bsdf->alpha_y);
 
   bsdf->fresnel_type = MicrofacetFresnel::DIELECTRIC;
+  bsdf->fresnel = nullptr;
   bsdf->energy_scale = 1.0f;
+  bsdf->ms_i = -1.0f;
   bsdf->type = CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID;
 
   return SR_BSDF | SR_BSDF_HAS_TRANSMISSION | bsdf_microfacet_eval_flag(bsdf);
@@ -1502,25 +1774,29 @@ ccl_device void bsdf_dielectric_tint_setup(KernelGlobals kg,
                                       bsdf_microfacet_ggx_setup(bsdf);
   }
 
+  fresnel->F_ms = zero_spectrum();
   bsdf->fresnel_type = MicrofacetFresnel::DIELECTRIC_TINT;
   bsdf->fresnel = fresnel;
+
+  if (preserve_energy) {
+    Spectrum Fss;
+    if (has_transmission) {
+      /* Assume that the transmissive tint makes up most of the overall color. */
+      Fss = fresnel->tint.transmittance;
+    }
+    else {
+      /* For purely reflective closures, use the reflection component. */
+      Fss = fresnel_dielectric_Fss(bsdf->ior) * fresnel->tint.reflectance;
+    }
+
+    if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID) {
+      fresnel->F_ms = microfacet_ggx_preserve_energy_reflective(kg, bsdf, sd->wi, Fss);
+    }
+    else {
+      microfacet_ggx_preserve_energy_glass(kg, bsdf, sd->wi, Fss);
+    }
+  }
   bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, sd->wi, bsdf, true, true));
-
-  if (!preserve_energy) {
-    return;
-  }
-
-  Spectrum Fss;
-  if (has_transmission) {
-    /* Assume that the transmissive tint makes up most of the overall color. */
-    Fss = fresnel->tint.transmittance;
-  }
-  else {
-    /* For purely reflective closures, use the reflection component. */
-    Fss = fresnel_dielectric_Fss(bsdf->ior) * fresnel->tint.reflectance;
-  }
-
-  microfacet_ggx_preserve_energy(kg, bsdf, sd->wi, Fss);
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -1598,7 +1874,7 @@ ccl_device_inline void bsdf_thin_glass_reflection_setup(KernelGlobals kg,
     bsdf->alpha_x = bsdf->alpha_y = alpha;
     bsdf->ior = 1.0f;
     sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
-    bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, color);
+    bsdf_microfacet_setup_fresnel_constant(kg, sd, bsdf, sd->wi, color);
   }
 }
 
@@ -1643,10 +1919,12 @@ ccl_device_inline void bsdf_thin_glass_transmission_setup(KernelGlobals kg,
     bsdf->alpha_x = bsdf->alpha_y = transmission_alpha;
     bsdf->ior = 1.0f;
     bsdf->fresnel_type = MicrofacetFresnel::NONE;
+    bsdf->fresnel = nullptr;
     bsdf->energy_scale = 1.0f;
+    bsdf->ms_i = -1.0f;
     bsdf->type = CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID;
     sd->runtime_flag |= (SR_BSDF | SR_BSDF_HAS_TRANSMISSION | bsdf_microfacet_eval_flag(bsdf));
-    bsdf_microfacet_setup_fresnel_constant(kg, bsdf, reflect(sd->wi, N), one_spectrum());
+    bsdf_microfacet_setup_fresnel_constant(kg, sd, bsdf, reflect(sd->wi, N), one_spectrum());
   }
 }
 

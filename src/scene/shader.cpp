@@ -768,6 +768,10 @@ void ShaderManager::device_update_common(Device * /*device*/,
   KernelTables *ktables = &dscene->data.tables;
   ktables->ggx_E = ensure_bsdf_table(dscene, scene, table_ggx_E);
   ktables->ggx_Eavg = ensure_bsdf_table(dscene, scene, table_ggx_Eavg);
+  ktables->ggx_m = ensure_bsdf_table(dscene, scene, table_ggx_m);
+  ktables->ggx_aniso_m = ensure_bsdf_table(dscene, scene, table_ggx_aniso_m);
+  ktables->ggx_aniso_E = ensure_bsdf_table(dscene, scene, table_ggx_aniso_E);
+  ktables->ggx_aniso_Eavg = ensure_bsdf_table(dscene, scene, table_ggx_aniso_Eavg);
   ktables->ggx_glass_E = ensure_bsdf_table(dscene, scene, table_ggx_glass_E);
   ktables->ggx_glass_Eavg = ensure_bsdf_table(dscene, scene, table_ggx_glass_Eavg);
   ktables->ggx_glass_inv_E = ensure_bsdf_table(dscene, scene, table_ggx_glass_inv_E);

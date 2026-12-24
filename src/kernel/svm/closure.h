@@ -661,7 +661,7 @@ ccl_device
         sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
         if (type == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID) {
           const Spectrum color = max(rgb_to_spectrum(stack_load(stack, bsdf_data.color)), black);
-          bsdf_microfacet_setup_fresnel_constant(kg, bsdf, sd->wi, color);
+          bsdf_microfacet_setup_fresnel_constant(kg, sd, bsdf, sd->wi, color);
         }
       }
 

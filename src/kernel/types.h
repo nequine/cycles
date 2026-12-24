@@ -1531,6 +1531,10 @@ struct KernelTables {
   int filter_table_offset;
   int ggx_E;
   int ggx_Eavg;
+  int ggx_m;
+  int ggx_aniso_m;
+  int ggx_aniso_E;
+  int ggx_aniso_Eavg;
   int ggx_glass_E;
   int ggx_glass_Eavg;
   int ggx_glass_inv_E;
@@ -1547,7 +1551,7 @@ struct KernelTables {
   int beckmann_refraction_E;
   int beckmann_refraction_inv_E;
   int ashikhmin_shirley_E;
-  int pad2;
+  int pad;
 };
 static_assert_align(KernelTables, 16);
 
