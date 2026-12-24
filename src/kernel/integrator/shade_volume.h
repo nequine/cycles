@@ -2391,8 +2391,9 @@ ccl_device void volume_integrate_step_scattering(
   }
 
   /* Progressive monotonic majorant/minorant refinement (Misso et al. 2023):
-   * Gated per-octree on VOLUME_DECOMP_PROGRESSIVE (KERNEL_VOLUME_OCTREE_PROGRESSIVE) so OpenVDB
-   * octrees never trigger non-bounding weight-window bias. */
+   * Enabled on all heterogeneous octrees (procedural and OpenVDB) when progressive majorants are
+   * active, guaranteeing unbiased signed null-scattering and lock-free atomic leaf refinement
+   * whenever finite Sobol probes or cubic filter overshoot underestimate sigma_t. */
   if (is_progressive && has_shader) {
     const Spectrum obs = max(coeff.sigma_t, coeff.emission);
     const bool max_overshoot = reduce_min(octree.sigma.max - obs) < 0.0f;

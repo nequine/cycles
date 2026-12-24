@@ -1439,7 +1439,10 @@ void VolumeManager::flatten_octree(DeviceScene *dscene, const Scene *scene) cons
     kroots[root_index].translation = -root->bbox.min * scale + 1.0f;
 
     extract_volume_control_medium(scene, entry.object, entry.shader, kroots[root_index]);
-    if (octree->is_progressive_procedural()) {
+    if (octree->is_progressive_procedural() ||
+        (scene->integrator->get_use_progressive_volume_majorants() &&
+         !VolumeManager::is_homogeneous_volume(entry.object, entry.shader)))
+    {
       kroots[root_index].control_flags |= KERNEL_VOLUME_OCTREE_PROGRESSIVE;
     }
 
