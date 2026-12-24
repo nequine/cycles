@@ -509,7 +509,13 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
 
   if (layer_albedo != nullptr) {
     if (has_reflection && !has_transmission) {
-      *layer_albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);
+      if (closure->per_channel_layer_albedo) {
+        *layer_albedo = bsdf->weight *
+                        bsdf_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf, true, false);
+      }
+      else {
+        *layer_albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);
+      }
     }
     else {
       *layer_albedo = one_float3();

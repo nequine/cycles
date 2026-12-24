@@ -1,0 +1,322 @@
+#include "stdcycles.h"
+
+#include "node_fresnel.h"
+#include "node_math.h"
+
+#define OPENPBR_EPS 1e-5
+#define OPENPBR_THINFILM_THICKNESS_CUTOFF 0.1
+
+float openpbr_saturate(float x)
+{
+  return clamp(x, 0.0, 1.0);
+}
+
+color openpbr_saturate(color x)
+{
+  return clamp(x, color(0.0), color(1.0));
+}
+
+float openpbr_weight_cutoff(float weight)
+{
+  return (weight > OPENPBR_EPS) ? weight : 0.0;
+}
+
+normal openpbr_safe_normal(normal n, normal fallback)
+{
+  float length_squared = dot(n, n);
+  return (length_squared > 1e-20) ? n / sqrt(length_squared) : fallback;
+}
+
+float openpbr_modulate_ior(float ior, float weight)
+{
+  if (weight == 1.0) {
+    return ior;
+  }
+
+  float modulated_ior = ior_from_F0(weight * F0_from_ior(ior));
+  return (ior < 1.0) ? 1.0 / modulated_ior : modulated_ior;
+}
+
+float openpbr_specular_ior(float ior, float weight, float coat_weight, float coat_ior)
+{
+  float adjusted_ior = ior;
+  if (coat_weight > 0.0) {
+    /* Fixing the ratio compensates for total internal reflection below the coat. */
+    float tir_fixed_ratio = (coat_ior > adjusted_ior) ? (coat_ior / adjusted_ior) :
+                                                        (adjusted_ior / coat_ior);
+    adjusted_ior += (tir_fixed_ratio - adjusted_ior) * coat_weight;
+  }
+  return openpbr_modulate_ior(adjusted_ior, weight);
+}
+
+float openpbr_apply_coat_roughening(float roughness, float coat_roughness, float coat_weight)
+{
+  if (coat_weight > 0.0 && coat_roughness > 0.0) {
+    /* OpenPBR Surface Specification v1.1, Eq. (73). */
+    float min_coated_roughness = min(
+        1.0, pow(sqr(sqr(roughness)) + 2.0 * sqr(sqr(coat_roughness)), 0.25));
+    return roughness + (min_coated_roughness - roughness) * coat_weight;
+  }
+  return roughness;
+}
+
+shader node_open_pbr_bsdf(float BaseWeight = 1.0,
+                          color BaseColor = color(0.8),
+                          float BaseMetalness = 0.0,
+                          float BaseDiffuseRoughness = 0.0,
+                          float SpecularWeight = 1.0,
+                          color SpecularColor = color(1.0),
+                          float SpecularRoughness = 0.3,
+                          float SpecularRoughnessAnisotropy = 0.0,
+                          float SpecularIOR = 1.5,
+                          float TransmissionWeight = 0.0,
+                          color TransmissionColor = color(1.0),
+                          float TransmissionDepth = 0.0,
+                          color TransmissionScatter = color(0.0),
+                          float TransmissionScatterAnisotropy = 0.0,
+                          float TransmissionDispersionScale = 0.0,
+                          float TransmissionDispersionAbbeNumber = 20.0,
+                          float SubsurfaceWeight = 0.0,
+                          color SubsurfaceColor = color(0.8),
+                          float SubsurfaceRadius = 1.0,
+                          color SubsurfaceRadiusScale = color(1.0, 0.5, 0.25),
+                          float SubsurfaceScatterAnisotropy = 0.0,
+                          float CoatWeight = 0.0,
+                          color CoatColor = color(1.0),
+                          float CoatRoughness = 0.0,
+                          float CoatRoughnessAnisotropy = 0.0,
+                          float CoatIOR = 1.6,
+                          float CoatDarkening = 1.0,
+                          float FuzzWeight = 0.0,
+                          color FuzzColor = color(1.0),
+                          float FuzzRoughness = 0.5,
+                          float EmissionLuminance = 0.0,
+                          color EmissionColor = color(1.0),
+                          float ThinFilmWeight = 0.0,
+                          float ThinFilmThickness = 0.5,
+                          float ThinFilmIOR = 1.4,
+                          float GeometryOpacity = 1.0,
+                          int GeometryThinWalled = 0,
+                          normal GeometryNormal = N,
+                          normal GeometryTangent = vector(0.0),
+                          normal GeometryCoatNormal = N,
+                          normal GeometryCoatTangent = vector(0.0),
+                          output closure color BSDF = 0)
+{
+  /* Base. */
+  float base_weight = openpbr_weight_cutoff(openpbr_saturate(BaseWeight));
+  color base_color = openpbr_saturate(BaseColor) * base_weight;
+  color clamped_base_color = min(base_color, color(1.0));
+  float metallic = openpbr_weight_cutoff(openpbr_saturate(BaseMetalness));
+  float diffuse_roughness = openpbr_saturate(BaseDiffuseRoughness);
+
+  /* Specular and coat coupling. Coat darkening and coat anisotropy are Phase 2. */
+  float specular_weight = openpbr_weight_cutoff(max(SpecularWeight, 0.0));
+  color specular_color = openpbr_saturate(SpecularColor);
+  float anisotropy = openpbr_saturate(SpecularRoughnessAnisotropy);
+  float coat_weight = openpbr_weight_cutoff(openpbr_saturate(CoatWeight));
+  color coat_color = openpbr_saturate(CoatColor);
+  float coat_roughness = openpbr_saturate(CoatRoughness);
+  float coat_ior = max(CoatIOR, 1.0);
+  float roughness = openpbr_apply_coat_roughening(
+      openpbr_saturate(SpecularRoughness), coat_roughness, coat_weight);
+  float eta = openpbr_specular_ior(
+      max(SpecularIOR, OPENPBR_EPS), specular_weight, coat_weight, coat_ior);
+  float f0 = F0_from_ior(eta);
+
+  /* OpenPBR thickness is in micrometers; Cycles closures use nanometers. The local
+   * FresnelThinFilm structure has no weight field, so Phase 1 approximates the film
+   * weight by scaling thickness instead of mixing separate film/no-film closures. */
+  float thinfilm_weight = openpbr_weight_cutoff(openpbr_saturate(ThinFilmWeight));
+  float thinfilm_thickness = max(ThinFilmThickness, 0.0) * 1000.0 * thinfilm_weight;
+  float thinfilm_ior = (thinfilm_thickness > OPENPBR_THINFILM_THICKNESS_CUTOFF) ?
+                           max(ThinFilmIOR, OPENPBR_EPS) :
+                           0.0;
+
+  /* Transmission depth/scatter and their anisotropy are deferred to Phase 2. */
+  float transmission_weight = openpbr_weight_cutoff(openpbr_saturate(TransmissionWeight));
+  color transmission_color = openpbr_saturate(TransmissionColor);
+
+  /* Subsurface. */
+  float subsurface_weight = openpbr_weight_cutoff(openpbr_saturate(SubsurfaceWeight));
+  color subsurface_color = openpbr_saturate(SubsurfaceColor);
+  float subsurface_anisotropy = clamp(SubsurfaceScatterAnisotropy, -1.0, 1.0);
+  float subsurface_radius = max(SubsurfaceRadius, 0.0);
+  color subsurface_radius_scale = openpbr_saturate(SubsurfaceRadiusScale);
+  vector subsurface_radius_vector = vector(subsurface_radius * subsurface_radius_scale[0],
+                                           subsurface_radius * subsurface_radius_scale[1],
+                                           subsurface_radius * subsurface_radius_scale[2]);
+
+  /* Fuzz and emission. */
+  float fuzz_weight = openpbr_weight_cutoff(openpbr_saturate(FuzzWeight));
+  color fuzz_color = openpbr_saturate(FuzzColor);
+  float fuzz_roughness = openpbr_saturate(FuzzRoughness);
+  float emission_luminance = max(EmissionLuminance, 0.0);
+  color emission_color = max(EmissionColor, color(0.0));
+
+  /* Geometry. The host automatically links unlinked normal/tangent sockets. Zero
+   * tangents are intentional: anisotropy is ignored when no valid basis exists. */
+  normal shading_N = openpbr_safe_normal(GeometryNormal, N);
+  normal coat_N = openpbr_safe_normal(GeometryCoatNormal, shading_N);
+  int thin_wall = GeometryThinWalled != 0;
+  int is_backfacing = backfacing();
+
+  float alpha_x = sqr(roughness);
+  float alpha_y = sqr(roughness);
+  vector T = vector(0.0);
+  vector candidate_T = GeometryTangent;
+  vector tangent_cross = cross(shading_N, candidate_T);
+  if (anisotropy > 0.0 && dot(tangent_cross, tangent_cross) > 1e-12 &&
+      alpha_x * alpha_y > 2e-10)
+  {
+    T = candidate_T;
+    /* OpenPBR Surface Specification v1.1, Eq. (20). */
+    alpha_x *= sqrt(2.0 / (1.0 + sqr(1.0 - anisotropy)));
+    alpha_y = (1.0 - anisotropy) * alpha_x;
+    alpha_x = max(alpha_x, 1.5e-5);
+    alpha_y = max(alpha_y, 1.5e-5);
+  }
+
+  /* Diffuse base. */
+  if (base_weight > 0.0) {
+    if (diffuse_roughness < OPENPBR_EPS) {
+      BSDF = base_color * diffuse(shading_N);
+    }
+    else {
+      BSDF = oren_nayar_diffuse_bsdf(shading_N, base_color, diffuse_roughness);
+    }
+  }
+
+  /* Subsurface base, horizontally mixed with diffuse. */
+  if (subsurface_weight > 0.0) {
+    closure color SubsurfBSDF = 0;
+    if (thin_wall) {
+      SubsurfBSDF = thin_subsurface(shading_N,
+                                    vector(0.0),
+                                    subsurface_color,
+                                    subsurface_anisotropy,
+                                    diffuse_roughness);
+    }
+    else {
+      SubsurfBSDF = bssrdf("random_walk",
+                           shading_N,
+                           max(subsurface_radius_vector, vector(0.0)),
+                           subsurface_color,
+                           "roughness",
+                           1.0,
+                           "ior",
+                           1.4,
+                           "anisotropy",
+                           subsurface_anisotropy);
+    }
+    BSDF = mix(subsurface_color * SubsurfBSDF, BSDF, 1.0 - subsurface_weight);
+  }
+
+  /* Opaque dielectric specular layer. The local OSL closure implicitly inverts IOR
+   * on backfaces; pre-invert here because this is a layer over an opaque slab, as
+   * in the local Principled shader. */
+  if (eta != 1.0 || thinfilm_thickness > OPENPBR_THINFILM_THICKNESS_CUTOFF) {
+    color F0 = f0 * specular_color;
+    color F90 = color(1.0);
+    float specular_eta = eta;
+    float specular_thinfilm_ior = thinfilm_ior;
+    if (is_backfacing) {
+      specular_thinfilm_ior = thinfilm_ior / eta;
+      specular_eta = 1.0 / eta;
+    }
+    closure color SpecularBSDF = generalized_schlick_bsdf(shading_N,
+                                                          T,
+                                                          color(1.0),
+                                                          color(0.0),
+                                                          alpha_x,
+                                                          alpha_y,
+                                                          F0,
+                                                          F90,
+                                                          -specular_eta,
+                                                          "multi_ggx",
+                                                          "thinfilm_thickness",
+                                                          thinfilm_thickness,
+                                                          "thinfilm_ior",
+                                                          specular_thinfilm_ior,
+                                                          "per_channel_layer_albedo",
+                                                          1);
+    BSDF = layer(SpecularBSDF, BSDF);
+  }
+
+  /* Transmission. Non-thin transmission uses generalized Schlick because the local
+   * dielectric_bsdf closure has no dispersion parameter. */
+  if (transmission_weight > 0.0) {
+    if (thin_wall) {
+      closure color ThinGlassBSDF = thin_glass(shading_N,
+                                               vector(0.0),
+                                               specular_color,
+                                               transmission_color,
+                                               eta,
+                                               sqr(roughness),
+                                               thinfilm_thickness,
+                                               thinfilm_ior);
+      BSDF = mix(ThinGlassBSDF, BSDF, 1.0 - transmission_weight);
+    }
+    else {
+      float dispersion_scale = openpbr_saturate(TransmissionDispersionScale);
+      float abbe_number = max(TransmissionDispersionAbbeNumber, 0.0);
+      float inv_abbe = safe_divide(dispersion_scale, abbe_number);
+      color F0 = F0_from_ior(eta) * specular_color;
+      closure color TransmissionBSDF = generalized_schlick_bsdf(shading_N,
+                                                                T,
+                                                                color(1.0),
+                                                                transmission_color,
+                                                                alpha_x,
+                                                                alpha_y,
+                                                                F0,
+                                                                color(1.0),
+                                                                -eta,
+                                                                "multi_ggx",
+                                                                "thinfilm_thickness",
+                                                                thinfilm_thickness,
+                                                                "thinfilm_ior",
+                                                                thinfilm_ior,
+                                                                "inv_abbe",
+                                                                inv_abbe);
+      BSDF = mix(TransmissionBSDF, BSDF, 1.0 - transmission_weight);
+    }
+  }
+
+  /* Metallic base. Specular weight is clamped for the metal lobe, while values above
+   * one remain available for dielectric IOR modulation. */
+  if (metallic > 0.0) {
+    closure color MetallicBSDF = microfacet_f82_tint("multi_ggx",
+                                                     shading_N,
+                                                     T,
+                                                     alpha_x,
+                                                     alpha_y,
+                                                     clamped_base_color,
+                                                     min(specular_color, color(1.0)),
+                                                     "thinfilm_thickness",
+                                                     thinfilm_thickness,
+                                                     "thinfilm_ior",
+                                                     thinfilm_ior);
+    BSDF = mix(min(specular_weight, 1.0) * MetallicBSDF, BSDF, 1.0 - metallic);
+  }
+
+  /* Emission sits below coat and fuzz. */
+  if (emission_luminance != 0.0 && emission_color != color(0.0)) {
+    BSDF += emission_luminance * emission_color * emission();
+  }
+
+  /* Coat. CoatRoughnessAnisotropy, CoatDarkening and GeometryCoatTangent are
+   * intentionally pass-through Phase 2 parameters in this version. */
+  if (coat_weight > 0.0) {
+    closure color CoatBSDF = coat_bsdf(coat_color, coat_ior, coat_roughness, coat_N);
+    BSDF = layer(coat_weight * CoatBSDF, BSDF);
+  }
+
+  /* Fuzz is the outermost surface layer, mapped to the existing sheen closure. */
+  if (fuzz_weight > 0.0) {
+    normal fuzz_N = openpbr_safe_normal(mix(shading_N, coat_N, coat_weight), shading_N);
+    closure color FuzzBSDF = sheen_bsdf(fuzz_N, fuzz_color, fuzz_roughness);
+    BSDF = layer(fuzz_weight * FuzzBSDF, BSDF);
+  }
+
+  BSDF = mix(transparent(), BSDF, openpbr_saturate(GeometryOpacity));
+}

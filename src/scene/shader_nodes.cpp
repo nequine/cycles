@@ -2667,6 +2667,303 @@ void DiffuseBsdfNode::compile(OSLCompiler &compiler)
   compiler.add(this, "node_diffuse_bsdf");
 }
 
+/* OpenPBR Surface BSDF */
+NODE_DEFINE(OpenPBRBsdfNode)
+{
+  NodeType *type = NodeType::add("open_pbr_bsdf", create, NodeType::SHADER);
+
+  /* Base Component */
+  SOCKET_IN_FLOAT(base_weight, "Base Weight", 1.0f);
+  SOCKET_IN_COLOR(base_color, "Base Color", make_float3(0.8f));
+  SOCKET_IN_FLOAT(base_metalness, "Base Metalness", 0.0f);
+  SOCKET_IN_FLOAT(base_diffuse_roughness, "Base Diffuse Roughness", 0.0f);
+  /* Specular Component */
+  SOCKET_IN_FLOAT(specular_weight, "Specular Weight", 1.0f);
+  SOCKET_IN_COLOR(specular_color, "Specular Color", one_float3());
+  SOCKET_IN_FLOAT(specular_roughness, "Specular Roughness", 0.3f);
+  SOCKET_IN_FLOAT(specular_roughness_anisotropy, "Specular Roughness Anisotropy", 0.0f);
+  SOCKET_IN_FLOAT(specular_ior, "Specular IOR", 1.5f);
+  /* Transmission Component */
+  SOCKET_IN_FLOAT(transmission_weight, "Transmission Weight", 0.0f);
+  SOCKET_IN_COLOR(transmission_color, "Transmission Color", one_float3());
+  SOCKET_IN_FLOAT(transmission_depth, "Transmission Depth", 0.0f);
+  SOCKET_IN_COLOR(transmission_scatter, "Transmission Scatter", zero_float3());
+  SOCKET_IN_FLOAT(transmission_scatter_anisotropy, "Transmission Scatter Anisotropy", 0.0f);
+  SOCKET_IN_FLOAT(transmission_dispersion_scale, "Transmission Dispersion Scale", 0.0f);
+  SOCKET_IN_FLOAT(
+      transmission_dispersion_abbe_number, "Transmission Dispersion Abbe Number", 20.0f);
+  /* Subsurface Component */
+  SOCKET_IN_FLOAT(subsurface_weight, "Subsurface Weight", 0.0f);
+  SOCKET_IN_COLOR(subsurface_color, "Subsurface Color", make_float3(0.8f));
+  SOCKET_IN_FLOAT(subsurface_radius, "Subsurface Radius", 1.0f);
+  SOCKET_IN_COLOR(
+      subsurface_radius_scale, "Subsurface Radius Scale", make_float3(1.0f, 0.5f, 0.25f));
+  SOCKET_IN_FLOAT(subsurface_scatter_anisotropy, "Subsurface Scatter Anisotropy", 0.0f);
+  /* Coat Component */
+  SOCKET_IN_FLOAT(coat_weight, "Coat Weight", 0.0f);
+  SOCKET_IN_COLOR(coat_color, "Coat Color", one_float3());
+  SOCKET_IN_FLOAT(coat_roughness, "Coat Roughness", 0.0f);
+  SOCKET_IN_FLOAT(coat_roughness_anisotropy, "Coat Roughness Anisotropy", 0.0f);
+  SOCKET_IN_FLOAT(coat_ior, "Coat IOR", 1.6f);
+  SOCKET_IN_FLOAT(coat_darkening, "Coat Darkening", 1.0f);
+  /* Fuzz Component */
+  SOCKET_IN_FLOAT(fuzz_weight, "Fuzz Weight", 0.0f);
+  SOCKET_IN_COLOR(fuzz_color, "Fuzz Color", one_float3());
+  SOCKET_IN_FLOAT(fuzz_roughness, "Fuzz Roughness", 0.5f);
+  /* Emission Component */
+  SOCKET_IN_FLOAT(emission_luminance, "Emission Luminance", 0.0f);
+  SOCKET_IN_COLOR(emission_color, "Emission Color", one_float3());
+  /* Thin Film Component */
+  SOCKET_IN_FLOAT(thin_film_weight, "Thin Film Weight", 0.0f);
+  SOCKET_IN_FLOAT(thin_film_thickness, "Thin Film Thickness", 0.5f);
+  SOCKET_IN_FLOAT(thin_film_ior, "Thin Film IOR", 1.4f);
+  /* Geometry Component */
+  SOCKET_IN_FLOAT(geometry_opacity, "Geometry Opacity", 1.0f);
+  SOCKET_IN_INT(geometry_thin_walled, "Geometry Thin Walled", false);
+  SOCKET_IN_NORMAL(geometry_normal, "Geometry Normal", zero_float3(), SocketType::LINK_NORMAL);
+  SOCKET_IN_NORMAL(geometry_tangent, "Geometry Tangent", zero_float3(), SocketType::LINK_TANGENT);
+  SOCKET_IN_NORMAL(
+      geometry_coat_normal, "Geometry Coat Normal", zero_float3(), SocketType::LINK_NORMAL);
+  SOCKET_IN_NORMAL(
+      geometry_coat_tangent, "Geometry Coat Tangent", zero_float3(), SocketType::LINK_TANGENT);
+
+  SOCKET_IN_FLOAT(surface_mix_weight, "SurfaceMixWeight", 0.0f, SocketType::SVM_INTERNAL);
+
+  SOCKET_OUT_CLOSURE(BSDF, "BSDF");
+
+  return type;
+}
+
+OpenPBRBsdfNode::OpenPBRBsdfNode() : BsdfBaseNode(get_node_type())
+{
+  closure = CLOSURE_BSDF_OPEN_PBR_ID;
+}
+
+void OpenPBRBsdfNode::attributes(Shader *shader, AttributeRequestSet *attributes)
+{
+  if (shader->has_surface_link()) {
+    if (!input("Geometry Tangent")->link || !input("Geometry Coat Tangent")->link) {
+      attributes->add(ATTR_STD_GENERATED);
+    }
+  }
+
+  ShaderNode::attributes(shader, attributes);
+}
+
+void OpenPBRBsdfNode::compile(SVMCompiler &compiler)
+{
+  SVMStackOffset geometry_tangent_offset = SVM_STACK_INVALID;
+  if (is_possibly_nonzero("Specular Roughness Anisotropy")) {
+    geometry_tangent_offset = compiler.input_link("Geometry Tangent");
+  }
+
+  SVMStackOffset geometry_coat_tangent_offset = SVM_STACK_INVALID;
+  if (is_possibly_nonzero("Coat Roughness Anisotropy")) {
+    geometry_coat_tangent_offset = compiler.input_link("Geometry Coat Tangent");
+  }
+
+  compiler.add_bsdf_node(
+      SVMNodeClosureBsdf{
+          .closure_type = closure,
+          .mix_weight_offset = compiler.closure_mix_weight_offset(),
+      },
+      SVMNodeOpenPBRBsdfData{
+          /* Base */
+          .base_weight = compiler.input_float("Base Weight"),
+          .base_color = compiler.input_float3("Base Color"),
+          .base_metalness = compiler.input_float("Base Metalness"),
+          .base_diffuse_roughness = compiler.input_float("Base Diffuse Roughness"),
+          /* Specular */
+          .specular_weight = compiler.input_float("Specular Weight"),
+          .specular_color = compiler.input_float3("Specular Color"),
+          .specular_roughness = compiler.input_float("Specular Roughness"),
+          .specular_roughness_anisotropy = compiler.input_float("Specular Roughness Anisotropy"),
+          .specular_ior = compiler.input_float("Specular IOR"),
+          /* Transmission */
+          .transmission_weight = compiler.input_float("Transmission Weight"),
+          .transmission_color = compiler.input_float3("Transmission Color"),
+          .transmission_depth = compiler.input_float("Transmission Depth"),
+          .transmission_scatter = compiler.input_float3("Transmission Scatter"),
+          .transmission_scatter_anisotropy = compiler.input_float(
+              "Transmission Scatter Anisotropy"),
+          .transmission_dispersion_scale = compiler.input_float("Transmission Dispersion Scale"),
+          .transmission_dispersion_abbe_number = compiler.input_float(
+              "Transmission Dispersion Abbe Number"),
+          /* Subsurface */
+          .subsurface_weight = compiler.input_float("Subsurface Weight"),
+          .subsurface_color = compiler.input_float3("Subsurface Color"),
+          .subsurface_radius = compiler.input_float("Subsurface Radius"),
+          .subsurface_radius_scale = compiler.input_float3("Subsurface Radius Scale"),
+          .subsurface_scatter_anisotropy = compiler.input_float("Subsurface Scatter Anisotropy"),
+          /* Coat */
+          .coat_weight = compiler.input_float("Coat Weight"),
+          .coat_color = compiler.input_float3("Coat Color"),
+          .coat_roughness = compiler.input_float("Coat Roughness"),
+          .coat_roughness_anisotropy = compiler.input_float("Coat Roughness Anisotropy"),
+          .coat_ior = compiler.input_float("Coat IOR"),
+          .coat_darkening = compiler.input_float("Coat Darkening"),
+          /* Fuzz */
+          .fuzz_weight = compiler.input_float("Fuzz Weight"),
+          .fuzz_color = compiler.input_float3("Fuzz Color"),
+          .fuzz_roughness = compiler.input_float("Fuzz Roughness"),
+          /* Thin film */
+          .thin_film_weight = compiler.input_float("Thin Film Weight"),
+          .thin_film_thickness = compiler.input_float("Thin Film Thickness"),
+          .thin_film_ior = compiler.input_float("Thin Film IOR"),
+          /* Emission */
+          .emission_luminance = compiler.input_float("Emission Luminance"),
+          .emission_color = compiler.input_float3("Emission Color"),
+          /* Geometry */
+          .geometry_opacity = compiler.input_float("Geometry Opacity"),
+          .geometry_thin_walled = compiler.input_int("Geometry Thin Walled"),
+          .geometry_normal_offset = compiler.input_link("Geometry Normal"),
+          .geometry_tangent_offset = geometry_tangent_offset,
+          .geometry_coat_normal_offset = compiler.input_link("Geometry Coat Normal"),
+          .geometry_coat_tangent_offset = geometry_coat_tangent_offset,
+      });
+}
+
+void OpenPBRBsdfNode::compile(OSLCompiler &compiler)
+{
+  compiler.add(this, "node_open_pbr_bsdf");
+}
+
+bool OpenPBRBsdfNode::has_surface_transparent()
+{
+  if (is_possibly_nonzero("Geometry Thin Walled") && is_possibly_nonzero("Transmission Weight")) {
+    return true;
+  }
+
+  return (input("Geometry Opacity")->link || geometry_opacity < (1.0f - CLOSURE_WEIGHT_CUTOFF));
+}
+
+bool OpenPBRBsdfNode::is_thin_wall()
+{
+  return (input("Geometry Thin Walled")->link == nullptr) && geometry_thin_walled;
+}
+
+bool OpenPBRBsdfNode::has_surface_emission()
+{
+  return is_possibly_nonzero("Emission Luminance") && is_possibly_nonzero("Emission Color");
+}
+
+bool OpenPBRBsdfNode::subsurface_has_positive_weight()
+{
+  return is_possibly_nonzero("Subsurface Weight") &&
+         is_possibly_nonzero("Subsurface Radius Scale") &&
+         is_possibly_nonzero("Subsurface Radius");
+}
+
+bool OpenPBRBsdfNode::has_surface_bssrdf()
+{
+  if (is_thin_wall()) {
+    return false;
+  }
+
+  return subsurface_has_positive_weight();
+}
+
+bool OpenPBRBsdfNode::has_dispersion()
+{
+  return is_possibly_nonzero("Transmission Dispersion Scale") &&
+         is_possibly_nonzero("Transmission Weight");
+}
+
+bool OpenPBRBsdfNode::has_bump()
+{
+  ShaderInput *normal_in = input("Geometry Normal");
+  return (normal_in && normal_in->link &&
+          normal_in->link->parent->special_type != SHADER_SPECIAL_TYPE_GEOMETRY);
+}
+
+bool OpenPBRBsdfNode::has_bssrdf_bump()
+{
+  return has_surface_bssrdf() && has_bump();
+}
+
+bool OpenPBRBsdfNode::is_possibly_nonzero(const char *name)
+{
+  ShaderInput *shader_input = input(name);
+  assert(shader_input);
+  if (shader_input->link != nullptr) {
+    return true;
+  }
+
+  if (shader_input->socket_type.type == SocketType::FLOAT) {
+    return get_float(shader_input->socket_type) >= CLOSURE_WEIGHT_CUTOFF;
+  }
+  if (SocketType::is_float3(shader_input->socket_type.type)) {
+    return !is_zero(get_float3(shader_input->socket_type));
+  }
+  if (shader_input->socket_type.type == SocketType::BOOLEAN) {
+    return get_bool(shader_input->socket_type);
+  }
+  if (shader_input->socket_type.type == SocketType::INT) {
+    return get_int(shader_input->socket_type);
+  }
+
+  assert(false);
+  return true;
+}
+
+void OpenPBRBsdfNode::simplify_settings(Scene * /* scene */)
+{
+  if (!has_surface_emission()) {
+    disconnect_unused_input("Emission Luminance");
+    disconnect_unused_input("Emission Color");
+  }
+
+  if (is_thin_wall()) {
+    disconnect_unused_input("Subsurface Radius");
+    disconnect_unused_input("Subsurface Radius Scale");
+  }
+  else if (!has_surface_bssrdf() && !is_possibly_nonzero("Subsurface Weight")) {
+    disconnect_unused_input("Subsurface Weight");
+    disconnect_unused_input("Subsurface Color");
+    disconnect_unused_input("Subsurface Radius");
+    disconnect_unused_input("Subsurface Radius Scale");
+    disconnect_unused_input("Subsurface Scatter Anisotropy");
+  }
+
+  if (!is_possibly_nonzero("Coat Weight")) {
+    disconnect_unused_input("Coat Weight");
+    disconnect_unused_input("Coat Color");
+    disconnect_unused_input("Coat Roughness");
+    disconnect_unused_input("Coat Roughness Anisotropy");
+    disconnect_unused_input("Coat IOR");
+    disconnect_unused_input("Coat Darkening");
+    disconnect_unused_input("Geometry Coat Normal");
+    disconnect_unused_input("Geometry Coat Tangent");
+  }
+
+  if (!is_possibly_nonzero("Fuzz Weight")) {
+    disconnect_unused_input("Fuzz Weight");
+    disconnect_unused_input("Fuzz Color");
+    disconnect_unused_input("Fuzz Roughness");
+  }
+
+  if (!is_possibly_nonzero("Specular Roughness Anisotropy")) {
+    disconnect_unused_input("Specular Roughness Anisotropy");
+    disconnect_unused_input("Geometry Tangent");
+  }
+
+  if (!is_possibly_nonzero("Thin Film Weight") || !is_possibly_nonzero("Thin Film Thickness")) {
+    disconnect_unused_input("Thin Film Weight");
+    disconnect_unused_input("Thin Film Thickness");
+    disconnect_unused_input("Thin Film IOR");
+  }
+
+  if (!is_possibly_nonzero("Transmission Weight")) {
+    disconnect_unused_input("Transmission Weight");
+    disconnect_unused_input("Transmission Color");
+    disconnect_unused_input("Transmission Depth");
+    disconnect_unused_input("Transmission Scatter");
+    disconnect_unused_input("Transmission Scatter Anisotropy");
+    disconnect_unused_input("Transmission Dispersion Scale");
+    disconnect_unused_input("Transmission Dispersion Abbe Number");
+  }
+}
+
 /* Disney principled BSDF Closure */
 NODE_DEFINE(PrincipledBsdfNode)
 {

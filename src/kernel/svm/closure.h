@@ -32,6 +32,9 @@ ccl_device_inline int svm_node_closure_bsdf_skip(int offset, const uint type)
     case CLOSURE_BSDF_PRINCIPLED_ID:
       offset += sizeof(SVMNodePrincipledBsdfData) / sizeof(uint);
       break;
+    case CLOSURE_BSDF_OPEN_PBR_ID:
+      offset += sizeof(SVMNodeOpenPBRBsdfData) / sizeof(uint);
+      break;
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
     case CLOSURE_BSDF_HAIR_HUANG_ID:
       offset += sizeof(SVMNodePrincipledHairBsdfData) / sizeof(uint);
@@ -156,6 +159,108 @@ principled_bsdf_emission(KernelGlobals kg,
   return weight;
 }
 
+/* Remove components whose weight is below the closure allocation cutoff. */
+ccl_device_forceinline float openpbr_weight_cutoff(const float weight)
+{
+  return (weight > CLOSURE_WEIGHT_CUTOFF) ? weight : 0.0f;
+}
+
+/* Modulate the IOR so that normal-incidence reflectivity is scaled by weight. */
+ccl_device_forceinline float openpbr_modulate_ior(const float ior, const float weight)
+{
+  if (weight == 1.0f) {
+    return ior;
+  }
+
+  const float modulated_ior = ior_from_F0(weight * F0_from_ior(ior));
+  return (ior < 1.0f) ? 1.0f / modulated_ior : modulated_ior;
+}
+
+/* Apply the coat's TIR compensation before specular-weight modulation. */
+ccl_device_forceinline float openpbr_specular_ior(const float ior,
+                                                  const float weight,
+                                                  const float coat_weight,
+                                                  const float coat_ior)
+{
+  float adjusted_ior = ior;
+  if (coat_weight > 0.0f) {
+    const float tir_fixed_ratio = (coat_ior > adjusted_ior) ? (coat_ior / adjusted_ior) :
+                                                              (adjusted_ior / coat_ior);
+    adjusted_ior += (tir_fixed_ratio - adjusted_ior) * coat_weight;
+  }
+  return openpbr_modulate_ior(adjusted_ior, weight);
+}
+
+/* OpenPBR coat roughening, specification v1.1 Eq. (73). */
+ccl_device_forceinline float openpbr_apply_coat_roughening(const float roughness,
+                                                           const float coat_roughness,
+                                                           const float coat_weight)
+{
+  if (coat_weight > 0.0f && coat_roughness > 0.0f) {
+    const float min_coated_roughness = fminf(
+        1.0f, powf(sqr(sqr(roughness)) + 2.0f * sqr(sqr(coat_roughness)), 0.25f));
+    return roughness + (min_coated_roughness - roughness) * coat_weight;
+  }
+  return roughness;
+}
+
+/* Compute emission attenuated by fuzz and coat for OpenPBR, and return the weight of the layers
+ * after emission. This follows the local Principled helper's weight conventions. */
+ccl_device_inline Spectrum openpbr_bsdf_emission(KernelGlobals kg,
+                                                 ccl_private ShaderData *sd,
+                                                 ccl_private float *ccl_restrict stack,
+                                                 const ccl_global SVMNodeOpenPBRBsdfData &data,
+                                                 const float3 N,
+                                                 const PathRayVisibility ray_visibility,
+                                                 const uint32_t path_flag,
+                                                 const float mix_weight)
+{
+  Spectrum weight = make_spectrum(mix_weight);
+
+  const float geometry_opacity = saturatef(stack_load(stack, data.geometry_opacity));
+  if (geometry_opacity < 1.0f) {
+    bsdf_transparent_setup(sd, weight * (1.0f - geometry_opacity), path_flag);
+    weight *= geometry_opacity;
+  }
+
+  const float coat_weight = openpbr_weight_cutoff(saturatef(stack_load(stack, data.coat_weight)));
+  const float3 coat_normal = safe_normalize_fallback(
+      stack_load_float3_default(stack, data.geometry_coat_normal_offset, N), N);
+
+  /* First layer: fuzz, mapped to the existing sheen closure. */
+  const float fuzz_weight = openpbr_weight_cutoff(saturatef(stack_load(stack, data.fuzz_weight)));
+  if (fuzz_weight > 0.0f) {
+    const Spectrum fuzz_color = rgb_to_spectrum(saturate(stack_load(stack, data.fuzz_color)));
+    const float fuzz_roughness = saturatef(stack_load(stack, data.fuzz_roughness));
+    const float3 fuzz_N = safe_normalize_fallback(mix(N, coat_normal, coat_weight), N);
+    const Spectrum closure_weight = fuzz_weight * fuzz_color * weight;
+    const Spectrum albedo = bsdf_sheen_setup(kg, sd, closure_weight, fuzz_N, fuzz_roughness);
+    weight = closure_layering_weight(albedo, weight);
+  }
+
+  /* Second layer: coat. Coat anisotropy and darkening are Phase 2 parameters. */
+  if (coat_weight > 0.0f) {
+    Coat coat;
+    coat.tint = rgb_to_spectrum(saturate(stack_load(stack, data.coat_color)));
+    coat.ior = fmaxf(stack_load(stack, data.coat_ior), 1.0f);
+    coat.N = coat_normal;
+    coat.roughness = saturatef(stack_load(stack, data.coat_roughness));
+    coat.weight = coat_weight * weight;
+
+    const Spectrum albedo = bsdf_coat_setup(kg, sd, ray_visibility, coat);
+    weight = closure_layering_weight(albedo, weight);
+  }
+
+  const Spectrum emission = rgb_to_spectrum(
+                                max(stack_load(stack, data.emission_color), zero_float3())) *
+                            fmaxf(stack_load(stack, data.emission_luminance), 0.0f);
+  if (!is_zero(emission)) {
+    emission_setup(sd, emission * weight);
+  }
+
+  return weight;
+}
+
 template<uint64_t node_feature_mask, ShaderType shader_type>
 #ifndef __KERNEL_ONEAPI__
 ccl_device_noinline
@@ -185,6 +290,21 @@ ccl_device
     }
   }
   else IF_KERNEL_NODES_FEATURE (EMISSION) {
+    if (type == CLOSURE_BSDF_OPEN_PBR_ID) {
+      if (mix_weight == 0.0f) {
+        return svm_node_closure_bsdf_skip(offset, type);
+      }
+
+      const ccl_global SVMNodeOpenPBRBsdfData &data = svm_node_get<SVMNodeOpenPBRBsdfData>(
+          kg, &offset);
+
+      float3 N = stack_load_float3_default(stack, data.geometry_normal_offset, sd->N);
+      N = safe_normalize_fallback(N, sd->N);
+
+      openpbr_bsdf_emission(kg, sd, stack, data, N, ray_visibility, path_flag, mix_weight);
+      return offset;
+    }
+
     if (mix_weight == 0.0f || type != CLOSURE_BSDF_PRINCIPLED_ID) {
       /* Only principled BSDF can have emission. */
       return svm_node_closure_bsdf_skip(offset, type);
@@ -477,6 +597,292 @@ ccl_device
       }
       else {
         bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color, spec_layer);
+      }
+
+      break;
+    }
+    case CLOSURE_BSDF_OPEN_PBR_ID: {
+      const ccl_global SVMNodeOpenPBRBsdfData &data = svm_node_get<SVMNodeOpenPBRBsdfData>(
+          kg, &offset);
+
+      float3 N = stack_load_float3_default(stack, data.geometry_normal_offset, sd->N);
+      N = safe_normalize_fallback(N, sd->N);
+
+      Spectrum weight = openpbr_bsdf_emission(
+          kg, sd, stack, data, N, ray_visibility, path_flag, mix_weight);
+
+      const float base_weight = openpbr_weight_cutoff(
+          saturatef(stack_load(stack, data.base_weight)));
+      const Spectrum base_color = rgb_to_spectrum(saturate(stack_load(stack, data.base_color))) *
+                                  base_weight;
+      const Spectrum clamped_base_color = min(base_color, white);
+      const float metallic = openpbr_weight_cutoff(
+          saturatef(stack_load(stack, data.base_metalness)));
+      const float diffuse_roughness = saturatef(stack_load(stack, data.base_diffuse_roughness));
+
+      const float specular_weight = openpbr_weight_cutoff(
+          fmaxf(stack_load(stack, data.specular_weight), 0.0f));
+      const Spectrum specular_color = rgb_to_spectrum(
+          saturate(stack_load(stack, data.specular_color)));
+      const float anisotropy = saturatef(stack_load(stack, data.specular_roughness_anisotropy));
+      const float coat_weight = openpbr_weight_cutoff(
+          saturatef(stack_load(stack, data.coat_weight)));
+      const float coat_roughness = saturatef(stack_load(stack, data.coat_roughness));
+      const float coat_ior = fmaxf(stack_load(stack, data.coat_ior), 1.0f);
+      const float roughness = openpbr_apply_coat_roughening(
+          saturatef(stack_load(stack, data.specular_roughness)), coat_roughness, coat_weight);
+      const float eta = openpbr_specular_ior(fmaxf(stack_load(stack, data.specular_ior), 1e-5f),
+                                             specular_weight,
+                                             coat_weight,
+                                             coat_ior);
+      const float f0 = F0_from_ior(eta);
+
+      /* OpenPBR specifies thin-film thickness in micrometers, while the local closures use
+       * nanometers. The local Fresnel structure has no weight field, so Phase 1 approximates
+       * thin_film_weight by scaling the film thickness. */
+      const float thinfilm_weight = openpbr_weight_cutoff(
+          saturatef(stack_load(stack, data.thin_film_weight)));
+      const float thinfilm_thickness = fmaxf(stack_load(stack, data.thin_film_thickness), 0.0f) *
+                                       1000.0f * thinfilm_weight;
+      const float thinfilm_ior = (thinfilm_thickness > THINFILM_THICKNESS_CUTOFF) ?
+                                     fmaxf(stack_load(stack, data.thin_film_ior), 1e-5f) :
+                                     0.0f;
+      const FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
+
+      float alpha_x = sqr(roughness);
+      float alpha_y = sqr(roughness);
+      float3 T = zero_float3();
+      if (anisotropy > 0.0f && stack_valid(data.geometry_tangent_offset) &&
+          !alpha_is_almost_specular(alpha_x, alpha_y))
+      {
+        const float3 candidate_T = stack_load_float3(stack, data.geometry_tangent_offset);
+        /* A zero or normal-parallel tangent cannot define an anisotropic basis. */
+        if (len_squared(cross(N, candidate_T)) > 1e-12f) {
+          T = candidate_T;
+          /* OpenPBR Surface specification v1.1, Eq. (20). */
+          alpha_x *= sqrtf(2.0f / (1.0f + sqr(1.0f - anisotropy)));
+          alpha_y = (1.0f - anisotropy) * alpha_x;
+          alpha_x = fmaxf(alpha_x, 1.5e-5f);
+          alpha_y = fmaxf(alpha_y, 1.5e-5f);
+        }
+      }
+
+      const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(sd, N);
+      const bool thin_wall = stack_load(stack, data.geometry_thin_walled);
+      const bool is_multiggx = true;
+
+#ifdef __CAUSTICS_TRICKS__
+      const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+                                        (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+      const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
+                                        (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#else
+      const bool reflective_caustics = true;
+      const bool refractive_caustics = true;
+#endif
+
+      /* Metallic component. */
+      if (metallic > 0.0f) {
+        if (reflective_caustics) {
+          ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+              sd, sizeof(MicrofacetBsdf), metallic * min(specular_weight, 1.0f) * weight);
+          ccl_private FresnelF82Tint *fresnel =
+              (bsdf != nullptr) ?
+                  (ccl_private FresnelF82Tint *)closure_alloc_extra(sd, sizeof(FresnelF82Tint)) :
+                  nullptr;
+
+          if (bsdf && fresnel) {
+            bsdf->N = valid_reflection_N;
+            bsdf->ior = 1.0f;
+            bsdf->T = T;
+            bsdf->alpha_x = alpha_x;
+            bsdf->alpha_y = alpha_y;
+            fresnel->f0 = clamped_base_color;
+            fresnel->thin_film = thinfilm;
+
+            sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+            bsdf_microfacet_setup_fresnel_f82_tint(
+                kg, bsdf, sd->wi, fresnel, min(specular_color, white), is_multiggx);
+          }
+        }
+        weight *= (1.0f - metallic);
+      }
+
+      /* Transmission component. Transmission depth/scatter are deferred to Phase 2; the
+       * transmission color is used directly as the local glass tint. */
+      const float transmission_weight = openpbr_weight_cutoff(
+          saturatef(stack_load(stack, data.transmission_weight)));
+      const Spectrum transmission_color = rgb_to_spectrum(
+          saturate(stack_load(stack, data.transmission_color)));
+      if (transmission_weight > 0.0f) {
+        if (reflective_caustics || refractive_caustics) {
+          if (thin_wall) {
+            bsdf_thin_glass_setup(kg,
+                                  sd,
+                                  reflective_caustics,
+                                  refractive_caustics,
+                                  {specular_color, transmission_color},
+                                  transmission_weight * weight,
+                                  valid_reflection_N,
+                                  sqr(roughness),
+                                  eta,
+                                  thinfilm,
+                                  ray_visibility,
+                                  path_flag);
+          }
+          else {
+            ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+                sd, sizeof(MicrofacetBsdf), transmission_weight * weight);
+            ccl_private FresnelGeneralizedSchlick *fresnel =
+                (bsdf != nullptr) ? (ccl_private FresnelGeneralizedSchlick *)closure_alloc_extra(
+                                        sd, sizeof(FresnelGeneralizedSchlick)) :
+                                    nullptr;
+
+            if (bsdf && fresnel) {
+              const bool backfacing = (sd->runtime_flag & SR_BACKFACING);
+              bsdf->N = valid_reflection_N;
+              bsdf->T = T;
+              bsdf->alpha_x = alpha_x;
+              bsdf->alpha_y = alpha_y;
+
+              const float dispersion_scale = saturatef(
+                  stack_load(stack, data.transmission_dispersion_scale));
+              const float abbe_number = fmaxf(
+                  stack_load(stack, data.transmission_dispersion_abbe_number), 0.0f);
+              const float inv_abbe = safe_divide(dispersion_scale, abbe_number);
+              bsdf->ior = backfacing ? 1.0f / eta : eta;
+              bsdf->ior = bsdf_glass_ior(sd, bsdf->ior, inv_abbe);
+
+              FresnelThinFilm transmission_thinfilm = thinfilm;
+              if (backfacing) {
+                adjust_thin_film_ior_at_backface(transmission_thinfilm.ior, bsdf->ior);
+              }
+
+              *fresnel = generalized_schlick_setup(eta,
+                                                   reflective_caustics,
+                                                   refractive_caustics,
+                                                   specular_color,
+                                                   transmission_color,
+                                                   transmission_thinfilm);
+
+              sd->runtime_flag |= bsdf_microfacet_ggx_glass_setup(bsdf);
+              bsdf_microfacet_setup_fresnel_generalized_schlick(
+                  kg, bsdf, sd->wi, fresnel, is_multiggx);
+            }
+          }
+        }
+        weight *= (1.0f - transmission_weight);
+      }
+
+      /* Specular component. */
+      bool has_spec_layer = false;
+      float spec_layer_rough = 0.0f;
+      float spec_layer_ior_z = 0.0f;
+      bool spec_layer_multi = false;
+      Spectrum spec_layer_f0 = zero_spectrum();
+      Spectrum spec_layer_F_ms = zero_spectrum();
+      if (reflective_caustics && (eta != 1.0f || thinfilm_thickness > THINFILM_THICKNESS_CUTOFF)) {
+        ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+            sd, sizeof(MicrofacetBsdf), weight);
+        ccl_private FresnelGeneralizedSchlick *fresnel =
+            (bsdf != nullptr) ? (ccl_private FresnelGeneralizedSchlick *)closure_alloc_extra(
+                                    sd, sizeof(FresnelGeneralizedSchlick)) :
+                                nullptr;
+
+        if (bsdf && fresnel) {
+          bsdf->N = valid_reflection_N;
+          bsdf->ior = eta;
+          bsdf->T = T;
+          bsdf->alpha_x = alpha_x;
+          bsdf->alpha_y = alpha_y;
+          fresnel->f0 = f0 * specular_color;
+          fresnel->f90 = white;
+          fresnel->exponent = -eta;
+          fresnel->tint = {white, black};
+          fresnel->thin_film = thinfilm;
+
+          sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
+          bsdf_microfacet_setup_fresnel_generalized_schlick(
+              kg, bsdf, sd->wi, fresnel, is_multiggx);
+
+          if (thinfilm_thickness <= THINFILM_THICKNESS_CUTOFF) {
+            has_spec_layer = true;
+            spec_layer_rough = alpha_to_roughness_index(alpha_x, alpha_y);
+            spec_layer_ior_z = ior_to_z_index(eta);
+            spec_layer_multi = is_multiggx && (bsdf->ms_i >= 0.0f);
+            spec_layer_f0 = fresnel->f0;
+            spec_layer_F_ms = fresnel->F_ms;
+          }
+
+          /* Preserve chromatic thin-film albedo per channel during layering. */
+          const Spectrum albedo = bsdf->weight *
+                                  bsdf_albedo(
+                                      kg, sd, (ccl_private ShaderClosure *)bsdf, true, false);
+          weight = closure_layering_weight(albedo, weight);
+        }
+      }
+
+      /* Subsurface component. OpenPBR has no separate subsurface IOR input; use the same
+       * random-walk defaults as the upstream OpenPBR path. Thin-wall scattering is a pair of
+       * surface lobes and must remain available when random-walk SSS is compiled out. */
+      float subsurface_weight = openpbr_weight_cutoff(
+          saturatef(stack_load(stack, data.subsurface_weight)));
+      const Spectrum subsurface_color = rgb_to_spectrum(
+          saturate(stack_load(stack, data.subsurface_color)));
+      if (thin_wall) {
+        if (subsurface_weight > 0.0f) {
+          const float anisotropy = clamp(
+              stack_load(stack, data.subsurface_scatter_anisotropy), -1.0f, 1.0f);
+          const Spectrum closure_weight = subsurface_color * subsurface_weight * weight;
+          bsdf_thin_subsurface_setup(
+              sd, N, closure_weight, anisotropy, diffuse_roughness, subsurface_color);
+        }
+      }
+      else {
+#ifdef __SUBSURFACE__
+        if (subsurface_weight > 0.0f) {
+          const float anisotropy = clamp(
+              stack_load(stack, data.subsurface_scatter_anisotropy), -1.0f, 1.0f);
+          const Spectrum closure_weight = subsurface_color * subsurface_weight * weight;
+          ccl_private Bssrdf *bssrdf = bssrdf_alloc(sd, closure_weight);
+          if (bssrdf) {
+            const float subsurface_radius = fmaxf(stack_load(stack, data.subsurface_radius), 0.0f);
+            const float3 radius_scale = saturate(stack_load(stack, data.subsurface_radius_scale));
+            bssrdf->radius = rgb_to_spectrum(max(subsurface_radius * radius_scale, zero_float3()));
+            bssrdf->albedo = subsurface_color;
+            bssrdf->N = maybe_ensure_valid_specular_reflection(sd, N);
+            bssrdf->alpha = 1.0f;
+            bssrdf->ior = 1.4f;
+            bssrdf->anisotropy = anisotropy;
+            sd->runtime_flag |= bssrdf_setup(sd, bssrdf, path_flag, CLOSURE_BSSRDF_RANDOM_WALK_ID);
+          }
+        }
+#else
+        /* Without random-walk support, non-thin SSS falls back to the diffuse base. */
+        subsurface_weight = 0.0f;
+#endif
+      }
+
+      /* Diffuse component. */
+      if (base_weight > 0.0f) {
+        const Spectrum diffuse_weight = base_color * (1.0f - subsurface_weight) * weight;
+        ccl_private const DiffuseLayerExtra *spec_layer = (has_spec_layer &&
+                                                           !is_zero(diffuse_weight)) ?
+                                                              bsdf_dielectric_layer_alloc(
+                                                                  kg,
+                                                                  sd,
+                                                                  spec_layer_rough,
+                                                                  spec_layer_ior_z,
+                                                                  spec_layer_f0,
+                                                                  spec_layer_F_ms,
+                                                                  spec_layer_multi) :
+                                                              nullptr;
+        if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
+          bsdf_diffuse_setup(sd, N, diffuse_weight, spec_layer);
+        }
+        else {
+          bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color, spec_layer);
+        }
       }
 
       break;

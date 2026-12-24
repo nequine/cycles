@@ -1264,6 +1264,54 @@ static bool extract_sss_proxy_from_node(ShaderNode *node,
     return true;
   }
 
+  if (node->type == OpenPBRBsdfNode::get_node_type()) {
+    OpenPBRBsdfNode *p = static_cast<OpenPBRBsdfNode *>(node);
+    const ShaderInput *sss_w_in = p->input("Subsurface Weight");
+    const float sss_w = eval_sss_proxy_float(sss_w_in, p->get_subsurface_weight());
+    const bool has_sss = (sss_w > 0.0f) ||
+                         (sss_w_in && sss_w_in->link &&
+                          sss_w_in->link->parent->type != ValueNode::get_node_type());
+    const float base_weight = clamp(
+        eval_sss_proxy_float(p->input("Base Weight"), p->get_base_weight()), 0.0f, 1.0f);
+    const float3 base_color = saturate(eval_sss_proxy_float3(p->input("Base Color"),
+                                                             p->get_base_color())) *
+                              base_weight;
+    const float3 subsurface_color = saturate(
+        eval_sss_proxy_float3(p->input("Subsurface Color"), p->get_subsurface_color()));
+
+    if (has_sss) {
+      const ShaderInput *thin_wall_in = p->input("Geometry Thin Walled");
+      const bool thin_wall = thin_wall_in && !thin_wall_in->link && p->get_geometry_thin_walled();
+      if (thin_wall) {
+        /* Thin-wall OpenPBR uses surface lobes, not a cross-object BSSRDF proxy. */
+        info.is_translucent = false;
+        info.is_opaque = true;
+        info.albedo = subsurface_color;
+        return true;
+      }
+
+      info.is_translucent = true;
+      info.is_opaque = false;
+      info.van_de_hulst = true;
+      info.albedo = subsurface_color;
+      const float radius = eval_sss_proxy_float(p->input("Subsurface Radius"),
+                                                p->get_subsurface_radius());
+      const float3 radius_scale = saturate(eval_sss_proxy_float3(
+          p->input("Subsurface Radius Scale"), p->get_subsurface_radius_scale()));
+      info.radius = max(make_float3(radius) * radius_scale, make_float3(1e-5f, 1e-5f, 1e-5f));
+      info.anisotropy = clamp(eval_sss_proxy_float(p->input("Subsurface Scatter Anisotropy"),
+                                                   p->get_subsurface_scatter_anisotropy()),
+                              -0.99f,
+                              0.99f);
+      return true;
+    }
+
+    info.is_translucent = false;
+    info.is_opaque = true;
+    info.albedo = base_color;
+    return true;
+  }
+
   if (node->type == SubsurfaceScatteringNode::get_node_type()) {
     SubsurfaceScatteringNode *s = static_cast<SubsurfaceScatteringNode *>(node);
     info.is_translucent = true;

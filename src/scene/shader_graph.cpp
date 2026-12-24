@@ -1205,6 +1205,11 @@ int ShaderGraph::get_num_closures()
     else if (CLOSURE_IS_PRINCIPLED(closure_type)) {
       num_closures += 12;
     }
+    else if (CLOSURE_IS_OPEN_PBR(closure_type)) {
+      /* Fourteen slots cover the fully enabled Phase 1 component stack, including thin-glass
+       * Fresnel extras and reciprocal diffuse-layer data. Leave two slots of headroom. */
+      num_closures += 16;
+    }
     else if (CLOSURE_IS_VOLUME(closure_type)) {
       /* TODO(sergey): Verify this is still needed, since we have special minimized volume
        * storage for the volume steps. */
