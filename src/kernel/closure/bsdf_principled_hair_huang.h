@@ -361,6 +361,9 @@ ccl_device_inline bool microfacet_visible(const float3 wi,
 /* Combined shadowing-masking term divided by the shadowing-masking in the incoming direction. */
 ccl_device_inline float bsdf_Go(const float alpha2, const float cos_NI, const float cos_NO)
 {
+  if (!(cos_NI > 0.0f && cos_NO > 0.0f)) {
+    return 0.0f;
+  }
   const float lambdaI = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NI);
   const float lambdaO = bsdf_lambda<MicrofacetType::GGX>(alpha2, cos_NO);
   return (1.0f + lambdaI) / (1.0f + lambdaI + lambdaO);
@@ -406,13 +409,16 @@ ccl_device Spectrum bsdf_hair_huang_eval_r(KernelGlobals kg,
     const float3 wm = sphg_dir(bsdf->tilt, gamma_m, b);
 
     if (microfacet_visible(wi, wo, make_float3(wm.x, 0.0f, wm.z), wh)) {
-      const float jacobian = d_gamma_d_h(sincos_phi_i, gamma_m, b);
-      const float weight = ((i == 0 || i == intervals) ? 0.5f : (i % 2 + 1)) * jacobian;
       const float cos_mi = dot(wm, wi);
-      const float G = bsdf_G<MicrofacetType::GGX>(roughness2, cos_mi, dot(wm, wo));
-      integral += weight * bsdf_D<MicrofacetType::GGX>(roughness2, dot(wm, wh)) * G *
-                  arc_length(bsdf->extra->e2, gamma_m) *
-                  bsdf_hair_huang_energy_scale(kg, cos_mi, sqrtf(roughness), bsdf->eta);
+      const float cos_mo = dot(wm, wo);
+      if (cos_mi > 0.0f && cos_mo > 0.0f) {
+        const float jacobian = d_gamma_d_h(sincos_phi_i, gamma_m, b);
+        const float weight = ((i == 0 || i == intervals) ? 0.5f : (i % 2 + 1)) * jacobian;
+        const float G = bsdf_G<MicrofacetType::GGX>(roughness2, cos_mi, cos_mo);
+        integral += weight * bsdf_D<MicrofacetType::GGX>(roughness2, dot(wm, wh)) * G *
+                    arc_length(bsdf->extra->e2, gamma_m) *
+                    bsdf_hair_huang_energy_scale(kg, cos_mi, sqrtf(roughness), bsdf->eta);
+      }
     }
   }
 
@@ -422,16 +428,6 @@ ccl_device Spectrum bsdf_hair_huang_eval_r(KernelGlobals kg,
   const float F = fresnel_dielectric_cos(dot(wi, wh), bsdf->eta);
 
   return make_spectrum(bsdf->extra->R * 0.25f * F * integral);
-}
-
-/* Approximate components beyond TRT (starting TRRT) by summing up a geometric series. Attenuations
- * are approximated from previous interactions. */
-ccl_device Spectrum bsdf_hair_huang_eval_trrt(const float T, const float R, const Spectrum A)
-{
-  /* `T` could be zero due to total internal reflection. Clamp to avoid numerical issues. */
-  const float T_avg = max(1.0f - R, 1e-5f);
-  const Spectrum TRRT_avg = T * sqr(R) * T_avg * A * A * A;
-  return TRRT_avg / (one_spectrum() - A * (1.0f - T_avg));
 }
 
 /* Evaluate components beyond R using numerical integration. TT and TRT are computed via combined
@@ -459,6 +455,7 @@ ccl_device Spectrum bsdf_hair_huang_eval_residual(KernelGlobals kg,
   const float roughness2 = sqr(roughness);
   const float sqrt_roughness = sqrtf(roughness);
 
+  const float cos_theta_i = cos_theta(wi);
   const float2 sincos_phi_i = sincos_phi(wi);
 
   float res = roughness * 0.8f;
@@ -501,12 +498,15 @@ ccl_device Spectrum bsdf_hair_huang_eval_residual(KernelGlobals kg,
     const float cos_mo1 = dot(-wt, wmi);
     const float cos_mi2 = dot(-wt, wmt);
     const float G1o = bsdf_Go(roughness2, cos_mi1, cos_mo1);
-    if (!microfacet_visible(wi, -wt, wmi, wh1) || !microfacet_visible(wi, -wt, wmi_, wh1)) {
+    if (!microfacet_visible(wi, -wt, wmi, wh1) || !microfacet_visible(wi, -wt, wmi_, wh1) ||
+        !(cos_mi2 > 0.0f))
+    {
       continue;
     }
 
+    const float simpson_w = (i == 0 || i == intervals) ? 0.5f : float(i % 2 + 1);
     const float jacobian = d_gamma_d_h(sincos_phi_i, gamma_mi, b);
-    const float weight = ((i == 0 || i == intervals) ? 0.5f : (i % 2 + 1)) * jacobian;
+    const float weight = simpson_w * jacobian;
 
     const Spectrum A_t = exp(mu_a / cos_theta(wt) *
                              (is_circular(b) ?
@@ -522,7 +522,9 @@ ccl_device Spectrum bsdf_hair_huang_eval_residual(KernelGlobals kg,
         const float rcp_norm_wh2 = 1.0f / len(wh2);
         wh2 *= rcp_norm_wh2;
         const float cos_mh2 = dot(wmt, wh2);
-        if (cos_mh2 >= 0.0f) { /* Microfacet visibility from macronormal. */
+        if (cos_mh2 >= 0.0f && microfacet_visible(-wt, -wo, wmt, wh2) &&
+            microfacet_visible(-wt, -wo, wmt_, wh2))
+        { /* Microfacet visibility from mesonormal and macronormal. */
           const float cos_hi2 = dot(-wt, wh2);
           const float cos_ho2 = dot(-wo, wh2);
           const float cos_mo2 = dot(-wo, wmt);
@@ -548,26 +550,51 @@ ccl_device Spectrum bsdf_hair_huang_eval_residual(KernelGlobals kg,
                                          lcg_step_float(rng_quadrature));
       const float3 wh2 = sample_wh(roughness, -wt, wmt, sample2);
       const float cos_hi2 = dot(-wt, wh2);
-      if (!(cos_hi2 > 0.0f)) {
+      if (!(cos_hi2 > 0.0f) || !microfacet_visible(-wt, wmt_, wh2)) {
         continue;
       }
       const float R2 = fresnel_dielectric_cos(cos_hi2, inv_eta);
-
       const float3 wtr = -reflect(wt, wh2);
-      if (dot(-wtr, wo) < inv_eta - 1e-5f) {
-        /* Total internal reflection. */
-        S_trrt += weight * bsdf_hair_huang_eval_trrt(T1, R2, A_t);
-        continue;
-      }
-
-      if (!microfacet_visible(-wt, -wtr, wmt, wh2) || !microfacet_visible(-wt, -wtr, wmt_, wh2)) {
-        continue;
-      }
 
       const float phi_tr = dir_phi(wtr);
       const float gamma_mtr = gamma_mi - 2.0f * (to_phi(phi_t, b) - to_phi(phi_tr, b)) + M_PI_F;
       const float3 wmtr = sphg_dir(-bsdf->tilt, gamma_mtr, b);
       const float3 wmtr_ = sphg_dir(0.0f, gamma_mtr, b);
+
+      const float cos_mo2 = dot(wmt, -wtr);
+      const float G2o = bsdf_Go(roughness2, cos_mi2, cos_mo2);
+      const float cos_mi3 = dot(wmtr, wtr);
+      if (!(cos_mi3 > 0.0f)) {
+        continue;
+      }
+
+      const Spectrum A_tr = exp(mu_a / cos_theta(wtr) *
+                                -(is_circular(b) ?
+                                      2.0f * fabsf(cosf(phi_tr - gamma_mt)) :
+                                      len(to_point(gamma_mtr, b) - to_point(gamma_mt, b))));
+      const float scale3 = bsdf_hair_huang_energy_scale(kg, cos_mi3, sqrt_roughness, inv_eta);
+
+      /* TRRT+ residual integrated directly over projected cross-section h (matching
+       * bsdf_hair_huang_sample's energy, shadowing, and third-bounce Fresnel reflection). */
+      const float2 sample3 = make_float2(lcg_step_float(rng_quadrature),
+                                         lcg_step_float(rng_quadrature));
+      const float3 wh3_trrt = sample_wh(roughness, wtr, wmtr, sample3);
+      const float R3_trrt = fresnel_dielectric_cos(dot(wtr, wh3_trrt), inv_eta);
+      const Spectrum A_avg = sqrt(A_t * A_tr);
+      const float T_avg = max(0.5f * ((1.0f - R2) + (1.0f - R3_trrt)), 1e-5f);
+      const Spectrum A_res = A_avg * T_avg / (one_spectrum() - A_avg * (1.0f - T_avg));
+      const float G3o = bsdf_Go(roughness2, cos_mi3, dot(wmtr, -reflect(wtr, wh3_trrt)));
+      const Spectrum trrt_res = (T1 * scale1 * G1o) * (R2 * scale2 * G2o) * A_t * A_tr * scale3 *
+                                R3_trrt * A_res * G3o;
+      if (isfinite_safe(trrt_res)) {
+        S_trrt += simpson_w * cos_theta_i * trrt_res;
+      }
+
+      if (dot(-wtr, wo) < inv_eta - 1e-5f || !microfacet_visible(-wt, -wtr, wmt, wh2) ||
+          !microfacet_visible(-wt, -wtr, wmt_, wh2))
+      {
+        continue;
+      }
 
       float3 wh3 = wtr + inv_eta * wo;
       const float rcp_norm_wh3 = 1.0f / len(wh3);
@@ -576,25 +603,14 @@ ccl_device Spectrum bsdf_hair_huang_eval_residual(KernelGlobals kg,
       if (cos_mh3 < 0.0f || !microfacet_visible(wtr, -wo, wmtr, wh3) ||
           !microfacet_visible(wtr, -wo, wmtr_, wh3))
       {
-        S_trrt += weight * bsdf_hair_huang_eval_trrt(T1, R2, A_t);
         continue;
       }
 
       const float cos_hi3 = dot(wh3, wtr);
       const float cos_ho3 = dot(wh3, -wo);
-      const float cos_mi3 = dot(wmtr, wtr);
 
-      const float T3 = (1.0f - fresnel_dielectric_cos(cos_hi3, inv_eta)) *
-                       bsdf_hair_huang_energy_scale(kg, cos_mi3, sqrt_roughness, inv_eta);
+      const float T3 = (1.0f - fresnel_dielectric_cos(cos_hi3, inv_eta)) * scale3;
       const float D3 = bsdf_D<MicrofacetType::GGX>(roughness2, cos_mh3);
-
-      const Spectrum A_tr = exp(mu_a / cos_theta(wtr) *
-                                -(is_circular(b) ?
-                                      2.0f * fabsf(cosf(phi_tr - gamma_mt)) :
-                                      len(to_point(gamma_mtr, b) - to_point(gamma_mt, b))));
-
-      const float cos_mo2 = dot(wmt, -wtr);
-      const float G2o = bsdf_Go(roughness2, cos_mi2, cos_mo2);
       const float G3 = bsdf_G<MicrofacetType::GGX>(roughness2, cos_mi3, dot(wmtr, -wo));
 
       const Spectrum result = weight * T1 * scale1 * R2 * scale2 * T3 * D3 * G1o * G2o * G3 * A_t *
@@ -604,8 +620,6 @@ ccl_device Spectrum bsdf_hair_huang_eval_residual(KernelGlobals kg,
       if (isfinite_safe(result)) {
         S_trt += bsdf->extra->TRT * result * arc_length(bsdf->extra->e2, gamma_mtr);
       }
-
-      S_trrt += weight * bsdf_hair_huang_eval_trrt(T1, R2, A_t);
     }
   }
 
@@ -618,7 +632,7 @@ ccl_device Spectrum bsdf_hair_huang_eval_residual(KernelGlobals kg,
 
   const float simpson_coeff = 2.0f / 3.0f * res;
 
-  return ((S_tt + S_trt) * sqr(inv_eta) + S_trrt * M * N * M_2_PI_F) * simpson_coeff;
+  return ((S_tt + S_trt) * sqr(inv_eta) + S_trrt * M * N) * simpson_coeff;
 }
 
 ccl_device int bsdf_hair_huang_sample(const KernelGlobals kg,
