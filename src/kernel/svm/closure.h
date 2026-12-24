@@ -372,6 +372,12 @@ ccl_device
       }
 
       /* Specular component */
+      bool has_spec_layer = false;
+      float spec_layer_rough = 0.0f;
+      float spec_layer_ior_z = 0.0f;
+      bool spec_layer_multi = false;
+      Spectrum spec_layer_f0 = zero_spectrum();
+      Spectrum spec_layer_F_ms = zero_spectrum();
       if (reflective_caustics && (eta != 1.0f || thinfilm_thickness > 0.1f)) {
         ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
             sd, sizeof(MicrofacetBsdf), weight);
@@ -398,6 +404,15 @@ ccl_device
           const bool is_multiggx = (distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
           bsdf_microfacet_setup_fresnel_generalized_schlick(
               kg, bsdf, sd->wi, fresnel, is_multiggx);
+
+          if (thinfilm_thickness <= THINFILM_THICKNESS_CUTOFF) {
+            has_spec_layer = true;
+            spec_layer_rough = alpha_to_roughness_index(alpha_x, alpha_y);
+            spec_layer_ior_z = ior_to_z_index(eta);
+            spec_layer_multi = is_multiggx && (bsdf->ms_i >= 0.0f);
+            spec_layer_f0 = fresnel->f0;
+            spec_layer_F_ms = fresnel->F_ms;
+          }
 
           /* Attenuate lower layers */
           const Spectrum albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);
@@ -447,11 +462,21 @@ ccl_device
 
       const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
       const Spectrum diffuse_weight = base_color * (1.0f - subsurface_weight) * weight;
+      ccl_private const DiffuseLayerExtra *spec_layer =
+          (has_spec_layer && !is_zero(diffuse_weight)) ?
+              bsdf_dielectric_layer_alloc(kg,
+                                          sd,
+                                          spec_layer_rough,
+                                          spec_layer_ior_z,
+                                          spec_layer_f0,
+                                          spec_layer_F_ms,
+                                          spec_layer_multi) :
+              nullptr;
       if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
-        bsdf_diffuse_setup(sd, N, diffuse_weight);
+        bsdf_diffuse_setup(sd, N, diffuse_weight, spec_layer);
       }
       else {
-        bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color);
+        bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color, spec_layer);
       }
 
       break;

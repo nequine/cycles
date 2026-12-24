@@ -212,18 +212,18 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
 
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
-      label = bsdf_diffuse_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+      label = bsdf_diffuse_sample(kg, sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
       *sampled_roughness = one_float2();
       *eta = 1.0f;
       break;
 #if defined(__SVM__) || defined(__OSL__)
     case CLOSURE_BSDF_OREN_NAYAR_ID:
       label = bsdf_oren_nayar_sample(
-          sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+          kg, sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
       break;
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
       label = bsdf_rough_translucent_sample(
-          sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+          kg, sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
       break;
 #  ifdef __OSL__
     case CLOSURE_BSDF_BURLEY_ID:
@@ -589,14 +589,14 @@ ccl_device_inline
 
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
-      eval = bsdf_diffuse_eval(sc, sd->wi, wo, pdf);
+      eval = bsdf_diffuse_eval(kg, sc, sd->wi, wo, pdf);
       break;
 #if defined(__SVM__) || defined(__OSL__)
     case CLOSURE_BSDF_OREN_NAYAR_ID:
-      eval = bsdf_oren_nayar_eval(sc, sd->wi, wo, pdf);
+      eval = bsdf_oren_nayar_eval(kg, sc, sd->wi, wo, pdf);
       break;
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
-      eval = bsdf_rough_translucent_eval(sc, sd->wi, wo, pdf);
+      eval = bsdf_rough_translucent_eval(kg, sc, sd->wi, wo, pdf);
       break;
 #  ifdef __OSL__
     case CLOSURE_BSDF_BURLEY_ID:
